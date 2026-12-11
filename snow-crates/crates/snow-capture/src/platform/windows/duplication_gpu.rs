@@ -1,7 +1,7 @@
 use super::*;
 use crate::gpu::{
-    GpuMonitorFrame, acquire_conversion_output, copy_texture_region, follow_native_crop,
-    native_crop,
+    GpuMonitorFrame, OUTPUT_TEXTURE_LEASES, acquire_conversion_output, copy_texture_region,
+    follow_native_crop, native_crop,
 };
 use snow_d3d11::{Rect, SharedDevice, Texture, TexturePool};
 
@@ -27,13 +27,17 @@ impl GpuDxgiCapturer {
     pub(crate) fn pool_pressure(&self) -> u64 {
         self.native.pressure_count() + self.converted.pressure_count()
     }
-    pub(crate) fn new(monitor: &ResolvedMonitor, device: SharedDevice) -> CaptureResult<Self> {
-        let duplication = create_duplication(&monitor.output, device.device())?;
+    pub(crate) fn new(
+        monitor: &ResolvedMonitor,
+        device: SharedDevice,
+        acquisition: &Acquisition,
+    ) -> CaptureResult<Self> {
+        let duplication = create_duplication(acquisition, &monitor.output, device.device())?;
         Ok(Self {
             output: monitor.output.clone(),
             duplication,
-            native: TexturePool::new(device.clone(), 6),
-            converted: TexturePool::new(device.clone(), 6),
+            native: TexturePool::new(device.clone(), OUTPUT_TEXTURE_LEASES),
+            converted: TexturePool::new(device.clone(), OUTPUT_TEXTURE_LEASES),
             hdr: hdr_to_sdr_params(monitor.hdr_metadata),
             device,
             latest: None,
@@ -50,17 +54,22 @@ impl GpuDxgiCapturer {
         self.follow_size = Some(size);
     }
 
-    pub(crate) fn capture(&mut self, crop: Rect) -> CaptureResult<GpuMonitorFrame> {
+    pub(crate) fn capture(
+        &mut self,
+        crop: Rect,
+        acquisition: &Acquisition,
+    ) -> CaptureResult<GpuMonitorFrame> {
         let device = self.device.clone();
         let _lock = device.lock();
         device.check().map_err(CaptureError::platform)?;
+        let initial_desktop_frame = self.latest.is_none() && self.follow_canonical.is_none();
         let acquired = acquire_with_capacity(&self.native, &self.converted, || {
-            try_acquire_frame(&self.duplication, 0, false)
+            try_acquire_frame(&self.duplication, 0, initial_desktop_frame)
         })?;
         let (texture, info, guard) = match acquired {
             TryAcquireResult::Ok(texture, info, guard) => (texture, info, guard),
             TryAcquireResult::AccessLost => {
-                self.duplication = create_duplication(&self.output, device.device())?;
+                self.duplication = create_duplication(acquisition, &self.output, device.device())?;
                 self.latest = None;
                 self.follow_canonical = None;
                 self.follow_crop = None;

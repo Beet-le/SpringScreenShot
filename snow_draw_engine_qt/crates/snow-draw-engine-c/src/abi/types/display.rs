@@ -1,5 +1,8 @@
 use super::*;
 
+pub type SnowTextLayoutMeasurer =
+    unsafe extern "C" fn(*const SnowSceneDisplayItem, *mut SnowTextLayoutSize) -> u8;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnowSceneDisplayItemKind {
@@ -146,7 +149,8 @@ pub struct SnowMagnifierGeometry {
     pub magnification_factor: f64,
     pub connection_type: SnowMagnifierConnectionType,
     pub source_outline: u8,
-    pub reserved: [u8; 3],
+    pub sharp_magnification: u8,
+    pub reserved: [u8; 2],
 }
 
 #[repr(C)]
@@ -206,6 +210,7 @@ pub struct SnowSceneDisplayItem {
     pub filter: SnowFilterRenderSpec,
     pub text_utf8: *const std::ffi::c_char,
     pub font_family_utf8_len: u32,
+    pub text_mirrored: u8,
     pub font_family_utf8: *const std::ffi::c_char,
     pub magnifier: SnowMagnifierGeometry,
     pub text_ink_reserve: f64,
@@ -246,6 +251,7 @@ pub enum SnowOverlayRectKind {
     SpeechBubbleTailBaseHandle = 18,
     SpeechBubbleTailTipHandle = 19,
     ShapeTextHandle = 20,
+    RectangleFilterOutline = 21,
 }
 
 #[repr(C)]
@@ -333,6 +339,7 @@ impl Default for SnowSceneDisplayItem {
         Self {
             arrow_outline_color: snow_draw_engine_core::arrow::default_arrow_outline_color().into(),
             arrow_outline_width: 0.0,
+            text_mirrored: 0,
             stroke_rendering_style: SnowStrokeRenderingStyle::Architect,
             stroke_rendering_seed: 0,
 

@@ -13,6 +13,7 @@
 #include <QSet>
 #include <QTimer>
 
+#include "snow_shot/presentation/globalactiontraits.h"
 #include <algorithm>
 #include <array>
 #include <optional>
@@ -24,9 +25,7 @@ namespace {
 constexpr int MAX_SHORTCUTS_PER_ACTION = 2;
 constexpr int FIRST_REGISTRATION_ID = 0x2200;
 constexpr int LAST_REGISTRATION_ID = 0xBFFF;
-constexpr std::size_t ACTION_COUNT = 34;
-
-constexpr std::array<GlobalShortcutAction, ACTION_COUNT> ALL_ACTIONS = {
+constexpr std::array ALL_ACTIONS = {
     GlobalShortcutAction::Screenshot,
     GlobalShortcutAction::ScreenshotDelay,
     GlobalShortcutAction::ScreenshotPinToScreen,
@@ -45,6 +44,7 @@ constexpr std::array<GlobalShortcutAction, ACTION_COUNT> ALL_ACTIONS = {
     GlobalShortcutAction::OpenScreenRecordingFolder,
     GlobalShortcutAction::OpenCaptureHistory,
     GlobalShortcutAction::OpenPinToScreenManagement,
+    GlobalShortcutAction::RadialMenu,
     GlobalShortcutAction::GlobalCanvas,
     GlobalShortcutAction::StitchSelectedImages,
     GlobalShortcutAction::SplitSelectedImages,
@@ -107,7 +107,8 @@ bool bindingResultsEqual(const GlobalShortcutBindingResult& first,
                          const GlobalShortcutBindingResult& second) {
     return first.binding == second.binding && first.shortcut == second.shortcut &&
            first.registered == second.registered && first.failureReason == second.failureReason &&
-           first.nativeErrorCode == second.nativeErrorCode;
+           first.nativeErrorCode == second.nativeErrorCode &&
+           first.conflictingAction == second.conflictingAction;
 }
 
 bool statesEqual(const GlobalShortcutRegistrationState& first,
@@ -182,6 +183,8 @@ shortcuts::ShortcutBindingList persistedShortcuts(const storage::ShortcutSetting
         return settings.switchWindowGroup();
     case GlobalShortcutAction::GlobalCanvas:
         return settings.globalCanvas();
+    case GlobalShortcutAction::RadialMenu:
+        return settings.radialMenu();
     case GlobalShortcutAction::StitchSelectedImages:
         return settings.stitchSelectedImages();
     case GlobalShortcutAction::SplitSelectedImages:
@@ -265,6 +268,8 @@ bool persistShortcuts(const storage::ShortcutSettings& settings, GlobalShortcutA
         return settings.setSwitchWindowGroup(bindings);
     case GlobalShortcutAction::GlobalCanvas:
         return settings.setGlobalCanvas(bindings);
+    case GlobalShortcutAction::RadialMenu:
+        return settings.setRadialMenu(bindings);
     case GlobalShortcutAction::StitchSelectedImages:
         return settings.setStitchSelectedImages(bindings);
     case GlobalShortcutAction::SplitSelectedImages:
@@ -446,28 +451,55 @@ class GlobalShortcutManager::Impl {
         if (!validation.supported) {
             return validation;
         }
-        if (owner.has_value()) {
-            for (GlobalShortcutAction action : ALL_ACTIONS) {
-                if (action == *owner) {
-                    continue;
-                }
-                // Runtime ownership is per binding, not per action. A
-                // partially registered action can contain both a live binding
-                // and a failed one; only the live binding may veto another
-                // action. Registration states remain intact while recorders
-                // temporarily suspend the native backend, so this also keeps
-                // validation stable throughout editing.
-                const auto& state = m_states[actionIndex(action)];
-                if (std::any_of(state.bindings.cbegin(), state.bindings.cend(),
-                                [&binding](const auto& existing) {
-                                    return existing.registered &&
-                                           shortcuts::bindingsConflict(existing.binding, binding);
-                                })) {
-                    return invalidValidation(binding, GlobalShortcutFailureReason::AlreadyInUse);
-                }
+        if (owner) {
+            if (const auto conflictOwner = conflictingAction(*owner, binding)) {
+                auto conflict =
+                    invalidValidation(binding, GlobalShortcutFailureReason::AlreadyInUse);
+                conflict.conflictOwner = *conflictOwner;
+                return conflict;
             }
         }
         return validation;
+    }
+
+    std::optional<GlobalShortcutAction>
+    conflictingAction(GlobalShortcutAction requester,
+                      const shortcuts::ShortcutBinding& binding) const {
+        bool removedRegisteredBinding = false;
+        for (GlobalShortcutAction action : ALL_ACTIONS) {
+            const auto& state = m_states[actionIndex(action)];
+            const auto& desired = m_shortcuts[actionIndex(action)];
+            for (const auto& existing : state.bindings) {
+                if (!existing.registered ||
+                    !shortcuts::bindingsConflict(existing.binding, binding)) {
+                    continue;
+                }
+                if (desired.contains(existing.binding)) {
+                    if (action != requester) {
+                        return action;
+                    }
+                } else {
+                    removedRegisteredBinding = true;
+                }
+            }
+        }
+
+        // Suspension retains the last native results. Once a registered binding is removed,
+        // a previously blocked assignment can claim its identity at the next reconciliation.
+        if (m_suspensions.isEmpty() || !removedRegisteredBinding) {
+            return std::nullopt;
+        }
+        const QString identity = runtimeIdentityKey(binding);
+        for (GlobalShortcutAction action : ALL_ACTIONS) {
+            const auto& desired = m_shortcuts[actionIndex(action)];
+            if (registrationEligible(action) &&
+                std::ranges::any_of(desired, [&identity](const auto& candidate) {
+                    return runtimeIdentityKey(candidate) == identity;
+                })) {
+                return action == requester ? std::nullopt : std::optional{action};
+            }
+        }
+        return std::nullopt;
     }
 
     GlobalShortcutRegistrationState state(GlobalShortcutAction action) const {
@@ -476,6 +508,19 @@ class GlobalShortcutManager::Impl {
             // The settings service can read and write before native registration starts.
             result.shortcuts =
                 canonicalBindings(persistedShortcuts(storage::ShortcutSettings(), action));
+        } else if (!m_suspensions.isEmpty()) {
+            const auto& desired = m_shortcuts[actionIndex(action)];
+            if (result.shortcuts != desired) {
+                result.shortcuts = desired;
+                result.bindings.removeIf(
+                    [&desired](const auto& binding) { return !desired.contains(binding.binding); });
+                if (desired.isEmpty()) {
+                    result.status = GlobalShortcutStatus::Unset;
+                } else if (result.status != GlobalShortcutStatus::Disabled &&
+                           result.bindings.size() == desired.size()) {
+                    result.status = aggregateStatus(result.bindings);
+                }
+            }
         }
         return result;
     }
@@ -560,10 +605,8 @@ class GlobalShortcutManager::Impl {
     }
 
     bool actionAvailable(GlobalShortcutAction action) const {
-#ifndef Q_OS_WIN
-        if (action == GlobalShortcutAction::ToggleWindowUnderCursorAlwaysOnTop)
+        if (!globalActionSupportedInBuild(action))
             return false;
-#endif
         if (action != GlobalShortcutAction::TranslateSelectedText) {
             return true;
         }
@@ -594,7 +637,7 @@ class GlobalShortcutManager::Impl {
         if (!m_suspensions.isEmpty()) {
             return;
         }
-        QHash<QString, QString> winnerByIdentity;
+        QHash<QString, GlobalShortcutAction> winnerByIdentity;
         QSet<QString> desiredOwnerKeys;
         QSet<QString> duplicateOwnerKeys;
         for (GlobalShortcutAction action : ALL_ACTIONS) {
@@ -607,7 +650,7 @@ class GlobalShortcutManager::Impl {
                 if (winnerByIdentity.contains(identity)) {
                     duplicateOwnerKeys.insert(activeOwner);
                 } else {
-                    winnerByIdentity.insert(identity, activeOwner);
+                    winnerByIdentity.insert(identity, action);
                     desiredOwnerKeys.insert(activeOwner);
                 }
             }
@@ -622,7 +665,7 @@ class GlobalShortcutManager::Impl {
             }
         }
 
-        std::array<GlobalShortcutRegistrationState, ACTION_COUNT> nextStates;
+        std::array<GlobalShortcutRegistrationState, ALL_ACTIONS.size()> nextStates;
         for (GlobalShortcutAction action : ALL_ACTIONS) {
             auto& state = nextStates[actionIndex(action)];
             state.action = action;
@@ -643,6 +686,16 @@ class GlobalShortcutManager::Impl {
                 const QString activeOwner = ownerKey(action, bindingValue);
                 if (duplicateOwnerKeys.contains(activeOwner)) {
                     binding.failureReason = GlobalShortcutFailureReason::AlreadyInUse;
+                    const auto winner = winnerByIdentity.value(runtimeIdentityKey(bindingValue));
+                    const auto& winningBindings = nextStates[actionIndex(winner)].bindings;
+                    if (std::any_of(winningBindings.cbegin(), winningBindings.cend(),
+                                    [&bindingValue](const auto& existing) {
+                                        return existing.registered &&
+                                               shortcuts::bindingsConflict(existing.binding,
+                                                                           bindingValue);
+                                    })) {
+                        binding.conflictingAction = winner;
+                    }
                     state.bindings.push_back(binding);
                     continue;
                 }
@@ -694,8 +747,8 @@ class GlobalShortcutManager::Impl {
     std::function<bool()> m_focusedFullscreenDetector;
     std::function<bool()> m_focusedFullscreenGameDetector;
     QTimer m_fullscreenTimer;
-    std::array<shortcuts::ShortcutBindingList, ACTION_COUNT> m_shortcuts;
-    std::array<GlobalShortcutRegistrationState, ACTION_COUNT> m_states;
+    std::array<shortcuts::ShortcutBindingList, ALL_ACTIONS.size()> m_shortcuts;
+    std::array<GlobalShortcutRegistrationState, ALL_ACTIONS.size()> m_states;
     QHash<QString, ActiveRegistration> m_activeRegistrations;
     QHash<int, QString> m_registrationKeysById;
     QSet<RegistrationSuspensionHandle> m_suspensions;

@@ -22,7 +22,7 @@
 
 #include <QApplication>
 #include "widgets/radio_button_group.h"
-#include "widgets/modal.h"
+#include "widgets/checkbox.h"
 #include "widgets/button.h"
 #include <QAbstractButton>
 #include <QEvent>
@@ -52,36 +52,33 @@ class RecordingToolbarCommands : public ScreenshotToolbarCommandSink {
     void setMoveTool() override {
         ++moveToolCount;
     }
-    void setSelectTool() override {
-        ++selectToolCount;
+    void setCanvasTool(SnowCanvasTool tool) override {
+        switch (tool) {
+        case SnowCanvasTool::Select:
+            ++selectToolCount;
+            break;
+        case SnowCanvasTool::Shape:
+            ++shapeToolCount;
+            break;
+        case SnowCanvasTool::SpeechBubble:
+            ++speechBubbleToolCount;
+            break;
+        case SnowCanvasTool::Eraser:
+            ++elementEraserCount;
+            break;
+        case SnowCanvasTool::RectangleEraser:
+            ++rectangleEraserCount;
+            break;
+        case SnowCanvasTool::BrushEraser:
+            ++brushEraserCount;
+            break;
+        default:
+            break;
+        }
     }
-    void setShapeTool() override {
-        ++shapeToolCount;
-    }
-    void setSpeechBubbleTool() override {
-        ++speechBubbleToolCount;
-    }
-    void setArrowTool() override {}
-    void setLineTool() override {}
-    void setBrushTool() override {}
-    void setHighlightTool() override {}
-    void setBrushHighlightTool() override {}
-    void setEraserTool() override {
-        ++elementEraserCount;
-    }
-    void setRectangleEraserTool() override {
-        ++rectangleEraserCount;
-    }
-    void setBrushEraserTool() override {
-        ++brushEraserCount;
-    }
-    void setFilterTool() override {}
-    void setWatermarkTool() override {}
     void setWatermarkConfigFromToolbar(const SnowCanvasWatermarkConfig&) override {}
     void previewWatermarkFromToolbar(const SnowCanvasWatermarkConfig&) override {}
     void setFilterStyleFromToolbar(const SnowCanvasFilterStyle&, quint32) override {}
-    void setTextTool() override {}
-    void setSequenceNumberTool() override {}
     void setOcrTool() override {}
     void startScrollingScreenshot() override {}
     void splitScrollingScreenshot() override {
@@ -400,7 +397,9 @@ void eraserSubtoolsReachToolbarCommands() {
 
 void scrollingIntervalRestoresAndReachesCommands() {
     const storage::ScreenshotSettings settings;
-    require(settings.setScrollingAutoScrollIntervalMs(350), "save initial interval");
+    require(settings.setScrollingAutoScrollIntervalMs(350) &&
+                settings.setCaptureUiInScrollingScreenshot(false),
+            "save initial scrolling settings");
     RecordingToolbarCommands commands;
     {
         ScreenshotToolbarWindow window(commands);
@@ -415,8 +414,6 @@ void scrollingIntervalRestoresAndReachesCommands() {
         window.resetForNewCapture();
         require(palette->scrollingAutoScrollIntervalMs() == 470,
                 "new captures must retain the selected interval");
-        QWidget owner;
-        window.setTransientOwnerWindow(&owner);
         palette->setScrollingScreenshotMode(true);
         auto* splitButton = palette->findChild<QAbstractButton*>(
             QStringLiteral("screenshotScrollingImageSplittingButton"));
@@ -430,16 +427,20 @@ void scrollingIntervalRestoresAndReachesCommands() {
         editingButton->click();
         require(commands.scrollingImageEdits == 1,
                 "Image Editing must reach the capture command exactly once");
-        auto* settingsButton = palette->findChild<QAbstractButton*>(
-            QStringLiteral("screenshotScrollingSettingsButton"));
-        require(settingsButton != nullptr, "scrolling toolbar must expose settings");
-        settingsButton->click();
-        auto* modal = palette->findChild<adqt::widgets::AdModal*>(
-            QStringLiteral("screenshotScrollingSettingsModal"));
-        require(modal && modal->ownerWindow() == &owner,
-                "scrolling settings must use the toolbar's overlay owner for popup alignment");
-        window.setTransientOwnerWindow(nullptr);
-        require(!modal->isOpen(), "detaching the overlay must dismiss scrolling settings");
+        auto* checkbox = palette->findChild<adqt::widgets::AdCheckbox*>(
+            QStringLiteral("screenshotScrollingCaptureInterface"));
+        require(checkbox && !checkbox->isChecked(), "the checkbox must restore the saved value");
+        checkbox->click();
+        require(settings.captureUiInScrollingScreenshot(), "the checkbox must save on click");
+        require(settings.setCaptureUiInScrollingScreenshot(false) && !checkbox->isChecked(),
+                "a change from app settings must update the existing checkbox");
+
+        auto& configuration = storage::ApplicationStorage::instance().configuration();
+        configuration.suspendWrites(true);
+        checkbox->click();
+        require(!checkbox->isChecked() && !settings.captureUiInScrollingScreenshot(),
+                "a rejected write must restore the checkbox to the saved value");
+        configuration.suspendWrites(false);
     }
     ScreenshotToolbarWindow restored(commands);
     require(restored.palette()->scrollingAutoScrollIntervalMs() == 470,
@@ -579,9 +580,13 @@ void selectionShortcutsReachToolbarCommands(bool hiddenTools = false, bool captu
                         "real toolbar command must receive committed bounds and editing state");
                 ++calls;
             }
-            void setShapeTool() override {
-                checkCommitted();
-                interaction.setCanvasTool(ScreenshotActiveTool::Shape);
+            void setCanvasTool(SnowCanvasTool tool) override {
+                if (tool == SnowCanvasTool::Shape) {
+                    checkCommitted();
+                    interaction.setCanvasTool(ScreenshotActiveTool::Shape);
+                } else {
+                    RecordingToolbarCommands::setCanvasTool(tool);
+                }
             }
             void setOcrTool() override {
                 checkCommitted();

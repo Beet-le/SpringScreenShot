@@ -1,6 +1,8 @@
 #include "snow_draw_engine_qt/snow_canvas_image.h"
 #include "screenshotsaveexportpipeline.h"
+#include "screenshotexportmemory_p.h"
 #include "snowimagecodecbridge.h"
+#include "snowimageexportlimits.h"
 #include "snowimageqtcodec.h"
 #include <QColorSpace>
 #include <QCoreApplication>
@@ -14,7 +16,8 @@
 
 namespace screenshot_save_export {
 namespace {
-constexpr qint64 kMaximumRasterBytes = qint64{8} * 1024 * 1024 * 1024;
+constexpr qint64 kMaximumRasterBytes =
+    4 * static_cast<qint64>(snow_shot::image_codec::kMaximumMaterializedExportPixels);
 constexpr int kPreviewExtent = 2048;
 constexpr qint64 kMaximumPreviewBytes = qint64{kPreviewExtent} * kPreviewExtent * 4;
 constexpr qint64 kReaderCacheBytes = qint64{2} * 1024 * 1024;
@@ -207,23 +210,8 @@ class PreviewRows final {
                                                  Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
                 if (strip.isNull())
                     return false;
-                for (int offset = 0; offset < rows; ++offset) {
-                    const uchar* inputRow = strip.constScanLine(offset);
-                    for (size_t x = 0; x < m_sums.size(); ++x)
-                        m_sums[x] += inputRow[x];
-                    ++m_accumulated;
-                    const int localEnd = row + offset + 1 - m_region.top();
-                    if (localEnd ==
-                        int(qint64(m_outputRow + 1) * m_region.height() / m_image.height())) {
-                        uchar* output = m_image.scanLine(m_outputRow++);
-                        for (size_t x = 0; x < m_sums.size(); ++x) {
-                            output[x] = uchar((m_sums[x] + quint64(m_accumulated / 2)) /
-                                              quint64(m_accumulated));
-                            m_sums[x] = 0;
-                        }
-                        m_accumulated = 0;
-                    }
-                }
+                for (int offset = 0; offset < rows; ++offset)
+                    consumeScaledRow(strip.constScanLine(offset));
             }
         }
         m_expected = end;
@@ -239,13 +227,36 @@ class PreviewRows final {
     }
 
   private:
+    void consumeScaledRow(const uchar* input) {
+        // Measure both grids in the same integer units. An input row can straddle
+        // at most one output boundary because this path only downsamples.
+        const auto inputWeight = quint64(m_image.height());
+        const auto outputWeight = quint64(m_region.height());
+        const auto weight = qMin(inputWeight, outputWeight - m_accumulatedWeight);
+        m_accumulatedWeight += weight;
+        if (m_accumulatedWeight < outputWeight) {
+            for (size_t x = 0; x < m_sums.size(); ++x)
+                m_sums[x] += weight * input[x];
+            return;
+        }
+
+        const auto remaining = inputWeight - weight;
+        auto* output = m_image.scanLine(m_outputRow++);
+        for (size_t x = 0; x < m_sums.size(); ++x) {
+            const auto sum = m_sums[x] + weight * input[x];
+            output[x] = uchar((sum + outputWeight / 2) / outputWeight);
+            m_sums[x] = remaining * input[x];
+        }
+        m_accumulatedWeight = remaining;
+    }
+
     QRect m_region;
     snow::image::AlphaContent* m_alpha;
     QImage m_image;
     std::vector<quint64> m_sums;
+    quint64 m_accumulatedWeight = 0;
     int m_expected;
     int m_outputRow = 0;
-    int m_accumulated = 0;
     bool m_native;
 };
 
@@ -537,15 +548,13 @@ Source prepare(const ScreenshotImageRowSource& rows,
                const ScreenshotExportCancellation& cancellation, QString* error) {
     if (!rows.isValid() || cancellation.isCancellationRequested())
         return {};
-    QSize size = rows.size;
-    if (size.width() > 2048 || size.height() > 2048)
-        size.scale(2048, 2048, Qt::KeepAspectRatio);
-    size = size.expandedTo(QSize(1, 1));
+    const QSize size = previewSize(rows.size);
     snow::image::AlphaContent alpha = snow::image::AlphaContent::opaque;
     const bool hasBacking = !rows.backingImage.isNull() && rows.backingImage.size() == rows.size &&
                             rows.backingImage.format() == QImage::Format_RGBA8888;
-    if (size != rows.size && !rows.previewImage.isNull() && rows.previewImage.width() <= 2048 &&
-        rows.previewImage.height() <= 2048) {
+    if (size != rows.size && !rows.previewImage.isNull() &&
+        rows.previewImage.width() <= kPreviewExtent &&
+        rows.previewImage.height() <= kPreviewExtent) {
         if (!rows.isKnownOpaque) {
             const qsizetype stride = qsizetype(rows.size.width()) * 4;
             const int batch = int(qMax(qsizetype{1}, qsizetype{1024 * 1024} / stride));
@@ -583,68 +592,50 @@ Source prepare(const ScreenshotImageRowSource& rows,
         }
         return {rows, rows.previewImage, alpha};
     }
+    if (size != rows.size) {
+        // Use bounded strips for fit previews. Qt can convert a full straight-alpha raster
+        // before scaling it, even when the destination is small.
+        QImage preview = readRegionRows(rows, QRect(QPoint{}, rows.size), cancellation, error,
+                                        rows.isKnownOpaque ? nullptr : &alpha);
+        return preview.isNull() ? Source{} : Source{rows, std::move(preview), alpha};
+    }
     if (hasBacking) {
         for (int first = 0; first < rows.size.height(); first += 64) {
-            if (cancellation.isCancellationRequested())
+            if (cancellation.isCancellationRequested() ||
+                (rows.cancellationRequested && rows.cancellationRequested()))
                 return {};
             const int count = qMin(64, rows.size.height() - first);
             if (!rows.isKnownOpaque)
                 classifyAlpha(rows.backingImage.constScanLine(first), rows.size.width(), count,
                               rows.backingImage.bytesPerLine(), &alpha);
         }
-        std::shared_ptr<void> owner;
-        std::shared_ptr<void> temporary;
-        const qint64 bytes = size == rows.size ? 0 : qint64(size.width()) * size.height() * 4;
-        if (bytes && !reserveResources(rows, bytes,
-                                       rows.backingImage.sizeInBytes() + bytes + kReaderCacheBytes,
-                                       &owner, error, &temporary))
-            return {};
-        QImage preview = size == rows.size
-                             ? rows.backingImage
-                             : snowCanvasScaleImage(rows.backingImage, size, Qt::IgnoreAspectRatio,
-                                                    Qt::SmoothTransformation);
-        return preview.isNull() ? Source{}
-                                : Source{rows, retainResources(std::move(preview), owner), alpha};
+        return {rows, rows.backingImage, alpha};
     }
-    if (size == rows.size) {
-        std::shared_ptr<void> owner;
-        std::shared_ptr<void> temporary;
-        const qint64 bytes = qint64(size.width()) * size.height() * 4;
-        if (!reserveResources(rows, bytes, kReaderCacheBytes, &owner, error, &temporary))
-            return {};
-        QImage preview = snowCanvasAllocateImage(size, QImage::Format_RGBA8888);
-        if (preview.isNull() || !rows.readRows(0, size.height(), preview.bytesPerLine(),
-                                               preview.bits(), preview.sizeInBytes())) {
-            *error = QCoreApplication::translate("ScreenshotSaveAsFileDialog",
-                                                 "The screenshot pixels could not be read");
-            return {};
-        }
-        if (!rows.isKnownOpaque)
-            classifyAlpha(preview.constBits(), preview.width(), preview.height(),
-                          preview.bytesPerLine(), &alpha);
-        preview.setColorSpace(QColorSpace::SRgb);
-        preview = retainResources(std::move(preview), owner);
-        // The bounded preview already contains every source pixel. Retain it as exact storage
-        // instead of reading the source again and decoding the lossless export for display.
-        auto retainedRows = snow_shot::image_codec::srgbRowSource(preview);
-        retainedRows.isKnownOpaque = alpha == snow::image::AlphaContent::opaque;
-        retainedRows.cancellationRequested = rows.cancellationRequested;
-        retainedRows.reserveResources = rows.reserveResources;
-        return {std::move(retainedRows), preview, alpha};
-    }
-    QImage preview = readRegionRows(rows, QRect(QPoint{}, rows.size), cancellation, error,
-                                    rows.isKnownOpaque ? nullptr : &alpha);
-    return preview.isNull() ? Source{} : Source{rows, std::move(preview), alpha};
-}
-QSize encoderLimits(ScreenshotImageFileFormat format) {
-    if (format == ScreenshotImageFileFormat::Pdf)
-        return {1000000, 1000000};
-    uint32_t width = 0;
-    uint32_t height = 0;
-    if (!snow_shot_image_codec_export_limits(bridgeFormat(format), &width, &height))
+
+    std::shared_ptr<void> owner;
+    std::shared_ptr<void> temporary;
+    const qint64 bytes = qint64(size.width()) * size.height() * 4;
+    if (!reserveResources(rows, bytes, kReaderCacheBytes, &owner, error, &temporary))
         return {};
-    return {int(qMin(width, uint32_t(std::numeric_limits<int>::max() / 4))),
-            int(qMin(height, uint32_t(std::numeric_limits<int>::max() / 4)))};
+    QImage preview = snowCanvasAllocateImage(size, QImage::Format_RGBA8888);
+    if (preview.isNull() || !rows.readRows(0, size.height(), preview.bytesPerLine(), preview.bits(),
+                                           preview.sizeInBytes())) {
+        *error = QCoreApplication::translate("ScreenshotSaveAsFileDialog",
+                                             "The screenshot pixels could not be read");
+        return {};
+    }
+    if (!rows.isKnownOpaque)
+        classifyAlpha(preview.constBits(), preview.width(), preview.height(),
+                      preview.bytesPerLine(), &alpha);
+    preview.setColorSpace(QColorSpace::SRgb);
+    preview = retainResources(std::move(preview), owner);
+    // The bounded preview already contains every source pixel. Retain it as exact storage
+    // instead of reading the source again and decoding the lossless export for display.
+    auto retainedRows = snow_shot::image_codec::srgbRowSource(preview);
+    retainedRows.isKnownOpaque = alpha == snow::image::AlphaContent::opaque;
+    retainedRows.cancellationRequested = rows.cancellationRequested;
+    retainedRows.reserveResources = rows.reserveResources;
+    return {std::move(retainedRows), preview, alpha};
 }
 ScreenshotSaveExportOptions normalizedOptions(ScreenshotSaveExportOptions options) {
     options.quality = ScreenshotImageFileService::supportsQuality(options.format)
@@ -659,11 +650,30 @@ ScreenshotSaveExportOptions normalizedOptions(ScreenshotSaveExportOptions option
     return options;
 }
 
+std::optional<Plan> preflight(QSize source, ScreenshotSaveExportOptions options,
+                              bool pixelsPrepared) {
+    if (source.isEmpty() || !ScreenshotImageFileService::supportsSize(options.size, options.format))
+        return std::nullopt;
+    options = normalizedOptions(std::move(options));
+    const auto workingBytes = screenshot_export_memory::resizedEncodingWorkingBytes(
+        source, options.size, options.format, {options.quality, options.compressionLevel},
+        pixelsPrepared);
+    if (workingBytes == std::numeric_limits<qint64>::max())
+        return std::nullopt;
+    return Plan{std::move(options), workingBytes};
+}
+
 std::shared_ptr<PreparedPixels> preparePixels(const Source& source, QSize size,
                                               const ScreenshotExportCancellation& cancellation,
                                               QString* error) {
     if (!source.rows.isValid() || size.isEmpty() || cancellation.isCancellationRequested())
         return {};
+    if (!snow_shot::image_codec::supportsExportRows(static_cast<std::uint32_t>(size.width()),
+                                                    static_cast<std::uint32_t>(size.height()))) {
+        *error = QCoreApplication::translate("ScreenshotSaveAsFileDialog",
+                                             "The image dimensions exceed the export limit");
+        return {};
+    }
     auto result = std::make_shared<PreparedPixels>();
     result->size = size;
     if (size == source.rows.size) {
@@ -671,12 +681,6 @@ std::shared_ptr<PreparedPixels> preparePixels(const Source& source, QSize size,
         result->exactImage = source.rows.backingImage;
         result->alphaContent = source.alphaContent;
         return result;
-    }
-    if (size.width() > std::numeric_limits<int>::max() / 4 ||
-        qint64(size.width()) * size.height() > kMaximumRasterBytes / 4) {
-        *error = QCoreApplication::translate("ScreenshotSaveAsFileDialog",
-                                             "The image dimensions exceed the export limit");
-        return {};
     }
     const qint64 bytes = qint64(size.width()) * size.height() * 4;
     const ScreenshotImageRowSource input = withCancellation(source.rows, cancellation);
@@ -748,11 +752,8 @@ std::shared_ptr<Encoded> render(std::shared_ptr<PreparedPixels> pixels,
         cancellation.isCancellationRequested()) {
         return {};
     }
-    const QSize limits = encoderLimits(options.format);
-    if (options.size.isEmpty() || options.size.width() > limits.width() ||
-        options.size.height() > limits.height()) {
-        *error = QCoreApplication::translate(
-            "ScreenshotSaveAsFileDialog", "The dimensions are not supported by this image format");
+    if (!ScreenshotImageFileService::supportsSize(options.size, options.format)) {
+        *error = ScreenshotImageFileService::unsupportedSizeError();
         return {};
     }
     auto result = std::make_shared<Encoded>();
@@ -829,6 +830,25 @@ std::shared_ptr<Encoded> render(const Source& source, const ScreenshotSaveExport
                                 const ScreenshotExportCancellation& cancellation, QString* error) {
     auto pixels = preparePixels(source, options.size, cancellation, error);
     return pixels ? render(std::move(pixels), options, cancellation, error) : nullptr;
+}
+
+ScreenshotImageFileSaveResult write(const PreparedPixels& pixels,
+                                    const ScreenshotSaveExportOptions& options,
+                                    const Encoded* previewEncoding, const QString& path,
+                                    const ScreenshotExportCancellation& cancellation,
+                                    bool retainFile) {
+    const auto cancelled = [&cancellation] { return cancellation.isCancellationRequested(); };
+    const ScreenshotPdfOptions pdf{options.pdfPageSize, options.quality};
+    if (previewEncoding && previewEncoding->options == options) {
+        if (previewEncoding->pdf)
+            return ScreenshotImageFileService::writePdf(*previewEncoding->pdf, path, pdf, cancelled,
+                                                        retainFile);
+        return ScreenshotImageFileService::writeEncodedFile(previewEncoding->path, path,
+                                                            options.format, cancelled, retainFile);
+    }
+    return ScreenshotImageFileService::write(
+        withCancellation(pixels.rows, cancellation), path, options.format, pdf,
+        {options.quality, options.compressionLevel}, retainFile);
 }
 
 QImage decode(const Encoded& encoded, const ScreenshotExportCancellation& cancellation,

@@ -56,11 +56,6 @@ void report(QString* destination, const QString& error) {
         *destination = error;
 }
 
-struct CapturedImageLifetime final {
-    std::shared_ptr<image_stitching_detail::ResourceReservation> reservation;
-    QImage image;
-};
-
 struct SourceLifetime final {
     std::shared_ptr<image_stitching_detail::ResourceReservation> source;
     std::shared_ptr<image_stitching_detail::ResourceReservation> preview;
@@ -121,22 +116,6 @@ QStringList normalizeCustomGrid(ImageStitchingSettings& settings, qsizetype imag
             fields.append(QStringLiteral("columns"));
     }
     return fields;
-}
-
-QImage boundedPreview(const QImage& original, const QImage& supplied = {}) {
-    QImage preview = supplied.isNull() ? original : supplied;
-    if (preview.isNull())
-        return {};
-    if (preview.width() > previewExtent || preview.height() > previewExtent)
-        preview = snowCanvasScaleImage(preview, QSize(previewExtent, previewExtent),
-                                       Qt::KeepAspectRatio, Qt::SmoothTransformation);
-    if (!preview.isNull() && preview.colorSpace().isValid() &&
-        preview.colorSpace() != QColorSpace(QColorSpace::SRgb))
-        preview = snowCanvasColorConvertedImage(preview, QColorSpace(QColorSpace::SRgb),
-                                                QImage::Format_ARGB32_Premultiplied);
-    if (!preview.isNull() && preview.devicePixelRatio() != 1)
-        preview.setDevicePixelRatio(1);
-    return preview;
 }
 
 QTransform canonicalTransform(const QTransform& transform) {
@@ -965,9 +944,25 @@ QSize transformedSize(const ImageStitchingItem& item) {
     return {qRound(bounds.width()), qRound(bounds.height())};
 }
 
+QImage prepareImageStitchingPreview(const QImage& original, const QImage& supplied) {
+    QImage preview = supplied.isNull() ? original : supplied;
+    if (preview.isNull())
+        return {};
+    if (preview.width() > previewExtent || preview.height() > previewExtent)
+        preview = snowCanvasScaleImage(preview, QSize(previewExtent, previewExtent),
+                                       Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    if (!preview.isNull() && preview.colorSpace().isValid() &&
+        preview.colorSpace() != QColorSpace(QColorSpace::SRgb))
+        preview = snowCanvasColorConvertedImage(preview, QColorSpace(QColorSpace::SRgb),
+                                                QImage::Format_ARGB32_Premultiplied);
+    if (!preview.isNull() && preview.devicePixelRatio() != 1)
+        preview.setDevicePixelRatio(1);
+    return preview;
+}
+
 QImage transformedPreview(const ImageStitchingItem& item) {
-    return snowCanvasTransformImage(boundedPreview(item.image, item.preview), item.transform,
-                                    Qt::FastTransformation);
+    return snowCanvasTransformImage(prepareImageStitchingPreview(item.image, item.preview),
+                                    item.transform, Qt::FastTransformation);
 }
 
 static ImageStitchingLayout
@@ -1212,6 +1207,10 @@ int ImageStitchingDocument::indexOf(quint64 id) const {
     return m_impl->indices.value(id, -1);
 }
 
+qint64 ImageStitchingDocument::previewBytes() const {
+    return m_impl->previewBytes;
+}
+
 quint64 ImageStitchingDocument::contentRevision() const {
     return m_impl->contentRevision;
 }
@@ -1295,7 +1294,7 @@ quint64 ImageStitchingDocument::append(QImage image, QString label, QImage previ
         m_impl->error = preparationError();
         return 0;
     }
-    preview = boundedPreview(image, preview);
+    preview = prepareImageStitchingPreview(image, preview);
     if (preview.isNull()) {
         m_impl->error = preparationError();
         return 0;
@@ -1362,7 +1361,7 @@ bool ImageStitchingDocument::replace(quint64 id, QImage image, QString label, QI
         m_impl->error = preparationError();
         return false;
     }
-    preview = boundedPreview(image, preview);
+    preview = prepareImageStitchingPreview(image, preview);
     if (preview.isNull()) {
         m_impl->error = preparationError();
         return false;
@@ -1882,47 +1881,31 @@ qint64 imageStitchingImageImportBytes(QSize size, QString* error) {
     return bytes * 2;
 }
 
-namespace {
 QImage retainImageStitchingRaster(QSize size, qint64 bytes, const std::function<QImage()>& render,
                                   QString* error) {
     try {
-        auto lifetime = std::make_unique<CapturedImageLifetime>();
-        lifetime->reservation = image_stitching_detail::reserve(bytes, error);
-        if (!lifetime->reservation)
+        if (size.isEmpty() || bytes <= 0 || !render) {
+            report(error, preparationError());
             return {};
-        lifetime->image = render();
-        const QImage image = lifetime->image;
+        }
+        const auto reservation = image_stitching_detail::reserve(bytes, error);
+        if (!reservation)
+            return {};
+        const QImage image = render();
         if (image.isNull() || image.size() != size || image.sizeInBytes() > bytes) {
             report(error, preparationError());
             return {};
         }
-        static_cast<void>(lifetime->reservation->resize(image.sizeInBytes()));
-        // A const view keeps admission attached to QImage's implicitly shared pixel lifetime.
-        // Metadata changes below do not duplicate the raster; writers detach as usual.
-        QImage result(
-            image.constBits(), image.width(), image.height(), image.bytesPerLine(), image.format(),
-            [](void* context) { delete static_cast<CapturedImageLifetime*>(context); },
-            lifetime.get());
-        if (result.isNull()) {
+        static_cast<void>(reservation->resize(image.sizeInBytes()));
+        const auto result = snowCanvasRetainImage(image, reservation);
+        if (result.isNull())
             report(error, preparationError());
-            return {};
-        }
-        [[maybe_unused]] const auto* imageOwner = lifetime.release();
-        result.setColorSpace(image.colorSpace());
-        result.setDevicePixelRatio(image.devicePixelRatio());
-        result.setDotsPerMeterX(image.dotsPerMeterX());
-        result.setDotsPerMeterY(image.dotsPerMeterY());
-        result.setOffset(image.offset());
-        result.setColorTable(image.colorTable());
-        for (const auto& key : image.textKeys())
-            result.setText(key, image.text(key));
         return result;
     } catch (const std::bad_alloc&) {
         report(error, preparationError());
         return {};
     }
 }
-} // namespace
 
 QImage captureImageStitchingImage(QSize size, const std::function<QImage()>& capture,
                                   QString* error) {

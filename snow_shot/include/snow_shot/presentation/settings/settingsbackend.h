@@ -15,6 +15,7 @@
 #include "snow_shot/platform/macos/loginitemservice.h"
 #include "snow_shot/platform/windows/administratorlaunch.h"
 #include "snow_shot/platform/windows/shellcontextmenuregistration.h"
+#include "snow_shot/storage/radialmenusettings.h"
 
 #include <QObject>
 #include <QHash>
@@ -173,6 +174,13 @@ class SettingsBackend : public QObject {
     applyToolbarLayout(storage::ScreenshotToolbarLayoutKind kind,
                        const storage::ScreenshotToolbarLayout& layout) = 0;
 
+    [[nodiscard]] virtual storage::RadialMenuLayout radialMenuLayout() const {
+        return storage::defaultRadialMenuLayout();
+    }
+    [[nodiscard]] virtual bool applyRadialMenuLayout(const storage::RadialMenuLayout&) {
+        return false;
+    }
+
     [[nodiscard]] virtual CloudUploadSettings cloudUploadSettings() const {
         return {};
     }
@@ -217,6 +225,10 @@ class SettingsBackend : public QObject {
     [[nodiscard]] virtual bool
     applyLocalShortcuts(SettingsLocalShortcutScope scope, const QString& shortcutId,
                         const shortcuts::ShortcutBindingList& shortcuts) = 0;
+    [[nodiscard]] virtual bool
+    applyContextMenuShortcutBatch(const QMap<QString, QJsonValue>&) {
+        return false;
+    }
     [[nodiscard]] virtual quint64 suspendGlobalShortcuts() {
         return 0;
     }
@@ -370,6 +382,8 @@ class BuiltInSettingsBackend final : public SettingsBackend {
     toolbarLayout(storage::ScreenshotToolbarLayoutKind kind) const override;
     [[nodiscard]] bool applyToolbarLayout(storage::ScreenshotToolbarLayoutKind kind,
                                           const storage::ScreenshotToolbarLayout& layout) override;
+    [[nodiscard]] storage::RadialMenuLayout radialMenuLayout() const override;
+    [[nodiscard]] bool applyRadialMenuLayout(const storage::RadialMenuLayout& layout) override;
     [[nodiscard]] GlobalShortcutRegistrationState
     shortcutState(GlobalShortcutAction action) const override;
     [[nodiscard]] GlobalShortcutValidationResult
@@ -385,6 +399,8 @@ class BuiltInSettingsBackend final : public SettingsBackend {
     [[nodiscard]] bool
     applyLocalShortcuts(SettingsLocalShortcutScope scope, const QString& shortcutId,
                         const shortcuts::ShortcutBindingList& shortcuts) override;
+    [[nodiscard]] bool
+    applyContextMenuShortcutBatch(const QMap<QString, QJsonValue>& changes) override;
     [[nodiscard]] quint64 suspendGlobalShortcuts() override;
     void resumeGlobalShortcuts(quint64 handle) override;
     [[nodiscard]] SettingsGlobalMouseCombination
@@ -423,8 +439,10 @@ class BuiltInSettingsBackend final : public SettingsBackend {
   private:
     void observeAppearanceChanges();
     void connectSkinControllerIfNeeded();
-    [[nodiscard]] bool applyContextMenuSettings(const QJsonValue& mode,
-                                                const QJsonValue& shortcuts);
+    [[nodiscard]] bool applyContextMenuSettings(
+        const QMap<QString, QJsonValue>& changes,
+        storage::ConfigurationWriteOrigin origin = storage::ConfigurationWriteOrigin::Explicit,
+        const QSet<QString>* imported = nullptr);
     [[nodiscard]] platform::windows::AdministratorResult
     applyStartupSettings(bool enabled, bool elevated, bool reportError = true,
                          bool restartOnElevation = false);

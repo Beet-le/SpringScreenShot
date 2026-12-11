@@ -4,7 +4,6 @@
 #include "snow_shot/app/applicationrestart.h"
 #include "snow_shot/app/launchcommands.h"
 #include <QTemporaryDir>
-#include <QProcess>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QUuid>
@@ -18,6 +17,7 @@
 #include "snow_shot/platform/windows/administratorlaunch.h"
 #ifdef Q_OS_WIN
 #include "snow_shot/platform/windows/processpowerqos.h"
+#include "snow_shot/platform/windows/shellbatchfile.h"
 #endif
 #include "snow_shot/app/distribution.h"
 #include "snow_shot/platform/windows/shellcontextmenuregistration.h"
@@ -39,6 +39,7 @@
 
 #include "icon_renderer.h"
 #include "locale/locale.h"
+#include "widgets/modal.h"
 #include "widgets/tooltip.h"
 #include "theme/theme_manager.h"
 
@@ -55,8 +56,8 @@
 #include <QStandardPaths>
 #include <QTimer>
 #include <QSysInfo>
-#include <optional>
 #include <utility>
+#include <optional>
 #include <cstdio>
 #include "snow_capture.h"
 #include "snow_recording.h"
@@ -79,6 +80,7 @@ int runMcpSourceResolverTests(int argc, char** argv);
 #endif
 
 #ifdef Q_OS_WIN
+#include "snow_shot/diagnostics/capturediagnostics.h"
 #include <Windows.h>
 #endif
 
@@ -107,22 +109,6 @@ startupDiagnosticsOptions(const QString& selectedDirectory, const QString& appli
 #ifndef Q_OS_MACOS
 QString updateInstallationRoot(const QString& executableDirectory) {
     return QFileInfo(executableDirectory).dir().absolutePath();
-}
-
-std::optional<bool> updateTransactionPending(const QString& helperPath, const QString& root) {
-    QProcess helper;
-    helper.start(helperPath,
-                 {QStringLiteral("--transaction-state"), QStringLiteral("--target"), root},
-                 QIODevice::ReadOnly);
-    if (!helper.waitForStarted(10000) || !helper.waitForFinished(10000)) {
-        return std::nullopt;
-    }
-    const QByteArray output = helper.readAllStandardOutput().trimmed();
-    if (helper.exitStatus() != QProcess::NormalExit || helper.exitCode() != 0 ||
-        (output != "pending" && output != "clean")) {
-        return std::nullopt;
-    }
-    return output == "pending";
 }
 #endif
 } // namespace
@@ -188,7 +174,9 @@ int main(int argc, char* argv[]) {
     if (argc == 2 && QString::fromLocal8Bit(argv[1]) == u"--ocr-proxy-startup-tests") {
         return runOcrProxyStartupTests(argc, argv);
     }
-    if (argc == 2 && QString::fromLocal8Bit(argv[1]) == u"--controller-lifetime-tests") {
+    if (argc == 2 && (QString::fromLocal8Bit(argv[1]) == u"--controller-lifetime-tests" ||
+                      QString::fromLocal8Bit(argv[1]) == u"--scrolling-interface-tests" ||
+                      QString::fromLocal8Bit(argv[1]) == u"--recording-shortcut-launch-tests")) {
         return runScreenshotControllerLifetimeTests(argc, argv);
     }
 #ifdef Q_OS_MACOS
@@ -311,6 +299,7 @@ int main(int argc, char* argv[]) {
             config.output_format = suffix == u"gif"    ? SNOW_RECORDING_OUTPUT_FORMAT_GIF
                                    : suffix == u"apng" ? SNOW_RECORDING_OUTPUT_FORMAT_APNG
                                    : suffix == u"webp" ? SNOW_RECORDING_OUTPUT_FORMAT_WEBP
+                                   : suffix == u"m4a"  ? SNOW_RECORDING_OUTPUT_FORMAT_M4A
                                                        : SNOW_RECORDING_OUTPUT_FORMAT_MP4;
             config.capture_fps = 30;
             config.output_fps = 15;
@@ -460,10 +449,58 @@ int main(int argc, char* argv[]) {
         ~DiagnosticsLifetime() {
             if (!started)
                 return;
+#ifdef Q_OS_WIN
+            snow_capture_set_backend_attempt_callback(nullptr);
+            snow_capture_set_first_frame_timeout_callback(nullptr);
+#endif
             snow_shot::diagnostics::stopFfmpegDiagnostics();
             snow_shot::diagnostics::DiagnosticsService::instance().shutdown();
         }
-    } diagnosticsLifetime;
+    };
+    snow_shot::storage::StorageInitializationOptions storageOptions;
+    const auto prepareDiagnostics = [&] {
+        storageOptions.resolvedDirectory =
+            std::make_shared<snow_shot::storage::StorageDirectorySelection>(
+                snow_shot::storage::ApplicationStorage::resolveDirectory());
+        const auto& selectedStorage = *storageOptions.resolvedDirectory;
+        auto options =
+            startupDiagnosticsOptions(selectedStorage.effectiveDirectory, applicationName);
+#ifdef Q_OS_MACOS
+        constexpr auto handlerName = "crashpad_handler";
+#else
+        constexpr auto handlerName = "crashpad_handler.exe";
+#endif
+        if (QDir::isAbsolutePath(selectedStorage.executableDirectory)) {
+            options.handlerPath = QDir(selectedStorage.executableDirectory)
+                                      .filePath(QString::fromLatin1(handlerName));
+        }
+        options.version = QStringLiteral(SNOW_DIAGNOSTICS_VERSION);
+        options.revision = QStringLiteral(SNOW_DIAGNOSTICS_REVISION);
+        options.buildConfiguration = QStringLiteral(SNOW_DIAGNOSTICS_BUILD);
+        // The writer can recover previous sessions while the primary completes startup.
+        options.waitForInitialFlush = false;
+        snow_shot::diagnostics::DiagnosticsStartup startup(std::move(options));
+        snow_diagnostics_install_panic_hook(snow_diag_panic);
+        return startup;
+    };
+    // The tap must exist before prepareDiagnostics() builds the startup object: session recovery
+    // is queued to a worker thread there, and its unexpected-termination event would otherwise
+    // be missed. Destruction order also stops the collector before telemetry flushes its ring.
+    struct TelemetryLifetime {
+        TelemetryLifetime() {
+            snow_shot::telemetry::installDiagnosticTap();
+        }
+        ~TelemetryLifetime() {
+            snow_shot::telemetry::stop();
+        }
+    } telemetryLifetime;
+    auto reservation = snow_shot::app::SingleInstanceCoordinator::reservePrimaryLock();
+    std::optional<snow_shot::diagnostics::DiagnosticsStartup> earlyDiagnostics;
+    if (reservation) {
+        earlyDiagnostics.emplace(prepareDiagnostics());
+        constexpr char event[] = "application.platform_start";
+        snow_diag_breadcrumb(event, sizeof(event) - 1);
+    }
     // Capture overlays embed native window-type children (the floating tool
     // palette) alongside alien, click-through children (selection toolbar,
     // shortcut hints). Qt would otherwise force every sibling of an embedded
@@ -478,19 +515,29 @@ int main(int argc, char* argv[]) {
     // The internal application name also owns settings and single-instance keys.
     // Keep it stable while giving Qt windows and the macOS menu the product name.
     QGuiApplication::setApplicationDisplayName(snow_shot::app::edition::productName());
+    // Qt platform teardown still needs the emergency writer and session marker.
+    DiagnosticsLifetime diagnosticsLifetime;
     QApplication app(argc, argv);
+    snow_shot::app::SingleInstanceCoordinator singleInstance(std::move(reservation));
+    if (earlyDiagnostics) {
+        diagnosticsLifetime.started = true;
+        snow_shot::diagnostics::DiagnosticsService::instance().startPrepared(
+            std::move(*earlyDiagnostics));
+        snow_shot::diagnostics::logEvent(QStringLiteral("snow_shot.app"),
+                                         QStringLiteral("application.platform_start"));
+    }
     // Forwarding processes need only Qt and the instance protocol. Storage probes,
     // helper processes and display discovery belong to the primary instance.
-    auto launchArguments =
+    const auto processArguments =
         applicationRestart ? snow_shot::app::normalApplicationArguments(QApplication::arguments())
                            : QApplication::arguments();
+    auto launchArguments = snow_shot::app::processLaunchOperands(processArguments);
     const bool updaterRelaunch = snow_shot::update::isStartupUpdateRelaunch(launchArguments);
     launchArguments = snow_shot::update::normalStartupArguments(std::move(launchArguments));
 #ifdef Q_OS_MACOS
     launchArguments = snow_shot::platform::macos::loginItemLaunchArguments(
         launchArguments, snow_shot::platform::macos::initialNativeLoginItemLaunch());
 #endif
-    snow_shot::app::SingleInstanceCoordinator singleInstance;
     const snow_shot::app::SingleInstanceResult instanceResult = singleInstance.acquireOrForward(
         launchArguments,
         snow_shot::app::parseShellImageLaunchRequest(launchArguments).requested ? 10000 : 1500);
@@ -503,32 +550,39 @@ int main(int argc, char* argv[]) {
     }
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &singleInstance,
                      [&singleInstance] { singleInstance.stopAcceptingLaunchRequests(); });
+    // The previous primary may have exited while this process was starting Qt.
+    if (!diagnosticsLifetime.started) {
+        diagnosticsLifetime.started = true;
+        snow_shot::diagnostics::DiagnosticsService::instance().startPrepared(prepareDiagnostics());
+    }
 #ifndef Q_OS_MACOS
     // macOS updates use a downloaded DMG, not the standalone transaction helper.
     if (!snow_shot::app::distribution::isStoreManaged()) {
-        QString executablePath = QString::fromLocal8Bit(argv[0]);
-#ifdef Q_OS_WIN
-        wchar_t modulePath[32768]{};
-        const DWORD moduleLength = GetModuleFileNameW(nullptr, modulePath, 32768);
-        if (moduleLength > 0 && moduleLength < 32768) {
-            executablePath = QString::fromWCharArray(modulePath, static_cast<int>(moduleLength));
-        }
-#endif
-        const QString updateRoot = updateInstallationRoot(QFileInfo(executablePath).absolutePath());
-        const QString updateHelper = QDir(QFileInfo(executablePath).absolutePath())
-                                         .filePath(snow_shot::app::edition::updaterName());
-        const auto pendingUpdate = updateTransactionPending(updateHelper, updateRoot);
+        const QString executableDirectory = QCoreApplication::applicationDirPath();
+        const QString updateRoot = updateInstallationRoot(executableDirectory);
+        const QString updateHelper =
+            QDir(executableDirectory).filePath(snow_shot::app::edition::updaterName());
+        const auto pendingUpdate =
+            snow_shot::update::updateTransactionPending(updateHelper, updateRoot);
         if (!pendingUpdate.has_value()) {
             return 6;
         }
         if (*pendingUpdate) {
-            const QString root = updateInstallationRoot(QCoreApplication::applicationDirPath());
+            qint64 pid = 0;
+            const auto recoveryFailure = [&pid](const QString& stage) {
+                snow_shot::diagnostics::logEvent(
+                    QStringLiteral("snow_shot.update"),
+                    QStringLiteral("updater.recovery_handoff_failed"),
+                    {{QStringLiteral("stage"), stage}, {QStringLiteral("child_pid"), pid}},
+                    QtWarningMsg);
+                return 6;
+            };
             const QString pipe =
                 QStringLiteral("snow-shot-recover-") + QUuid::createUuid().toString(QUuid::Id128);
             QLocalServer server;
             server.setSocketOptions(QLocalServer::UserAccessOption);
             if (!server.listen(pipe)) {
-                return 6;
+                return recoveryFailure(QStringLiteral("listen"));
             }
             const QString result =
                 QDir(QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
@@ -536,63 +590,33 @@ int main(int argc, char* argv[]) {
                     .filePath(pipe + QStringLiteral(".txt"));
             const QStringList args{
                 QStringLiteral("--launch"), QStringLiteral("--recovery"),
-                QStringLiteral("--target"), root,
+                QStringLiteral("--target"), updateRoot,
                 QStringLiteral("--parent"), QString::number(QCoreApplication::applicationPid()),
                 QStringLiteral("--pipe"),   pipe,
                 QStringLiteral("--result"), result};
-            if (!QProcess::startDetached(updateHelper, args)) {
-                return 6;
+            if (!snow_shot::update::startUpdateRecovery(updateHelper, args, &pid)) {
+                return recoveryFailure(QStringLiteral("launch"));
             }
+            snow_shot::diagnostics::logEvent(QStringLiteral("snow_shot.update"),
+                                             QStringLiteral("updater.recovery_handoff_start"),
+                                             {{QStringLiteral("child_pid"), pid}});
             if (!server.waitForNewConnection(180000)) {
-                return 6;
+                return recoveryFailure(QStringLiteral("connection"));
             }
-            auto* socket = server.nextPendingConnection();
-            if (!socket->canReadLine() && !socket->waitForReadyRead(10000)) {
-                return 6;
-            }
-            if (socket->readLine().trimmed() != "ready") {
-                return 6;
-            }
-            socket->write("go\n");
-            socket->waitForBytesWritten(5000);
-            return 0;
+            const auto failedStage =
+                snow_shot::update::exchangeRecoveryHandoff(server.nextPendingConnection());
+            return failedStage.isEmpty() ? 0 : recoveryFailure(failedStage);
         }
     }
 #endif
     auto& diagnostics = snow_shot::diagnostics::DiagnosticsService::instance();
-    // Declared after diagnosticsLifetime so reverse-order destruction stops the collector while
-    // diagnostics can still write the final lines. The tap is installed here, before
-    // diagnostics.initialize(), because session recovery is queued to a worker thread there and
-    // its unexpected-termination event would otherwise be missed.
-    struct TelemetryLifetime {
-        TelemetryLifetime() {
-            snow_shot::telemetry::installDiagnosticTap();
-        }
-        ~TelemetryLifetime() {
-            snow_shot::telemetry::stop();
-        }
-    } telemetryLifetime;
-    snow_shot::storage::StorageInitializationOptions storageOptions;
-    storageOptions.resolvedDirectory =
-        std::make_shared<snow_shot::storage::StorageDirectorySelection>(
-            snow_shot::storage::ApplicationStorage::resolveDirectory());
-    const auto& selectedStorage = *storageOptions.resolvedDirectory;
-    auto diagnosticsOptions =
-        startupDiagnosticsOptions(selectedStorage.effectiveDirectory, applicationName);
-#ifdef Q_OS_MACOS
-    diagnosticsOptions.handlerPath =
-        QDir(selectedStorage.executableDirectory).filePath(QStringLiteral("crashpad_handler"));
-#else
-    diagnosticsOptions.handlerPath =
-        QDir(selectedStorage.executableDirectory).filePath(QStringLiteral("crashpad_handler.exe"));
-#endif
-    diagnosticsOptions.version = QStringLiteral(SNOW_DIAGNOSTICS_VERSION);
-    diagnosticsOptions.revision = QStringLiteral(SNOW_DIAGNOSTICS_REVISION);
-    diagnosticsOptions.buildConfiguration = QStringLiteral(SNOW_DIAGNOSTICS_BUILD);
-    diagnosticsLifetime.started = true;
-    static_cast<void>(diagnostics.initialize(std::move(diagnosticsOptions)));
-    snow_diagnostics_install_panic_hook(snow_diag_panic);
     snow_shot::diagnostics::installFfmpegDiagnostics();
+#ifdef Q_OS_WIN
+    snow_capture_set_backend_attempt_callback(
+        snow_shot::diagnostics::captureBackendAttemptCallback);
+    snow_capture_set_first_frame_timeout_callback(
+        snow_shot::diagnostics::captureFirstFrameTimeoutCallback);
+#endif
 #ifdef Q_OS_MACOS
     snow_recording_macos_set_microphone_diagnostic_callback(
         snow_shot::diagnostics::recordMicrophoneFailure);
@@ -647,8 +671,12 @@ int main(int argc, char* argv[]) {
     snow_shot::presentation::capture_perf::configureTrace(
         qEnvironmentVariable("SNOW_SHOT_CAPTURE_PERF_TRACE"));
 #endif
-    static_cast<void>(
-        snow_shot::storage::ApplicationStorage::instance().initialize(storageOptions));
+    const auto storageResult =
+        snow_shot::storage::ApplicationStorage::instance().initialize(storageOptions);
+    if (!storageResult.success)
+        snow_shot::diagnostics::logEvent(QStringLiteral("snow_shot.app"),
+                                         QStringLiteral("application.storage_start_failed"), {},
+                                         QtWarningMsg);
     // Only reached by the instance that won the single-instance lock, so a forwarded launch never
     // contributes usage samples. Everything before this point is shared with the forwarder.
     static_cast<void>(snow_shot::telemetry::start(
@@ -689,6 +717,10 @@ int main(int argc, char* argv[]) {
     QApplication::setWindowIcon(
         adqt::icons::makeIcon(snow_shot::presentation::icons::custom::app::ApplicationIcon()));
 #endif
+#ifdef Q_OS_WIN
+    adqt::widgets::AdModal::setDefaultWindowCaptionIcon(adqt::icons::makeIcon(
+        snow_shot::presentation::icons::custom::app::ApplicationTitleBarIcon()));
+#endif
     adqt::locale::LocaleManager::instance().applyTo(app);
     snow_shot::presentation::LanguageManager::instance().initialize();
     snow_shot::presentation::styles::ThemeManager::instance().initialize(app);
@@ -718,11 +750,11 @@ int main(int argc, char* argv[]) {
             administratorRestart || launchArguments.contains(QStringLiteral("--show-main-window"));
         const auto initialImageRequest =
             snow_shot::app::parseShellImageLaunchRequest(launchArguments);
-        QStringList pendingImagePaths =
-            initialImageRequest.valid ? initialImageRequest.paths : QStringList{};
+        QStringList pendingFileArguments =
+            initialImageRequest.valid ? initialImageRequest.replayArguments : QStringList{};
         const auto relaunchArguments = [&] {
-            return snow_shot::update::startupUpdateRelaunchArguments(foregroundRequested,
-                                                                     pendingImagePaths);
+            return snow_shot::update::startupUpdateShellArguments(foregroundRequested,
+                                                                  pendingFileArguments);
         };
         singleInstance.setLaunchRequestAdmission([&](const QStringList& arguments) {
             if (!startupUpdate.handoffPending())
@@ -731,18 +763,18 @@ int main(int argc, char* argv[]) {
             const bool foreground =
                 foregroundRequested || arguments.contains(QStringLiteral("--show-main-window")) ||
                 (!request.requested && !arguments.contains(QStringLiteral("--autostart")));
-            auto paths = pendingImagePaths;
+            auto paths = pendingFileArguments;
             if (request.valid)
-                paths.append(request.paths);
+                paths.append(request.replayArguments);
             return startupUpdate.acceptsRelaunchArguments(
-                snow_shot::update::startupUpdateRelaunchArguments(foreground, paths));
+                snow_shot::update::startupUpdateShellArguments(foreground, paths));
         });
         const auto forwardedLaunch = QObject::connect(
             &singleInstance, &snow_shot::app::SingleInstanceCoordinator::launchRequestReceived,
             &app, [&](const QStringList& arguments) {
                 const auto imageRequest = snow_shot::app::parseShellImageLaunchRequest(arguments);
                 if (imageRequest.valid)
-                    pendingImagePaths.append(imageRequest.paths);
+                    pendingFileArguments.append(imageRequest.replayArguments);
                 foregroundRequested =
                     foregroundRequested ||
                     arguments.contains(QStringLiteral("--show-main-window")) ||
@@ -770,22 +802,14 @@ int main(int argc, char* argv[]) {
     });
     applicationController.start(launchArguments, [&] {
 #ifdef Q_OS_WIN
-        QString shellRegistrationError;
-        const snow_shot::platform::windows::ShellContextMenuRegistration shellRegistration;
-        const auto contextMenuShortcuts = snow_shot::shortcuts::shortcutBindingsFromJson(
-            snow_shot::storage::ApplicationStorage::instance().configuration().value(
-                QStringLiteral("context_menu_shortcuts/edit_with_snow_shot")),
-            false);
-        if (!shellRegistration.setMode(
-                snow_shot::platform::windows::ShellContextMenuRegistration::modeFromValue(
-                    snow_shot::storage::ApplicationStorage::instance()
-                        .configuration()
-                        .value(QStringLiteral("system/context_menu_mode"))
-                        .toString()),
-                contextMenuShortcuts.isEmpty() ? QString()
-                                               : contextMenuShortcuts.first().portableText,
-                &shellRegistrationError)) {
-            snow_shot::app::reportStartupRegistrationFailure(shellRegistrationError);
+        snow_shot::platform::windows::removeExpiredShellBatches(
+            snow_shot::platform::windows::shellBatchDirectory(
+                snow_shot::app::edition::isMini, snow_shot::app::distribution::isStoreManaged()));
+        const snow_shot::platform::windows::ShellContextMenuRegistration registration;
+        const auto result = registration.change(registration.preferences(
+            snow_shot::storage::ApplicationStorage::instance().configuration().snapshot()));
+        if (!result.success) {
+            snow_shot::app::reportStartupRegistrationFailure(result.error);
         }
 #endif
 #ifndef Q_OS_MACOS
@@ -805,6 +829,7 @@ int main(int argc, char* argv[]) {
                 applicationController.handleLaunchRequest(
                     snow_shot::update::normalStartupArguments(arguments));
             });
+        singleInstance.finishPrimaryStartup();
     });
     if (administratorRestart)
         applicationController.showMainWindow();
@@ -821,5 +846,10 @@ int main(int argc, char* argv[]) {
                            [&applicationController] { applicationController.requestScreenshot(); });
         break;
     }
-    return QApplication::exec();
+    const int exitCode = QApplication::exec();
+    if (exitCode != 0)
+        snow_shot::diagnostics::logEvent(QStringLiteral("snow_shot.app"),
+                                         QStringLiteral("application.event_loop_exit"),
+                                         {{QStringLiteral("exit_code"), exitCode}}, QtWarningMsg);
+    return exitCode;
 }

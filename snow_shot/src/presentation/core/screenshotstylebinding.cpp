@@ -9,12 +9,13 @@
 #include <QDebug>
 #include <QPointer>
 #include <numbers>
+#include <utility>
 
 namespace snow_shot::presentation {
 ScreenshotStyleBinding::ScreenshotStyleBinding(ScreenshotToolPalette& palette,
                                                SnowCanvasWidget& canvas, QObject* parent,
                                                Replicate replicate, Save save)
-    : QObject(parent) {
+    : QObject(parent), m_previewCanvas(&canvas) {
     auto& storage = storage::ApplicationStorage::instance();
     if (storage.isInitialized()) {
         const auto refreshColor = [source = QPointer<ScreenshotToolPalette>(&palette),
@@ -33,6 +34,33 @@ ScreenshotStyleBinding::ScreenshotStyleBinding(ScreenshotToolPalette& palette,
             if (color)
                 source->setStyleToolbarState(target->canvasStyleToolbarState());
         };
+        const auto refreshStyles = [source = QPointer<ScreenshotToolPalette>(&palette),
+                                    target = QPointer<SnowCanvasWidget>(&canvas)] {
+            if (!source || !target)
+                return;
+            const auto defaults = screenshotCanvasToolStyleDefaults();
+            if (!target->setTextAndArrowCreationStyles(defaults)) {
+                qWarning("Unable to apply text and arrow creation preferences");
+                return;
+            }
+            if (source && target) {
+                source->rememberTextAndArrowCreationStyles(defaults);
+                source->setStyleToolbarState(target->canvasStyleToolbarState());
+            }
+        };
+        refreshStyles();
+        connect(&storage.configuration(), &storage::ConfigurationStore::valuesCommitted, this,
+                [refreshStyles](storage::ConfigurationWriteOrigin,
+                                const QMap<QString, QJsonValue>& previous,
+                                const QMap<QString, QJsonValue>& values) {
+                    for (auto it = values.cbegin(); it != values.cend(); ++it) {
+                        if (isScreenshotTextOrArrowStyleKey(it.key()) &&
+                            previous.value(it.key()) != it.value()) {
+                            refreshStyles();
+                            break;
+                        }
+                    }
+                });
         refreshColor();
         connect(&storage.configuration(), &storage::ConfigurationStore::valueChanged, this,
                 [refreshColor](const QString& key, const QJsonValue&) {
@@ -67,6 +95,28 @@ ScreenshotStyleBinding::ScreenshotStyleBinding(ScreenshotToolPalette& palette,
             qWarning() << "Unable to apply canvas style edit";
             return false;
         });
+    const auto clearPreview = [this, guard = QPointer<QObject>(this)] {
+        if (!guard || !std::exchange(m_previewInProgress, false) || !m_previewCanvas)
+            return false;
+        return m_previewCanvas->clearStylePreview();
+    };
+    palette.setStylePreviewHandlers(
+        [this, guard = QPointer<QObject>(this)](const SnowCanvasStyleEdit& edit) {
+            if (!guard || !m_previewCanvas)
+                return false;
+            const bool previewed = m_previewCanvas->previewStyleEdit(edit);
+            if (guard)
+                m_previewInProgress = previewed;
+            return previewed;
+        },
+        clearPreview, [clearPreview] { static_cast<void>(clearPreview()); });
+    connect(&canvas, &SnowCanvasWidget::textStylePreviewFinishedForExport, &palette,
+            &ScreenshotToolPalette::cancelNumericSliderEdits);
+    connect(&canvas, &SnowCanvasWidget::styleToolbarStateChanged, this,
+            [this, source = QPointer<ScreenshotToolPalette>(&palette)] {
+                if (m_previewInProgress && source)
+                    source->cancelNumericSliderEdits();
+            });
     // Restore after tool handlers have synchronized the canvas and materialized its editors.
     connect(&palette, &ScreenshotToolPalette::watermarkActivated, this,
             [source = QPointer<ScreenshotToolPalette>(&palette),
@@ -101,6 +151,11 @@ ScreenshotStyleBinding::ScreenshotStyleBinding(ScreenshotToolPalette& palette,
             });
 }
 
+ScreenshotStyleBinding::~ScreenshotStyleBinding() {
+    if (std::exchange(m_previewInProgress, false) && m_previewCanvas)
+        m_previewCanvas->clearStylePreview();
+}
+
 void replicateScreenshotStyleEdit(SnowCanvasWidget& peer, const SnowCanvasStyleEdit& edit) {
     // Document and creation styles are already shared by the screenshot runtime. Applying
     // a text patch again through an idle viewport would bypass an active draft's ownership.
@@ -118,6 +173,9 @@ bool stepScreenshotStyle(ScreenshotToolPalette& palette, SnowCanvasWidget& canva
         canvas.canvasStyleToolbarState().source == SnowCanvasStyleToolbarSource::SelectedAngle) {
         return canvas.adjustAngleValue(direction * (fine ? 0.1 : 1.0) * std::numbers::pi / 180.0);
     }
+    if (canvas.canvasTool() == SnowCanvasTool::Bracket &&
+        canvas.canvasBracketStyle().symbolType != SnowCanvasSymbolType::Bracket)
+        return canvas.stepSymbolWidth(direction);
     const auto activeTool = activeToolForCanvasTool(canvas.canvasTool());
     if (activeTool && strokeWidthWheelTarget(*activeTool))
         return palette.stepStrokeWidth(direction);

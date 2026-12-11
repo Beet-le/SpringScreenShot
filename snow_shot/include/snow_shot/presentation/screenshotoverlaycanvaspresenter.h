@@ -46,6 +46,8 @@ class ScreenshotOverlayCanvasPresenter final {
                                      const QColor& cursorColor, const QColor& monitorCenterColor,
                                      const QColor& selectionCenterColor = Qt::transparent) const;
     void clearGuideLines(const ScreenshotDisplaySession& displaySession) const;
+    void updateSelectionGridGuide(ScreenshotOverlayWindow* owner, const QRectF& bounds,
+                                  const QColor& color) const;
     void setOverlayCursor(ScreenshotOverlayWindow* overlay,
                           ScreenshotSelectionDragMode dragMode) const;
     static void setOverlayEffectCursor(ScreenshotOverlayWindow* overlay,
@@ -55,7 +57,8 @@ class ScreenshotOverlayCanvasPresenter final {
     void setCanvasTool(const ScreenshotDisplaySession& displaySession, SnowCanvasTool tool) const;
     void refreshCanvasCreationStyles(const ScreenshotDisplaySession& displaySession,
                                      const SnowCanvasStyleDefaults& defaults) const;
-    [[nodiscard]] bool resetEditingState(const ScreenshotDisplaySession& displaySession) const;
+    [[nodiscard]] bool resetEditingState(const ScreenshotDisplaySession& displaySession,
+                                         bool preserveTool) const;
     [[nodiscard]] bool tryCurrentRectangleStyle(const ScreenshotDisplaySession& displaySession,
                                                 SnowCanvasShapeStyle* outStyle) const;
     [[nodiscard]] SnowCanvasShapeStyle
@@ -94,6 +97,7 @@ class ScreenshotOverlayCanvasPresenter final {
   private:
     OverlayFactory m_ensureOverlay;
     mutable QPointer<ScreenshotOverlayWindow> m_guideLineOwner;
+    mutable QPointer<ScreenshotOverlayWindow> m_selectionGridGuideOwner;
 };
 
 #endif // SNOW_SHOT_PRESENTATION_SCREENSHOTOVERLAYCANVASPRESENTER_H

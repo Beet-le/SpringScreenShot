@@ -13,13 +13,26 @@
 bool paintScreenshotRecognitionOverlay(QPainter& painter,
                                        const ScreenshotRecognitionImageSnapshot& snapshot,
                                        const QTransform& canvasToPainter,
-                                       const std::function<bool()>& cancelled) {
+                                       const std::function<bool()>& cancelled,
+                                       std::optional<Qt::TransformationMode> upscalingMode) {
     const auto stopped = [&] { return cancelled && cancelled(); };
     if (stopped())
         return false;
     if (!snapshot.filteredImage.isNull() && snapshot.filteredCanvasRect.isValid()) {
         painter.save();
-        painter.setTransform(canvasToPainter, true);
+        painter.setTransform(snapshot.filteredToCanvas * canvasToPainter, true);
+        if (upscalingMode) {
+            const auto device = painter.deviceTransform();
+            // Measure along the raster axes so a quarter turn keeps each extent with its source.
+            const QSizeF targetPixels(
+                snapshot.filteredCanvasRect.width() * std::hypot(device.m11(), device.m12()),
+                snapshot.filteredCanvasRect.height() * std::hypot(device.m21(), device.m22()));
+            const QSize sourcePixels = snapshot.filteredImage.size();
+            const bool smooth = targetPixels.toSize() != sourcePixels &&
+                                !snowCanvasUsesNearestNeighborForUpscaling(
+                                    *upscalingMode, sourcePixels, targetPixels);
+            painter.setRenderHint(QPainter::SmoothPixmapTransform, smooth);
+        }
         painter.drawImage(snapshot.filteredCanvasRect, snapshot.filteredImage);
         painter.restore();
     }
@@ -85,7 +98,8 @@ QImage renderScreenshotRecognitionImage(const ScreenshotRecognitionImageSnapshot
             style.backgroundOpacityPercent == 0 && snapshot.outputOpacity == 1.0)
             return snapshot.image;
     }
-    QImage image = snowCanvasConvertImage(snapshot.image, QImage::Format_ARGB32_Premultiplied);
+    const QImage background = ScreenshotResultCompositor::normalizeImage(snapshot.image);
+    QImage image = background;
     if (!snowCanvasDetachImage(image))
         return {};
     image.setDevicePixelRatio(1.0);
@@ -104,13 +118,13 @@ QImage renderScreenshotRecognitionImage(const ScreenshotRecognitionImageSnapshot
         prepared = snapshot;
         ScreenshotOcrPresentation presentation;
         presentation.lines = snapshot.lines;
-        prepareScreenshotOcrTextColors(presentation, snapshot.image, rect);
+        prepareScreenshotOcrTextColors(presentation, background, rect);
         if (stopped())
             return {};
-        prepareScreenshotOcrFillColors(presentation, snapshot.image, rect, false);
+        prepareScreenshotOcrFillColors(presentation, background, rect, false);
         QRect filteredPixels;
         prepared->filteredImage = renderScreenshotOcrFilteredImage(
-            snapshot.image, rect, presentation, {}, std::max<qreal>(1.0, canvasToPixels.m11()),
+            background, rect, presentation, {}, std::max<qreal>(1.0, canvasToPixels.m11()),
             &filteredPixels);
         prepared->filteredCanvasRect =
             screenshotOcrFilteredImageCanvasRect(rect, snapshot.image.size(), filteredPixels);
@@ -143,16 +157,14 @@ QImage renderScreenshotRecognitionImage(const ScreenshotRecognitionImageSnapshot
             style = compactedScreenshotResultStyle(style, *plan);
         }
     }
-    const auto background = style.backgroundOpacityPercent > 0
-                                ? renderScreenshotSelectionBackground(
-                                      snapshot.backgroundSources.isEmpty()
-                                          ? QList<CanvasExportSource>{{snapshot.image, rect}}
-                                          : snapshot.backgroundSources,
-                                      rect, sourcePixelSize, style, backgroundPlan.get(), cancelled)
-                                : QImage{};
-    if (style.backgroundOpacityPercent > 0 && background.isNull())
-        return {};
-    return stopped() ? QImage{}
-                     : ScreenshotResultCompositor::compose(image, style, 1.0,
-                                                           snapshot.outputOpacity, background);
+    if (!style.shouldRenderBackground())
+        return stopped()
+                   ? QImage{}
+                   : ScreenshotResultCompositor::compose(image, style, 1.0, snapshot.outputOpacity);
+    const auto sources = snapshot.backgroundSources.isEmpty()
+                             ? QList<CanvasExportSource>{{background, rect}}
+                             : snapshot.backgroundSources;
+    return composeScreenshotSelectionWithBackground(image, sources, rect, sourcePixelSize, style,
+                                                    backgroundPlan.get(), cancelled,
+                                                    snapshot.outputOpacity);
 }

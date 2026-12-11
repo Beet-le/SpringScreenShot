@@ -1,3 +1,4 @@
+#include "snow_shot/presentation/capture/nativecapturefailure.h"
 #include "snow_shot/runtime/runtimeactivitytracker.h"
 #include "screenshotcaptureworker.h"
 #include "snow_shot/diagnostics/diagnostics.h"
@@ -14,6 +15,7 @@
 #include <QDebug>
 #include <QImage>
 #include <QMetaObject>
+#include <QStringList>
 
 #include <limits>
 #include <algorithm>
@@ -39,10 +41,6 @@ ScreenshotCaptureBackend backendFromNative(std::uint8_t backend) {
     }
 }
 
-QString nativeCaptureError(const char* fallback) {
-    const char* message = snow_capture_last_error_message();
-    return QString::fromUtf8(message != nullptr && *message != '\0' ? message : fallback);
-}
 } // namespace
 
 ScreenshotCaptureWorker::~ScreenshotCaptureWorker() {
@@ -58,12 +56,14 @@ void ScreenshotCaptureWorker::prepare(quint64 requestId,
     postPrepared(requestId, coordinator, ok);
 }
 
-bool ScreenshotCaptureWorker::applyLayoutRevision(quint64 revision) {
+bool ScreenshotCaptureWorker::applyLayoutRevision(quint64 revision, bool forCapture) {
 #ifdef Q_OS_WIN
-    const bool ok = snow_capture_desktop_session_recover(m_session) != 0;
+    const bool ok = (forCapture ? snow_capture_desktop_session_refresh_layout_for_capture(m_session)
+                                : snow_capture_desktop_session_recover(m_session)) != 0;
     if (!ok)
         snow_capture_desktop_session_destroy(std::exchange(m_session, nullptr));
 #else
+    Q_UNUSED(forCapture);
     const bool ok = snow_capture_desktop_session_refresh_layout(m_session) != 0;
 #endif
     if (ok)
@@ -94,14 +94,15 @@ void ScreenshotCaptureWorker::capture(const ScreenshotCaptureRequest& request,
     captureResult.layoutRevision = request.layoutRevision;
     captureResult.purpose = request.purpose;
     if (!ensureSession(request.excludedWindowIds)) {
-        captureResult.errorMessage = nativeCaptureError("Failed to create desktop capture session");
+        captureResult.failure =
+            snow_shot::lastCaptureFailure("Failed to create desktop capture session");
         postCaptureResult(coordinator, std::move(captureResult));
         return;
     }
     SNOW_SHOT_CAPTURE_PERF_MILESTONE("capture.session_ready");
     const bool revisionChanged = request.layoutRevision != m_layoutRevision;
-    if (revisionChanged && !applyLayoutRevision(request.layoutRevision)) {
-        captureResult.errorMessage = nativeCaptureError("Failed to snapshot desktop layout");
+    if (revisionChanged && !applyLayoutRevision(request.layoutRevision, true)) {
+        captureResult.failure = snow_shot::lastCaptureFailure("Failed to snapshot desktop layout");
         postCaptureResult(coordinator, std::move(captureResult));
         return;
     }
@@ -112,7 +113,8 @@ void ScreenshotCaptureWorker::capture(const ScreenshotCaptureRequest& request,
         SNOW_SHOT_CAPTURE_PERF_SCOPE("capture.layout_snapshot");
         layout.reset(snow_capture_desktop_session_layout_snapshot(m_session, 0));
         if (!layout) {
-            captureResult.errorMessage = nativeCaptureError("Failed to snapshot desktop layout");
+            captureResult.failure =
+                snow_shot::lastCaptureFailure("Failed to snapshot desktop layout");
             postCaptureResult(coordinator, std::move(captureResult));
             return;
         }
@@ -158,7 +160,7 @@ void ScreenshotCaptureWorker::capture(const ScreenshotCaptureRequest& request,
             prepared.displays.push_back(std::move(display));
         }
         if (!validLayout) {
-            captureResult.errorMessage = QStringLiteral("Invalid desktop layout snapshot");
+            captureResult.failure = QStringLiteral("Invalid desktop layout snapshot");
             postCaptureResult(coordinator, std::move(captureResult));
             return;
         }
@@ -182,6 +184,8 @@ void ScreenshotCaptureWorker::capture(const ScreenshotCaptureRequest& request,
     }
     nativeRequest.cancellation_token = cancellationToken;
 
+    if (request.beforeAcquisition)
+        request.beforeAcquisition();
     SnowCaptureScreenshotResult* nativeResult = nullptr;
     {
         SNOW_SHOT_CAPTURE_PERF_SCOPE("capture.native_ffi");
@@ -191,12 +195,16 @@ void ScreenshotCaptureWorker::capture(const ScreenshotCaptureRequest& request,
     }
     SNOW_SHOT_CAPTURE_PERF_MILESTONE("capture.native_returned");
     if (nativeResult == nullptr) {
-        captureResult.errorMessage = nativeCaptureError("Screenshot capture failed");
+        captureResult.failure = snow_shot::lastCaptureFailure("Screenshot capture failed");
+        if (captureResult.failure.firstFrameTimeout()) {
+            postCaptureResult(coordinator, std::move(captureResult));
+            return;
+        }
         std::unique_ptr<SnowCaptureDesktopSession, decltype(&snow_capture_desktop_session_destroy)>
             retiredSession(nullptr, snow_capture_desktop_session_destroy);
         if (snow_capture_desktop_session_reset_to_prepared(m_session) == 0) {
             qWarning("Failed to reset desktop capture session: %s",
-                     qPrintable(nativeCaptureError("Unknown reset error")));
+                     qPrintable(snow_shot::lastCaptureFailure("Unknown reset error").detail));
             // A worker can retain its initialization error until the session is recreated.
             retiredSession.reset(std::exchange(m_session, nullptr));
         }
@@ -273,8 +281,9 @@ void ScreenshotCaptureWorker::capture(const ScreenshotCaptureRequest& request,
         captureResult.displays.push_back(std::move(display));
     }
 
-    if (!valid && captureResult.errorMessage.isEmpty()) {
-        captureResult.errorMessage = nativeCaptureError("Screenshot capture returned invalid data");
+    if (!valid && !captureResult.failure.failed()) {
+        captureResult.failure =
+            snow_shot::lastCaptureFailure("Screenshot capture returned invalid data");
     }
     if (!valid) {
         captureResult.displays.clear();
@@ -297,7 +306,8 @@ bool ScreenshotCaptureWorker::ensureSession(const QVector<std::uint32_t>& exclud
         return true;
     }
 
-    // Backend policy and exclusions are fixed at creation, including for prewarmed sessions.
+    // Reuse the session while its requested policy and exclusions stay the same. Native Auto
+    // can update its preferred backend as the display configuration changes.
     m_layoutRevision = 0;
     if (m_session != nullptr) {
         snow_capture_desktop_session_destroy(m_session);
@@ -309,7 +319,8 @@ bool ScreenshotCaptureWorker::ensureSession(const QVector<std::uint32_t>& exclud
     config.capture_backend = backend;
     config.exclusions.windows = excludedWindowIds.constData();
     config.exclusions.window_count = static_cast<size_t>(excludedWindowIds.size());
-#if defined(Q_OS_WIN) || defined(_WIN32)
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    // ScreenCaptureKit and the Windows desktop path both produce BGRA natively.
     config.pixel_format = SNOW_CAPTURE_PIXEL_FORMAT_BGRA8;
 #endif
     m_session = snow_capture_desktop_session_create(&config);
@@ -349,7 +360,7 @@ bool ScreenshotCaptureWorker::prepareSessionIfNeeded() {
         return true;
     }
     qWarning("Failed to prepare desktop capture session: %s",
-             qPrintable(nativeCaptureError("Unknown preparation error")));
+             qPrintable(snow_shot::lastCaptureFailure("Unknown preparation error").detail));
     snow_capture_desktop_session_destroy(std::exchange(m_session, nullptr));
     return false;
 }
@@ -371,13 +382,24 @@ void ScreenshotCaptureWorker::postPrepared(
 
 void ScreenshotCaptureWorker::postCaptureResult(
     const QPointer<ScreenshotCaptureCoordinator>& coordinator, ScreenshotCaptureResult result) {
+    QJsonObject fields{{QStringLiteral("operation"), QString::number(result.requestId)},
+                       {QStringLiteral("count"), result.displays.size()},
+                       {QStringLiteral("outcome"), result.succeeded ? QStringLiteral("succeeded")
+                                                   : coordinator.isNull()
+                                                       ? QStringLiteral("cancelled")
+                                                       : QStringLiteral("failed")}};
+    if (result.succeeded) {
+        QStringList displayBackends;
+        displayBackends.reserve(result.displays.size());
+        for (const auto& display : result.displays) {
+            displayBackends.append(QString::number(static_cast<int>(display.backend)));
+        }
+        // Structured diagnostics store scalar fields. Keep the backend codes in display order.
+        fields.insert(QStringLiteral("display_backends"), displayBackends.join(u','));
+        fields.insert(QStringLiteral("preferred_backend"), static_cast<int>(m_sessionBackend));
+    }
     snow_shot::diagnostics::logEvent(
-        QStringLiteral("snow_shot.capture"), QStringLiteral("capture.finished"),
-        {{QStringLiteral("operation"), QString::number(result.requestId)},
-         {QStringLiteral("count"), result.displays.size()},
-         {QStringLiteral("outcome"), result.succeeded       ? QStringLiteral("succeeded")
-                                     : coordinator.isNull() ? QStringLiteral("cancelled")
-                                                            : QStringLiteral("failed")}},
+        QStringLiteral("snow_shot.capture"), QStringLiteral("capture.finished"), fields,
         result.succeeded || coordinator.isNull() ? QtInfoMsg : QtWarningMsg);
     if (coordinator.isNull()) {
         return;

@@ -4,11 +4,10 @@ use snow_draw_engine_document::{
 use snow_draw_engine_model::DocumentModel;
 
 use crate::{
-    Editor, SelectionArrowState, SelectionBounds, SelectionRectState,
+    Editor, SelectionArrowState, SelectionBounds, SelectionFrameStyle, SelectionRectState,
     geometry::{
         selection_bounds_from_selection, selection_bounds_include_local_rect,
-        selection_frame_padding_for_members, selection_outline_for_rect,
-        text_selection_frame_padding,
+        selection_outline_for_rect,
     },
     state::{
         ArrowHitTarget, AxisAlignedBounds, InteractionState, SelectionState, ToolSelectionScope,
@@ -75,17 +74,15 @@ impl Editor {
         self.set_selection_state(Vec::new(), None);
     }
 
-    pub(crate) fn selection_frame_padding_for_selected_members(
+    pub(crate) fn selection_frame_style(
         &self,
         document: &DocumentModel,
         elements: &[SelectionRectState],
         arrows: &[SelectionArrowState],
-    ) -> f64 {
-        if arrows.is_empty() && elements.len() == 1 && document.text(elements[0].id).is_ok() {
-            text_selection_frame_padding(self.camera().zoom)
-        } else {
-            selection_frame_padding_for_members(self.camera().zoom, elements.len(), arrows.len())
-        }
+    ) -> SelectionFrameStyle {
+        let single_text =
+            matches!(elements, [item] if arrows.is_empty() && document.text(item.id).is_ok());
+        SelectionFrameStyle::for_members(elements, arrows, single_text)
     }
 
     pub(crate) fn toggle_selection(&mut self, document: &DocumentModel, id: ElementId) {
@@ -222,10 +219,7 @@ impl Editor {
     ) {
         if self.shape_text_has_invalid_target(document)
             || self.speech_bubble_has_missing_target(document)
-            || self
-                .state
-                .interaction
-                .contains_missing_document_target(document)
+            || self.state.interaction.has_invalid_document_target(document)
         {
             self.cancel_interaction();
         }
@@ -319,9 +313,6 @@ impl Editor {
     }
 
     pub(crate) fn set_hovered_element(&mut self, hovered_element: Option<ElementId>) {
-        if self.state.ui.free_draw_hover_position.take().is_some() {
-            self.bump_overlay_state_revision();
-        }
         if self.state.ui.hovered_element != hovered_element {
             self.state.ui.hovered_element = hovered_element;
             self.bump_overlay_state_revision();

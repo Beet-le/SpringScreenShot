@@ -19,6 +19,7 @@
 #include <limits>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -54,13 +55,11 @@ class FilterWorkerPool {
         Barrier* barrier = nullptr;
     };
 
-    FilterWorkerPool() {
+    explicit FilterWorkerPool(std::chrono::milliseconds expiry = std::chrono::seconds(2))
+        : m_expiry(expiry) {
         const int ideal = QThread::idealThreadCount();
-        const int count = std::min(8, std::max(1, ideal > 0 ? ideal - 1 : 1));
-        m_threads.reserve(static_cast<std::size_t>(count));
-        for (int index = 0; index < count; ++index) {
-            m_threads.emplace_back([this] { workerLoop(); });
-        }
+        m_workerLimit = static_cast<std::size_t>(
+            std::clamp(ideal > 1 ? ideal - 1 : 1, 1, static_cast<int>(m_threads.size())));
     }
 
     ~FilterWorkerPool() {
@@ -70,17 +69,28 @@ class FilterWorkerPool {
         }
         m_ready.notify_all();
         for (std::thread& thread : m_threads) {
-            thread.join();
+            if (thread.joinable()) {
+                thread.join();
+            }
         }
     }
 
     std::size_t workerCount() const {
-        return m_threads.size();
+        return m_workerLimit;
     }
 
     void submit(Task task) {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_busyWorkers + m_tasks.size() >= m_liveWorkers && m_liveWorkers < m_workerLimit) {
+                // Allocate a thread before publishing the job. If construction throws,
+                // the caller still owns the unsubmitted job and its barrier slot.
+                auto slot =
+                    std::find_if(m_threads.begin(), m_threads.end(),
+                                 [](const std::thread& thread) { return !thread.joinable(); });
+                *slot = std::thread([this, slot] { workerLoop(*slot); });
+                ++m_liveWorkers;
+            }
             m_tasks.push_back(task);
         }
         m_ready.notify_one();
@@ -92,19 +102,25 @@ class FilterWorkerPool {
     }
 
   private:
-    void workerLoop() {
+    void workerLoop(std::thread& self) {
         g_insideFilterWorker = true;
+        std::unique_lock<std::mutex> lock(m_mutex);
         for (;;) {
-            Task task;
-            {
-                std::unique_lock<std::mutex> lock(m_mutex);
-                m_ready.wait(lock, [this] { return m_stopping || !m_tasks.empty(); });
-                if (m_stopping && m_tasks.empty()) {
-                    return;
-                }
-                task = m_tasks.front();
-                m_tasks.pop_front();
+            if (!m_ready.wait_for(lock, m_expiry,
+                                  [this] { return m_stopping || !m_tasks.empty(); })) {
+                // No pool state is accessed after unlocking on return. The slot is
+                // reusable immediately and the system can reclaim the thread's stack.
+                self.detach();
+                --m_liveWorkers;
+                return;
             }
+            if (m_stopping && m_tasks.empty()) {
+                return;
+            }
+            const Task task = m_tasks.front();
+            m_tasks.pop_front();
+            ++m_busyWorkers;
+            lock.unlock();
             std::exception_ptr failure;
             try {
                 task.invoke(task.context, task.begin, task.end);
@@ -115,7 +131,7 @@ class FilterWorkerPool {
                 failure = std::current_exception();
             }
             {
-                std::lock_guard<std::mutex> lock(task.barrier->mutex);
+                std::lock_guard<std::mutex> barrierLock(task.barrier->mutex);
                 if (failure && task.barrier->failure == nullptr) {
                     task.barrier->failure = failure;
                 }
@@ -127,21 +143,25 @@ class FilterWorkerPool {
 #endif
                 task.barrier->ready.notify_one();
             }
+            lock.lock();
+            --m_busyWorkers;
         }
     }
 
     std::mutex m_mutex;
     std::condition_variable m_ready;
     std::deque<Task> m_tasks;
-    std::vector<std::thread> m_threads;
+    std::array<std::thread, 8> m_threads;
+    const std::chrono::milliseconds m_expiry;
+    std::size_t m_workerLimit;
+    std::size_t m_liveWorkers = 0;
+    std::size_t m_busyWorkers = 0;
     bool m_stopping = false;
 };
 
-// Process-lifetime worker pool for the synchronous row kernels. Every dispatch
-// joins its jobs through wait() before returning, so the task queue is empty
-// whenever no rendering call is on the stack and the destructor (which runs at
-// process exit) only wakes and joins idle workers. Keep this contract: never
-// dispatch filter work from static destructors or other post-main code.
+// Every dispatch joins its jobs through wait() before returning. Short-lived
+// idle workers keep consecutive filter frames warm without holding their
+// stacks for the lifetime of the renderer.
 FilterWorkerPool& workerPool() {
     static FilterWorkerPool pool;
     return pool;
@@ -436,6 +456,10 @@ class EmbossResponse {
         return qRgba(gray, gray, gray, alpha);
     }
 
+    const double* table() const {
+        return m_gray.data();
+    }
+
   private:
     std::array<double, 1531> m_gray;
 };
@@ -446,6 +470,10 @@ struct EmbossRow {
     const QRgb* center;
     int lastX;
     int radius;
+
+    EmbossRow(const QRgb* negativeRow, const QRgb* positiveRow, const QRgb* centerRow, int width)
+        : negative(negativeRow), positive(positiveRow), center(centerRow), lastX(width - 1),
+          radius(1) {}
 
     EmbossRow(ConstImageView source, int y, int samplingRadius)
         : lastX(source.width - 1), radius(samplingRadius) {
@@ -458,14 +486,104 @@ struct EmbossRow {
         center = line(y);
     }
 
-    QRgb pixel(int x, const EmbossResponse& response) const {
-        return response.pixel(negative[qMax(0, x - radius)], positive[qMin(lastX, x + radius)],
-                              qAlpha(center[x]));
+    template <bool Masked>
+    void renderSpan(QRgb* destination, int left, int right, const EmbossResponse& response,
+                    const uchar* mask, int maskOriginX, int constantMix, bool useSimd) const {
+        const auto paint = [&](int x, QRgb from, QRgb to) {
+            const int mix = Masked ? mask[x - maskOriginX] : constantMix;
+            if (mix == 0)
+                return;
+            const QRgb embossed = response.pixel(from, to, qAlpha(center[x]));
+            destination[x] =
+                mix == 255 ? embossed : blendPremultiplied(destination[x], embossed, mix);
+        };
+        if (useSimd) {
+            const int first = qBound(left, radius, right);
+            const int last = qBound(first, lastX - radius + 1, right);
+            if (last - first >= 8) {
+                forEachPixel(left, first, paint);
+                const auto* coverage = Masked ? mask + (first - maskOriginX) : nullptr;
+                left = first + detail::embossSpanAvx2(negative + (first - radius),
+                                                      positive + (first + radius), center + first,
+                                                      destination + first, coverage, last - first,
+                                                      response.table(), constantMix);
+            }
+        }
+        forEachPixel(left, right, paint);
+    }
+
+    template <class Paint> void forEachPixel(int left, int right, Paint paint) const {
+        // Only the border pixels need to clamp their neighboring samples.
+        const int interiorStart = qBound(left, radius, right);
+        const int interiorEnd = qBound(interiorStart, lastX - radius + 1, right);
+        for (int x = left; x < interiorStart; ++x)
+            paint(x, negative[qMax(0, x - radius)], positive[qMin(lastX, x + radius)]);
+        for (int x = interiorStart; x < interiorEnd; ++x)
+            paint(x, negative[x - radius], positive[x + radius]);
+        for (int x = interiorEnd; x < right; ++x)
+            paint(x, negative[qMax(0, x - radius)], positive[qMin(lastX, x + radius)]);
     }
 };
 
+std::optional<std::size_t> embossAdjacentRows(QImage& image, const Parameters& parameters,
+                                              bool singleThreaded) {
+    constexpr int bandHeight = 64;
+    const int width = image.width();
+    const int height = image.height();
+    if (height <= bandHeight || width > std::numeric_limits<int>::max() / bandHeight ||
+        embossSamplingRadius(parameters) != 1) {
+        return std::nullopt;
+    }
+    const int bandCount = 1 + (height - 1) / bandHeight;
+    const auto rowSize = static_cast<std::size_t>(width);
+    const auto rowBytes = rowSize * sizeof(QRgb);
+    snow::memory::PixelArray<QRgb> storage;
+    try {
+        storage.resize((static_cast<std::size_t>(bandCount) * 4 - 2) * rowSize);
+    } catch (const std::bad_alloc&) {
+        return std::nullopt;
+    }
+    const ImageView pixels = view(image);
+    const auto imageRow = [pixels](int y) {
+        return reinterpret_cast<QRgb*>(pixels.data + static_cast<qsizetype>(y) * pixels.stride);
+    };
+    const auto scratchRow = [&](std::size_t y) { return storage.data() + y * rowSize; };
+    const std::size_t historyOffset = static_cast<std::size_t>(bandCount - 1) * 2;
+    // Save both sides of every band boundary before any worker can overwrite them.
+    for (int band = 1; band < bandCount; ++band) {
+        const auto seam = static_cast<std::size_t>(band - 1) * 2;
+        std::memcpy(scratchRow(seam), imageRow(band * bandHeight - 1), rowBytes);
+        std::memcpy(scratchRow(seam + 1), imageRow(band * bandHeight), rowBytes);
+    }
+    const EmbossResponse response(normalizedStrength(parameters.strength) * kEmbossStrengthScale);
+    return parallelRows(bandCount, width * bandHeight, singleThreaded, [&](int begin, int end) {
+        for (int band = begin; band < end; ++band) {
+            const auto index = static_cast<std::size_t>(band);
+            const int first = band * bandHeight;
+            const int last = first + std::min(bandHeight, height - first) - 1;
+            auto* current = scratchRow(historyOffset + index * 2);
+            auto* previous = scratchRow(historyOffset + index * 2 + 1);
+            for (int y = first; y <= last; ++y) {
+                auto* destination = imageRow(y);
+                std::memcpy(current, destination, rowBytes);
+                const auto* negative =
+                    y == first ? (band == 0 ? current : scratchRow((index - 1) * 2)) : previous;
+                const auto* positive = y < last          ? imageRow(y + 1)
+                                       : y == height - 1 ? current
+                                                         : scratchRow(index * 2 + 1);
+                const EmbossRow row(negative, positive, current, width);
+                row.forEachPixel(0, width, [&](int x, QRgb from, QRgb to) {
+                    destination[x] = response.pixel(from, to, qAlpha(current[x]));
+                });
+                std::swap(current, previous);
+            }
+        }
+    });
+}
+
 std::size_t embossRect(const QImage& source, QImage& destination, const QRect& pixels,
-                       const Parameters& parameters, int constantMix, bool singleThreaded) {
+                       const Parameters& parameters, int constantMix,
+                       const ExecutionOptions& options) {
     if (pixels.isEmpty() || constantMix <= 0) {
         return 0;
     }
@@ -475,25 +593,23 @@ std::size_t embossRect(const QImage& source, QImage& destination, const QRect& p
                                     destination.bytesPerLine()};
     const int samplingRadius = embossSamplingRadius(parameters);
     const EmbossResponse response(normalizedStrength(parameters.strength) * kEmbossStrengthScale);
-    return parallelRows(pixels.height(), pixels.width(), singleThreaded, [&](int begin, int end) {
-        for (int localY = begin; localY < end; ++localY) {
-            const int y = pixels.top() + localY;
-            const EmbossRow row(sourceView, y, samplingRadius);
-            auto* destinationLine = reinterpret_cast<QRgb*>(
-                destinationView.data + static_cast<qsizetype>(y) * destinationView.stride);
-            for (int x = pixels.left(); x <= pixels.right(); ++x) {
-                const QRgb embossed = row.pixel(x, response);
-                destinationLine[x] = constantMix >= 255 ? embossed
-                                                        : blendPremultiplied(destinationLine[x],
-                                                                             embossed, constantMix);
+    const bool useSimd = !options.forceScalar && selectedSimdBackend() == SimdBackend::Avx2;
+    return parallelRows(
+        pixels.height(), pixels.width(), options.singleThreaded, [&](int begin, int end) {
+            for (int localY = begin; localY < end; ++localY) {
+                const int y = pixels.top() + localY;
+                const EmbossRow row(sourceView, y, samplingRadius);
+                auto* destinationLine = reinterpret_cast<QRgb*>(
+                    destinationView.data + static_cast<qsizetype>(y) * destinationView.stride);
+                row.renderSpan<false>(destinationLine, pixels.left(), pixels.right() + 1, response,
+                                      nullptr, 0, constantMix, useSimd);
             }
-        }
-    });
+        });
 }
 
 std::size_t embossMaskedRect(const QImage& source, QImage& destination, AlphaView mask,
                              const QPoint& maskOriginPixels, const QRect& pixels,
-                             const Parameters& parameters, bool singleThreaded) {
+                             const Parameters& parameters, const ExecutionOptions& options) {
     if (pixels.isEmpty()) {
         return 0;
     }
@@ -503,29 +619,24 @@ std::size_t embossMaskedRect(const QImage& source, QImage& destination, AlphaVie
                                     destination.bytesPerLine()};
     const int samplingRadius = embossSamplingRadius(parameters);
     const EmbossResponse response(normalizedStrength(parameters.strength) * kEmbossStrengthScale);
-    return parallelRows(pixels.height(), pixels.width(), singleThreaded, [&](int begin, int end) {
-        for (int localY = begin; localY < end; ++localY) {
-            const int y = pixels.top() + localY;
-            const EmbossRow row(sourceView, y, samplingRadius);
-            auto* destinationLine = reinterpret_cast<QRgb*>(
-                destinationView.data + static_cast<qsizetype>(y) * destinationView.stride);
-            const auto* alphaLine =
-                mask.data + static_cast<qsizetype>(y - maskOriginPixels.y()) * mask.stride;
-            for (int x = pixels.left(); x <= pixels.right(); ++x) {
-                const int mix = alphaLine[x - maskOriginPixels.x()];
-                if (mix == 0) {
-                    continue;
-                }
-                const QRgb embossed = row.pixel(x, response);
-                destinationLine[x] =
-                    mix == 255 ? embossed : blendPremultiplied(destinationLine[x], embossed, mix);
+    const bool useSimd = !options.forceScalar && selectedSimdBackend() == SimdBackend::Avx2;
+    return parallelRows(
+        pixels.height(), pixels.width(), options.singleThreaded, [&](int begin, int end) {
+            for (int localY = begin; localY < end; ++localY) {
+                const int y = pixels.top() + localY;
+                const EmbossRow row(sourceView, y, samplingRadius);
+                auto* destinationLine = reinterpret_cast<QRgb*>(
+                    destinationView.data + static_cast<qsizetype>(y) * destinationView.stride);
+                const auto* alphaLine =
+                    mask.data + static_cast<qsizetype>(y - maskOriginPixels.y()) * mask.stride;
+                row.renderSpan<true>(destinationLine, pixels.left(), pixels.right() + 1, response,
+                                     alphaLine, maskOriginPixels.x(), 255, useSimd);
             }
-        }
-    });
+        });
 }
 
 std::size_t horizontalBoxBlur(const QImage& source, QImage& destination, int radius,
-                              const BoxAverage& average, bool singleThreaded) {
+                              const BoxAverage& average, const ExecutionOptions& options) {
     const int width = source.width();
     const int height = source.height();
     if (radius <= 0) {
@@ -533,10 +644,21 @@ std::size_t horizontalBoxBlur(const QImage& source, QImage& destination, int rad
                     static_cast<std::size_t>(source.sizeInBytes()));
         return 0;
     }
-    return parallelRows(height, width, singleThreaded, [&](int begin, int end) {
+    const ImageView outputView = view(destination);
+    return parallelRows(height, width, options.singleThreaded, [&](int begin, int end) {
+#if defined(Q_PROCESSOR_ARM_64)
+        if (!options.forceScalar && detail::horizontalBoxBlurNeon(view(source), outputView, radius,
+                                                                  average.reciprocal, begin, end))
+            return;
+#else
+        if (!options.forceScalar && selectedSimdBackend() == SimdBackend::Avx2 &&
+            detail::horizontalSmallBoxBlurAvx2(view(source), outputView, radius, begin, end))
+            return;
+#endif
         for (int y = begin; y < end; ++y) {
             const auto* input = reinterpret_cast<const QRgb*>(source.constScanLine(y));
-            auto* output = reinterpret_cast<QRgb*>(destination.scanLine(y));
+            auto* output =
+                reinterpret_cast<QRgb*>(outputView.data + qsizetype(y) * outputView.stride);
             int alpha = 0;
             int red = 0;
             int green = 0;
@@ -562,7 +684,7 @@ std::size_t horizontalBoxBlur(const QImage& source, QImage& destination, int rad
 }
 
 std::size_t verticalBoxBlur(const QImage& source, QImage& destination, int radius,
-                            const BoxAverage& average, bool singleThreaded) {
+                            const BoxAverage& average, const ExecutionOptions& options) {
     const int width = source.width();
     const int height = source.height();
     if (radius <= 0) {
@@ -570,18 +692,26 @@ std::size_t verticalBoxBlur(const QImage& source, QImage& destination, int radiu
                     static_cast<std::size_t>(source.sizeInBytes()));
         return 0;
     }
-    return parallelRows(height, width, singleThreaded, [&](int begin, int end) {
+    const ImageView outputView = view(destination);
+    return parallelRows(height, width, options.singleThreaded, [&](int begin, int end) {
+        int firstColumn = 0;
+        if (!options.forceScalar && selectedSimdBackend() != SimdBackend::Scalar)
+            firstColumn = detail::verticalBoxBlurSimd(view(source), outputView, radius,
+                                                      average.reciprocal, begin, end);
+        if (firstColumn == width)
+            return;
+        const int remainingWidth = width - firstColumn;
         // Pool threads outlive captures; keep pixel scratch within this operation.
-        std::vector<int> sums;
-        sums.assign(static_cast<std::size_t>(width) * 4u, 0);
+        std::vector<int> sums(static_cast<std::size_t>(remainingWidth) * 4u, 0);
         auto* alpha = sums.data();
-        auto* red = alpha + width;
-        auto* green = red + width;
-        auto* blue = green + width;
+        auto* red = alpha + remainingWidth;
+        auto* green = red + remainingWidth;
+        auto* blue = green + remainingWidth;
         for (int offset = -radius; offset <= radius; ++offset) {
             const auto* line = reinterpret_cast<const QRgb*>(
-                source.constScanLine(qBound(0, begin + offset, height - 1)));
-            for (int x = 0; x < width; ++x) {
+                                   source.constScanLine(qBound(0, begin + offset, height - 1))) +
+                               firstColumn;
+            for (int x = 0; x < remainingWidth; ++x) {
                 alpha[x] += qAlpha(line[x]);
                 red[x] += qRed(line[x]);
                 green[x] += qGreen(line[x]);
@@ -589,15 +719,19 @@ std::size_t verticalBoxBlur(const QImage& source, QImage& destination, int radiu
             }
         }
         for (int y = begin; y < end; ++y) {
-            auto* output = reinterpret_cast<QRgb*>(destination.scanLine(y));
-            for (int x = 0; x < width; ++x) {
+            auto* output =
+                reinterpret_cast<QRgb*>(outputView.data + qsizetype(y) * outputView.stride) +
+                firstColumn;
+            for (int x = 0; x < remainingWidth; ++x) {
                 output[x] = averagePixel(alpha[x], red[x], green[x], blue[x], average);
             }
             const auto* removed = reinterpret_cast<const QRgb*>(
-                source.constScanLine(qBound(0, y - radius, height - 1)));
+                                      source.constScanLine(qBound(0, y - radius, height - 1))) +
+                                  firstColumn;
             const auto* added = reinterpret_cast<const QRgb*>(
-                source.constScanLine(qBound(0, y + radius + 1, height - 1)));
-            for (int x = 0; x < width; ++x) {
+                                    source.constScanLine(qBound(0, y + radius + 1, height - 1))) +
+                                firstColumn;
+            for (int x = 0; x < remainingWidth; ++x) {
                 alpha[x] += qAlpha(added[x]) - qAlpha(removed[x]);
                 red[x] += qRed(added[x]) - qRed(removed[x]);
                 green[x] += qGreen(added[x]) - qGreen(removed[x]);
@@ -932,10 +1066,62 @@ std::size_t upsampleBilinearComposited(const QImage& source, QImage& destination
                                        const QRect& sourcePixels, int factor, int constantMix,
                                        bool singleThreaded, bool useSimd, bool* simdExecuted) {
     switch (factor) {
-    case 1:
-        return upsampleBilinearCompositedImpl<1>(source, destination, mask, maskOrigin,
-                                                 destinationPixels, sourcePixels, constantMix,
-                                                 singleThreaded, useSimd, simdExecuted);
+    case 1: {
+        // A factor of one has zero interpolation weight. Rectangles entirely inside
+        // the samples can read the blur directly without expanding two rows per job.
+        if (!sourcePixels.contains(destinationPixels)) {
+            return upsampleBilinearCompositedImpl<1>(source, destination, mask, maskOrigin,
+                                                     destinationPixels, sourcePixels, constantMix,
+                                                     singleThreaded, useSimd, simdExecuted);
+        }
+        const auto from = view(source);
+        const auto to = view(destination);
+        const int left = destinationPixels.left();
+        const int width = destinationPixels.width();
+        std::atomic_bool executed = false;
+        const auto jobs = parallelRows(
+            destinationPixels.height(), width, singleThreaded, [&](int begin, int end) {
+                bool usedSimd = false;
+                for (int row = begin; row < end; ++row) {
+                    const int y = destinationPixels.top() + row;
+                    const auto* input =
+                        reinterpret_cast<const QRgb*>(
+                            from.data + qsizetype(y - sourcePixels.top()) * from.stride) +
+                        (left - sourcePixels.left());
+                    auto* output =
+                        reinterpret_cast<QRgb*>(to.data + qsizetype(y) * to.stride) + left;
+                    if (mask.data == nullptr && constantMix == 255) {
+                        std::memcpy(output, input, static_cast<std::size_t>(width) * sizeof(QRgb));
+                        continue;
+                    }
+                    const auto* alpha = mask.data == nullptr
+                                            ? nullptr
+                                            : mask.data +
+                                                  qsizetype(y - maskOrigin.y()) * mask.stride +
+                                                  (left - maskOrigin.x());
+                    int x = 0;
+                    if (useSimd) {
+                        x = alpha == nullptr
+                                ? detail::interpolateAndBlendConstantSimd(input, input, output,
+                                                                          width, 0, constantMix)
+                                : detail::interpolateAndBlendMaskedSimd(input, input, output, alpha,
+                                                                        width, 0);
+                        usedSimd = usedSimd || x > 0;
+                    }
+                    for (; x < width; ++x) {
+                        const int mix = alpha == nullptr ? constantMix : alpha[x];
+                        if (mix != 0)
+                            output[x] = mix == 255 ? input[x]
+                                                   : blendPremultiplied(output[x], input[x], mix);
+                    }
+                }
+                if (usedSimd)
+                    executed.store(true, std::memory_order_relaxed);
+            });
+        if (simdExecuted != nullptr && executed.load(std::memory_order_relaxed))
+            *simdExecuted = true;
+        return jobs;
+    }
     case 2:
         return upsampleBilinearCompositedImpl<2>(source, destination, mask, maskOrigin,
                                                  destinationPixels, sourcePixels, constantMix,
@@ -1034,9 +1220,9 @@ bool blur(QImage& image, const Parameters& parameters, RenderWorkspace& workspac
                 }
                 const BoxAverage average = boxAverage(radius * 2 + 1);
                 diagnostics.parallelJobs +=
-                    horizontalBoxBlur(image, scratch, radius, average, options.singleThreaded);
+                    horizontalBoxBlur(image, scratch, radius, average, options);
                 diagnostics.parallelJobs +=
-                    verticalBoxBlur(scratch, image, radius, average, options.singleThreaded);
+                    verticalBoxBlur(scratch, image, radius, average, options);
                 ++diagnostics.gaussianPasses;
             }
         });
@@ -1065,10 +1251,8 @@ bool blur(QImage& image, const Parameters& parameters, RenderWorkspace& workspac
                 continue;
             }
             const BoxAverage average = boxAverage(radius * 2 + 1);
-            diagnostics.parallelJobs +=
-                horizontalBoxBlur(a, b, radius, average, options.singleThreaded);
-            diagnostics.parallelJobs +=
-                verticalBoxBlur(b, a, radius, average, options.singleThreaded);
+            diagnostics.parallelJobs += horizontalBoxBlur(a, b, radius, average, options);
+            diagnostics.parallelJobs += verticalBoxBlur(b, a, radius, average, options);
             ++diagnostics.gaussianPasses;
         }
     });
@@ -1164,10 +1348,8 @@ bool blurMasked(const QImage& source, QImage& destination, AlphaView mask, const
                 continue;
             }
             const BoxAverage average = boxAverage(radius * 2 + 1);
-            diagnostics.parallelJobs +=
-                horizontalBoxBlur(a, b, radius, average, options.singleThreaded);
-            diagnostics.parallelJobs +=
-                verticalBoxBlur(b, a, radius, average, options.singleThreaded);
+            diagnostics.parallelJobs += horizontalBoxBlur(a, b, radius, average, options);
+            diagnostics.parallelJobs += verticalBoxBlur(b, a, radius, average, options);
             ++diagnostics.gaussianPasses;
         }
     });
@@ -1215,9 +1397,14 @@ std::size_t mosaic(QImage& image, const Parameters& parameters, RenderWorkspace&
         static_cast<std::size_t>(grid.columnCount) * static_cast<std::size_t>(grid.rowCount));
     collectMosaicSamples(view(static_cast<const QImage&>(image)), grid, 0, grid.columnCount, 0,
                          grid.rowCount, samples);
+    const ImageView output = view(image);
+    const auto rowBytes = static_cast<std::size_t>(image.width()) * sizeof(QRgb);
+    const auto lineAt = [output](int y) {
+        return reinterpret_cast<QRgb*>(output.data + static_cast<qsizetype>(y) * output.stride);
+    };
     return parallelRows(image.height(), image.width(), singleThreaded, [&](int begin, int end) {
-        for (int py = begin; py < end; ++py) {
-            auto* line = reinterpret_cast<QRgb*>(image.scanLine(py));
+        for (int py = begin; py < end;) {
+            auto* line = lineAt(py);
             const int row = (py - grid.firstY) / grid.block;
             const std::size_t sampleOffset =
                 static_cast<std::size_t>(row) * static_cast<std::size_t>(grid.columnCount);
@@ -1227,8 +1414,133 @@ std::size_t mosaic(QImage& image, const Parameters& parameters, RenderWorkspace&
                 std::fill(line + left, line + right,
                           samples[sampleOffset + static_cast<std::size_t>(column)]);
             }
+            // Every row within the same block band has identical colors. Jobs
+            // build their own first row so no worker reads another worker's output.
+            const int bandEnd = static_cast<int>(
+                qMin<qint64>(end, grid.firstY + (static_cast<qint64>(row) + 1) * grid.block));
+            for (++py; py < bandEnd; ++py)
+                std::memcpy(lineAt(py), line, rowBytes);
         }
     });
+}
+
+std::size_t mosaicRect(ConstImageView sourceView, ImageView destinationView, const QRect& pixels,
+                       const Parameters& parameters, AlphaView maskView,
+                       const QPoint& maskOriginPixels, int constantMix, RenderWorkspace& workspace,
+                       const ExecutionOptions& options) {
+    const MosaicGrid grid = mosaicGrid(QSize(sourceView.width, sourceView.height), parameters);
+    const int firstColumn = (pixels.left() - grid.firstX) / grid.block;
+    const int lastColumn = (pixels.right() - grid.firstX) / grid.block;
+    const int firstRow = (pixels.top() - grid.firstY) / grid.block;
+    const int lastRow = (pixels.bottom() - grid.firstY) / grid.block;
+    const int sampleColumnCount = lastColumn - firstColumn + 1;
+    const int sampleRowCount = lastRow - firstRow + 1;
+    snow::memory::PixelArray<QRgb>& samples = workspace.mosaicSampleScratch(
+        static_cast<std::size_t>(sampleColumnCount) * static_cast<std::size_t>(sampleRowCount));
+    collectMosaicSamples(sourceView, grid, firstColumn, sampleColumnCount, firstRow, sampleRowCount,
+                         samples);
+    const bool useWideBlend = pixels.width() >= 64 && pixels.height() >= 4 &&
+                              !options.forceScalar && selectedSimdBackend() == SimdBackend::Avx2;
+    return parallelRows(
+        pixels.height(), pixels.width(), options.singleThreaded, [&](int begin, int end) {
+            if (useWideBlend) {
+                // Expand a bounded strip once per mosaic band and use it for every row in the band.
+                constexpr int stripWidth = 256;
+                std::array<QRgb, stripWidth> colors;
+                const int right = pixels.right() + 1;
+                for (int y = pixels.top() + begin; y < pixels.top() + end;) {
+                    const int blockRow = (y - grid.firstY) / grid.block;
+                    const int bandEnd = static_cast<int>(qMin<qint64>(
+                        pixels.top() + end,
+                        grid.firstY + (static_cast<qint64>(blockRow) + 1) * grid.block));
+                    const auto* bandSamples =
+                        samples.data() + static_cast<std::size_t>(blockRow - firstRow) *
+                                             static_cast<std::size_t>(sampleColumnCount);
+                    for (int left = pixels.left(); left < right;) {
+                        const int count = qMin(stripWidth, right - left);
+                        const int stripEnd = left + count;
+                        int column = (left - grid.firstX) / grid.block;
+                        for (int x = left; x < stripEnd; ++column) {
+                            const int spanEnd = static_cast<int>(qMin<qint64>(
+                                stripEnd,
+                                grid.firstX + (static_cast<qint64>(column) + 1) * grid.block));
+                            std::fill(colors.data() + (x - left), colors.data() + (spanEnd - left),
+                                      bandSamples[column - firstColumn]);
+                            x = spanEnd;
+                        }
+                        for (int row = y; row < bandEnd; ++row) {
+                            auto* destinationLine = reinterpret_cast<QRgb*>(
+                                destinationView.data + qsizetype(row) * destinationView.stride);
+                            const auto* coverage =
+                                maskView.data == nullptr
+                                    ? nullptr
+                                    : maskView.data +
+                                          qsizetype(row - maskOriginPixels.y()) * maskView.stride +
+                                          (left - maskOriginPixels.x());
+                            if (coverage == nullptr && constantMix == 255)
+                                std::memcpy(destinationLine + left, colors.data(),
+                                            static_cast<std::size_t>(count) * sizeof(QRgb));
+                            else
+                                detail::blendMosaicRowAvx2(destinationLine + left, colors.data(),
+                                                           coverage, count, constantMix);
+                        }
+                        left = stripEnd;
+                    }
+                    y = bandEnd;
+                }
+                return;
+            }
+            for (int localY = begin; localY < end; ++localY) {
+                const int y = pixels.top() + localY;
+                auto* destinationLine = reinterpret_cast<QRgb*>(
+                    destinationView.data + static_cast<qsizetype>(y) * destinationView.stride);
+                const auto* alphaLine =
+                    maskView.data == nullptr
+                        ? nullptr
+                        : maskView.data + qsizetype(y - maskOriginPixels.y()) * maskView.stride;
+                const int sampleRow = (y - grid.firstY) / grid.block - firstRow;
+                const std::size_t sampleOffset = static_cast<std::size_t>(sampleRow) *
+                                                 static_cast<std::size_t>(sampleColumnCount);
+                int column = firstColumn;
+                int x = pixels.left();
+                while (x <= pixels.right()) {
+                    const int spanEnd =
+                        qMin(pixels.right() + 1, grid.firstX + (column + 1) * grid.block);
+                    const QRgb sample =
+                        samples[sampleOffset + static_cast<std::size_t>(column - firstColumn)];
+                    if (alphaLine == nullptr) {
+                        if (constantMix == 255) {
+                            std::fill(destinationLine + x, destinationLine + spanEnd, sample);
+                        } else {
+                            for (int columnX = x; columnX < spanEnd; ++columnX) {
+                                destinationLine[columnX] = blendPremultiplied(
+                                    destinationLine[columnX], sample, constantMix);
+                            }
+                        }
+                        x = spanEnd;
+                    }
+                    while (x < spanEnd) {
+                        const int maskX = x - maskOriginPixels.x();
+                        if (alphaLine[maskX] == 0) {
+                            ++x;
+                            continue;
+                        }
+                        if (alphaLine[maskX] == 255) {
+                            const int opaqueBegin = x;
+                            do {
+                                ++x;
+                            } while (x < spanEnd && alphaLine[x - maskOriginPixels.x()] == 255);
+                            std::fill(destinationLine + opaqueBegin, destinationLine + x, sample);
+                            continue;
+                        }
+                        destinationLine[x] = blendPremultiplied(
+                            destinationLine[x], sample, alphaLine[x - maskOriginPixels.x()]);
+                        ++x;
+                    }
+                    ++column;
+                }
+            }
+        });
 }
 
 std::size_t colorEffect(QImage& image, std::uint32_t type, int mix, bool singleThreaded,
@@ -1334,7 +1646,9 @@ void RenderWorkspace::releaseLease(PoolEntry*& entry, QImage& image) {
 }
 
 QImage& RenderWorkspace::ensureImage(QImage& image, PoolEntry*& entry, int lease, const QSize& size,
-                                     QImage::Format format, qreal dpr) {
+                                     QImage::Format format, qreal dpr, bool* initiallyTransparent) {
+    if (initiallyTransparent != nullptr)
+        *initiallyTransparent = false;
     if (size.isEmpty() || m_failAllocationsForTests) {
         releaseLease(entry, image);
         return image;
@@ -1355,6 +1669,11 @@ QImage& RenderWorkspace::ensureImage(QImage& image, PoolEntry*& entry, int lease
             if (storage.isNull()) {
                 return image;
             }
+            // Large owned rasters start as zeroed VM pages. Small Qt heap images and
+            // recycled entries must still be initialized by the renderer.
+            if (initiallyTransparent != nullptr)
+                *initiallyTransparent =
+                    storage.sizeInBytes() >= qsizetype(snow::memory::kMappedPixelBufferMinimum);
             m_diagnostics.allocatedBytes += static_cast<std::size_t>(storage.sizeInBytes());
             m_pool.push_back(PoolEntry{std::move(storage), format, ++m_poolClock, lease});
             m_diagnostics.peakPoolBytes = std::max(m_diagnostics.peakPoolBytes, retainedBytes());
@@ -1384,9 +1703,10 @@ QImage& RenderWorkspace::argbScratchB(const QSize& size, qreal devicePixelRatio)
                        devicePixelRatio);
 }
 
-QImage& RenderWorkspace::sceneScratch(const QSize& size, qreal devicePixelRatio) {
+QImage& RenderWorkspace::sceneScratch(const QSize& size, qreal devicePixelRatio,
+                                      bool* initiallyTransparent) {
     return ensureImage(m_scene, m_sceneEntry, 3, size, QImage::Format_ARGB32_Premultiplied,
-                       devicePixelRatio);
+                       devicePixelRatio, initiallyTransparent);
 }
 
 QImage& RenderWorkspace::preLayerScratch(const QSize& size, qreal devicePixelRatio) {
@@ -1557,6 +1877,12 @@ GaussianBlurPlan gaussianBlurPlan(const Parameters& parameters) {
     return makeGaussianBlurPlan(parameters);
 }
 
+bool GaussianBlurPlan::operator==(const GaussianBlurPlan& other) const {
+    return reductionFactor == other.reductionFactor && passCount == other.passCount &&
+           physicalSupportRadius == other.physicalSupportRadius &&
+           std::equal(std::begin(radii), std::end(radii), std::begin(other.radii));
+}
+
 void apply(QImage& image, const Parameters& parameters, RenderWorkspace* workspace,
            const ExecutionOptions& options) {
     if (image.isNull() ||
@@ -1574,8 +1900,8 @@ void apply(QImage& image, const Parameters& parameters, RenderWorkspace* workspa
         }
         image = std::move(converted);
     }
-    if (!snowCanvasDetachImage(image,
-                               workspace != nullptr && workspace->ownsWritablePixels(image))) {
+    const bool borrowedPixels = workspace != nullptr && workspace->ownsWritablePixels(image);
+    if (!snowCanvasDetachImage(image, borrowedPixels)) {
         return;
     }
     RenderWorkspace localWorkspace(0);
@@ -1605,12 +1931,20 @@ void apply(QImage& image, const Parameters& parameters, RenderWorkspace* workspa
         break;
     }
     case 4: {
+        // A published result must own its pixels independently of a workspace lease.
+        const auto jobs = borrowedPixels
+                              ? std::nullopt
+                              : embossAdjacentRows(image, parameters, options.singleThreaded);
+        if (jobs) {
+            diagnostics.parallelJobs += *jobs;
+            break;
+        }
         const QImage source = image;
         if (!snowCanvasDetachImage(image)) {
             return;
         }
         diagnostics.parallelJobs +=
-            embossRect(source, image, image.rect(), parameters, 255, options.singleThreaded);
+            embossRect(source, image, image.rect(), parameters, 255, options);
         break;
     }
     default:
@@ -1676,9 +2010,8 @@ bool applyMasked(const QImage& source, QImage& destination, const QImage& mask,
     }
     if (parameters.type == 4) {
         const QImage& sampledSource = embossSource.isNull() ? source : embossSource;
-        diagnostics.parallelJobs +=
-            embossMaskedRect(sampledSource, destination, alphaView(mask), maskOriginPixels, pixels,
-                             parameters, options.singleThreaded);
+        diagnostics.parallelJobs += embossMaskedRect(sampledSource, destination, alphaView(mask),
+                                                     maskOriginPixels, pixels, parameters, options);
         if (workspace == nullptr) {
             localWorkspace.finishFrame(true);
         }
@@ -1688,60 +2021,9 @@ bool applyMasked(const QImage& source, QImage& destination, const QImage& mask,
     const ImageView destinationView = view(destination);
     const AlphaView maskView = alphaView(mask);
     if (parameters.type == 0) {
-        const MosaicGrid grid = mosaicGrid(source.size(), parameters);
-        const int firstColumn = (pixels.left() - grid.firstX) / grid.block;
-        const int lastColumn = (pixels.right() - grid.firstX) / grid.block;
-        const int firstRow = (pixels.top() - grid.firstY) / grid.block;
-        const int lastRow = (pixels.bottom() - grid.firstY) / grid.block;
-        const int sampleColumnCount = lastColumn - firstColumn + 1;
-        const int sampleRowCount = lastRow - firstRow + 1;
-        snow::memory::PixelArray<QRgb>& samples = activeWorkspace.mosaicSampleScratch(
-            static_cast<std::size_t>(sampleColumnCount) * static_cast<std::size_t>(sampleRowCount));
-        collectMosaicSamples(sourceView, grid, firstColumn, sampleColumnCount, firstRow,
-                             sampleRowCount, samples);
-        const std::size_t jobs = parallelRows(
-            pixels.height(), pixels.width(), options.singleThreaded, [&](int begin, int end) {
-                for (int localY = begin; localY < end; ++localY) {
-                    const int y = pixels.top() + localY;
-                    auto* destinationLine = reinterpret_cast<QRgb*>(
-                        destinationView.data + static_cast<qsizetype>(y) * destinationView.stride);
-                    const auto* alphaLine =
-                        maskView.data +
-                        static_cast<qsizetype>(y - maskOriginPixels.y()) * maskView.stride;
-                    const int sampleRow = (y - grid.firstY) / grid.block - firstRow;
-                    const std::size_t sampleOffset = static_cast<std::size_t>(sampleRow) *
-                                                     static_cast<std::size_t>(sampleColumnCount);
-                    int column = firstColumn;
-                    int x = pixels.left();
-                    while (x <= pixels.right()) {
-                        const int spanEnd =
-                            qMin(pixels.right() + 1, grid.firstX + (column + 1) * grid.block);
-                        const QRgb sample =
-                            samples[sampleOffset + static_cast<std::size_t>(column - firstColumn)];
-                        while (x < spanEnd) {
-                            const int maskX = x - maskOriginPixels.x();
-                            if (alphaLine[maskX] == 0) {
-                                ++x;
-                                continue;
-                            }
-                            if (alphaLine[maskX] == 255) {
-                                const int opaqueBegin = x;
-                                do {
-                                    ++x;
-                                } while (x < spanEnd && alphaLine[x - maskOriginPixels.x()] == 255);
-                                std::fill(destinationLine + opaqueBegin, destinationLine + x,
-                                          sample);
-                                continue;
-                            }
-                            destinationLine[x] = blendPremultiplied(
-                                destinationLine[x], sample, alphaLine[x - maskOriginPixels.x()]);
-                            ++x;
-                        }
-                        ++column;
-                    }
-                }
-            });
-        diagnostics.parallelJobs += jobs;
+        diagnostics.parallelJobs +=
+            mosaicRect(sourceView, destinationView, pixels, parameters, maskView, maskOriginPixels,
+                       0, activeWorkspace, options);
         if (workspace == nullptr) {
             localWorkspace.finishFrame(true);
         }
@@ -1954,6 +2236,7 @@ bool applyMaskedSparse(const QImage& source, QImage& destination, const QImage& 
             const int samplingRadius = embossSamplingRadius(parameters);
             const EmbossResponse response(normalizedStrength(parameters.strength) *
                                           kEmbossStrengthScale);
+            const bool useSimd = !options.forceScalar && selectedSimdBackend() == SimdBackend::Avx2;
             for (const MaskSpan& span : spans) {
                 if (span.y < pixels.top() || span.y > pixels.bottom()) {
                     continue;
@@ -1969,16 +2252,8 @@ bool applyMaskedSparse(const QImage& source, QImage& destination, const QImage& 
                     maskView.data +
                     static_cast<qsizetype>(span.y - maskOriginPixels.y()) * maskView.stride;
                 const EmbossRow row(embossSourceView, span.y, samplingRadius);
-                for (int x = begin; x < end; ++x) {
-                    const int mix = alphaLine[x - maskOriginPixels.x()];
-                    if (mix == 0) {
-                        continue;
-                    }
-                    const QRgb embossed = row.pixel(x, response);
-                    destinationLine[x] =
-                        mix == 255 ? embossed
-                                   : blendPremultiplied(destinationLine[x], embossed, mix);
-                }
+                row.renderSpan<true>(destinationLine, begin, end, response, alphaLine,
+                                     maskOriginPixels.x(), 255, useSimd);
             }
             if (workspace == nullptr) {
                 localWorkspace.finishFrame(true);
@@ -2047,8 +2322,8 @@ bool applyMaskedSparse(const QImage& source, QImage& destination, const QImage& 
 bool applyRect(const QImage& source, QImage& destination, const QRect& destinationPixels,
                double opacity, const Parameters& parameters, RenderWorkspace* workspace,
                const ExecutionOptions& options) {
-    const bool supported = parameters.type == 1 || parameters.type == 2 || parameters.type == 3 ||
-                           parameters.type == 4 || parameters.type == 6;
+    const bool supported = parameters.type == 0 || parameters.type == 1 || parameters.type == 2 ||
+                           parameters.type == 3 || parameters.type == 4 || parameters.type == 6;
     if (!supported || source.size() != destination.size() ||
         source.format() != QImage::Format_ARGB32_Premultiplied ||
         destination.format() != QImage::Format_ARGB32_Premultiplied) {
@@ -2080,12 +2355,16 @@ bool applyRect(const QImage& source, QImage& destination, const QRect& destinati
     if (parameters.type == 1) {
         succeeded = blurMasked(source, destination, {}, {}, QRegion(pixels), mix, parameters,
                                activeWorkspace, options);
+    } else if (parameters.type == 0) {
+        auto& diagnostics = const_cast<KernelDiagnostics&>(activeWorkspace.diagnostics());
+        diagnostics.parallelJobs += mosaicRect(view(source), view(destination), pixels, parameters,
+                                               {}, {}, mix, activeWorkspace, options);
     } else if (parameters.type == 4) {
         KernelDiagnostics& diagnostics =
             const_cast<KernelDiagnostics&>(activeWorkspace.diagnostics());
         const QImage& sampledSource = embossSource.isNull() ? source : embossSource;
         diagnostics.parallelJobs +=
-            embossRect(sampledSource, destination, pixels, parameters, mix, options.singleThreaded);
+            embossRect(sampledSource, destination, pixels, parameters, mix, options);
     } else {
         bool usedSimd = false;
         KernelDiagnostics& diagnostics =
@@ -2151,8 +2430,8 @@ bool applyRegion(const QImage& source, QImage& destination, const QRegion& desti
             const_cast<KernelDiagnostics&>(activeWorkspace.diagnostics());
         const QImage& sampledSource = embossSource.isNull() ? source : embossSource;
         for (const QRect& rect : pixels) {
-            diagnostics.parallelJobs += embossRect(sampledSource, destination, rect, parameters,
-                                                   255, options.singleThreaded);
+            diagnostics.parallelJobs +=
+                embossRect(sampledSource, destination, rect, parameters, 255, options);
         }
     } else {
         bool usedSimd = false;

@@ -9,6 +9,7 @@
 #include <QByteArray>
 #include <QDateTime>
 #include <QImage>
+#include <QMap>
 #include <QRect>
 #include "snow_shot/image/screenshotregiongeometry.h"
 #include <QRectF>
@@ -55,6 +56,10 @@ enum class PinnedWindowCreationSource {
 };
 enum class PinnedWindowCloseIntent { Preserve, Hide, Close, Destroy };
 
+// Persisted and reserved group members without a presented window when Close was invoked.
+enum class UnpresentedPinState { Hidden, AwaitingPresentation };
+using UnpresentedPins = QMap<QString, UnpresentedPinState>;
+
 enum class PinnedTextType { RecognitionResults, TranslationResults };
 enum class PinnedTransparentLayerMode { ClickThrough, KeepTransparent, Checkerboard };
 
@@ -81,6 +86,8 @@ struct PinnedWindowRecord final {
     bool animationPlaying = true;
     QString originalFilePath;
     QString originalFileName;
+    // A pending imported file can be written or restored without its decoded raster.
+    QByteArray originalFileBytes{};
     QString originalHtml;
     QString originalText;
     PinnedTextFormat textFormat = PinnedTextFormat::PlainText;

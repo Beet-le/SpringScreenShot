@@ -5,6 +5,7 @@
 #include "snow_draw_engine_qt/snow_canvas_snapping.h"
 #include "snow_shot/presentation/screenshotimagesource.h"
 #include "snow_shot/presentation/screenshotresultcompositor.h"
+#include "snow_shot/presentation/screenshotscrollingtypes.h"
 #include "snow_shot/presentation/screenshotselectioneffectgeometry.h"
 #include "snow_shot/presentation/screenshotselectionshadowrenderer.h"
 #include "snow_shot/presentation/screenshottextannotationrenderer.h"
@@ -29,6 +30,7 @@
 #include <optional>
 
 class SnowCanvasWidget;
+class SnowCanvasRegionFilterScratch;
 class ScreenshotOcrPresentation;
 class ScreenshotOcrTextLayer;
 struct ScreenshotOcrTextPosition;
@@ -39,6 +41,7 @@ struct ScreenshotSelectionVisualState {
     bool handlesVisible = true;
     bool borderVisible = true;
     int backgroundOpacityPercent = 0;
+    int backgroundBlurPercent = 0;
     int cornerRadius = 0;
     ScreenshotSelectionBorderType borderType = ScreenshotSelectionBorderType::Shadow;
     // Resolved values for the active selection effect.
@@ -64,11 +67,11 @@ struct ScreenshotSelectionVisualState {
 
     [[nodiscard]] bool operator==(const ScreenshotSelectionVisualState& other) const {
         return backgroundOpacityPercent == other.backgroundOpacityPercent &&
-               bounds == other.bounds && present == other.present &&
-               handlesVisible == other.handlesVisible && borderVisible == other.borderVisible &&
-               cornerRadius == other.cornerRadius && borderType == other.borderType &&
-               effectWidth == other.effectWidth && effectColor == other.effectColor &&
-               toolbarHovered == other.toolbarHovered &&
+               backgroundBlurPercent == other.backgroundBlurPercent && bounds == other.bounds &&
+               present == other.present && handlesVisible == other.handlesVisible &&
+               borderVisible == other.borderVisible && cornerRadius == other.cornerRadius &&
+               borderType == other.borderType && effectWidth == other.effectWidth &&
+               effectColor == other.effectColor && toolbarHovered == other.toolbarHovered &&
                effectEditorsVisible == other.effectEditorsVisible &&
                hoveredEffectHandle == other.hoveredEffectHandle &&
                activeEffectHandle == other.activeEffectHandle &&
@@ -151,7 +154,7 @@ class ScreenshotCanvasRenderer final : public SnowCanvasCustomRenderer {
         return m_imageSource;
     }
     void setScrollingResultPreview(QImage image, const QRectF& canvasRect,
-                                   std::optional<Qt::Orientation> cropGuide = std::nullopt);
+                                   const ScreenshotScrollingCropGuides& cropGuides = {});
     void clearScrollingResultPreview();
     [[nodiscard]] bool hasScrollingResultPreview() const;
     void setImageViewportPhysicalSize(const QSize& size);
@@ -161,6 +164,7 @@ class ScreenshotCanvasRenderer final : public SnowCanvasCustomRenderer {
     void setPinnedContentClip(std::optional<QRectF> rect);
     void setPinnedResultSurface(const QRectF& contentCanvasRect, const QRectF& surfaceCanvasRect,
                                 const ScreenshotResultStyle& style);
+    void setPinnedImageUpscalingMode(Qt::TransformationMode mode);
     qsizetype selectionOutlineCacheBytes() const {
         return m_outlineCache.bytes();
     }
@@ -186,6 +190,7 @@ class ScreenshotCanvasRenderer final : public SnowCanvasCustomRenderer {
                        const QColor& monitorCenterColor);
     void setGuideCursorPosition(const QPointF& cursorPosition);
     void setSelectionCenterGuideLineColor(const QColor& color);
+    void setSelectionGridGuide(const QRectF& bounds, const QColor& color);
     void clearGuideLines();
     void setSelection(const QRectF& selection, bool handlesVisible = true, int cornerRadius = 0,
                       int shadowWidth = 0, const QColor& shadowColor = QColor(0x33, 0x33, 0x33));
@@ -337,19 +342,22 @@ class ScreenshotCanvasRenderer final : public SnowCanvasCustomRenderer {
     mutable bool m_opaqueCoverageValid = false;
     QImage m_scrollingResultPreviewImage;
     QRectF m_scrollingResultPreviewCanvasRect;
-    std::optional<Qt::Orientation> m_scrollingCropGuide;
+    ScreenshotScrollingCropGuides m_scrollingCropGuides;
     QSize m_imageViewportPhysicalSize;
     std::optional<QRectF> m_pinnedViewportRect;
     std::optional<QRectF> m_pinnedContentClip;
     QRectF m_pinnedContentCanvasRect;
     QRectF m_pinnedSurfaceCanvasRect;
     ScreenshotResultStyle m_pinnedResultStyle;
+    Qt::TransformationMode m_pinnedImageUpscalingMode = Qt::SmoothTransformation;
     QColor m_pinnedBackgroundColor;
     PathRasterCache m_outlineCache;
     PathRasterCache m_maskCache;
     ScreenshotRegionShadowRenderer m_regionShadowRenderer;
     SelectionCoverageCache m_selectionCoverage;
     QCache<QPoint, QImage> m_selectionBackgroundTiles{64 * 1024 * 1024};
+    std::unique_ptr<SnowCanvasRegionFilterScratch> m_selectionBackgroundBlurScratch;
+    int m_selectionBackgroundCacheBlurPercent = 0;
     QRect m_selectionBackgroundCacheViewport;
     qreal m_selectionBackgroundCacheDpr = 0;
     QTransform m_selectionBackgroundCacheTransform;
@@ -366,6 +374,8 @@ class ScreenshotCanvasRenderer final : public SnowCanvasCustomRenderer {
     QPoint m_guideLineCursorPosition;
     QColor m_cursorGuideLineColor = QColor(0, 0, 0, 0);
     QColor m_selectionCenterGuideLineColor = QColor(0, 0, 0, 0);
+    QRectF m_selectionGridGuideBounds;
+    QColor m_selectionGridGuideColor = Qt::transparent;
     QColor m_monitorCenterGuideLineColor = QColor(0, 0, 0, 0);
     bool m_guideLinesVisible = false;
     bool m_ocrVisible = true;

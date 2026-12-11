@@ -169,9 +169,10 @@ int main(int argc, char** argv) {
 #endif
                     {
                         perf::Scope scope(frame.trace, perf::Stage::ThumbnailUpdate);
-                        thumbnail.setStitchedImage(
-                            frame.previewImage, frame.sourceSize, frame.change, frame.addedRows,
-                            frame.previewReplaced, frame.replacedPreviewRows);
+                        thumbnail.setStitchedImage(frame.previewImage, frame.sourceSize,
+                                                   frame.change, {0, frame.sourceSize.height()},
+                                                   frame.previewReplaced,
+                                                   frame.replacedPreviewRows);
                     }
                     {
                         perf::Scope scope(frame.trace, perf::Stage::ThumbnailPaint);
@@ -206,7 +207,8 @@ int main(int argc, char** argv) {
                     pipeline->finishInput([&]() { inputStopped = true; });
                 }
             },
-            [&](quint64, QString message) {
+            [&](quint64, const snow_shot::CaptureFailure& failure) {
+                const auto& message = failure.detail;
                 error = std::move(message);
                 loop.quit();
             });

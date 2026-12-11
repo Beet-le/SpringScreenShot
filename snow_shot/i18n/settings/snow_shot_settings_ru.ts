@@ -705,6 +705,10 @@
             <translation>Добавить модель</translation>
         </message>
         <message>
+            <source>Allow reasoning when on. When off, disable reasoning or use the lowest supported effort</source>
+            <translation>При включении модель может рассуждать. При выключении рассуждения отключаются или используется минимальный поддерживаемый уровень</translation>
+        </message>
+        <message>
             <source>Allow this model to convert images to Markdown and HTML</source>
             <translation>Разрешить этой модели преобразовывать изображения в Markdown и HTML</translation>
         </message>
@@ -773,8 +777,16 @@
             <translation>Введите базовый URL без /chat/completions</translation>
         </message>
         <message>
-            <source>Explicitly enable or disable reasoning in model requests</source>
-            <translation>Явно включать или отключать рассуждения в запросах к модели</translation>
+            <source>GLM</source>
+            <translation>GLM</translation>
+        </message>
+        <message>
+            <source>Gemini</source>
+            <translation>Gemini</translation>
+        </message>
+        <message>
+            <source>Kimi</source>
+            <translation>Kimi</translation>
         </message>
         <message>
             <source>Maximum simultaneous translation and image conversion requests for this model (1-16)</source>
@@ -868,10 +880,6 @@
             <translation>Стрелка</translation>
         </message>
         <message>
-            <source>Bracket annotation</source>
-            <translation>Скобка</translation>
-        </message>
-        <message>
             <source>Brush</source>
             <translation>Кисть</translation>
         </message>
@@ -892,10 +900,6 @@
             <translation>Ластик</translation>
         </message>
         <message>
-            <source>Filter</source>
-            <translation>Фильтр</translation>
-        </message>
-        <message>
             <source>Hidden annotation toolbar tools</source>
             <translation>Скрытые инструменты панели разметок</translation>
         </message>
@@ -914,6 +918,10 @@
         <message>
             <source>Magnifier</source>
             <translation>Лупа</translation>
+        </message>
+        <message>
+            <source>Mosaic</source>
+            <translation>Мозаика</translation>
         </message>
         <message>
             <source>No hidden tools</source>
@@ -946,6 +954,10 @@
         <message>
             <source>Spotlight</source>
             <translation>Прожектор</translation>
+        </message>
+        <message>
+            <source>Symbol annotation</source>
+            <translation>Аннотация символом</translation>
         </message>
         <message>
             <source>Text</source>
@@ -1026,8 +1038,8 @@
             <translation>Выберите хотя бы одну клавишу активации</translation>
         </message>
         <message>
-            <source>This mouse combination is already assigned to another action. Choose a different combination</source>
-            <translation>Это сочетание мыши уже назначено другому действию. Выберите другое сочетание</translation>
+            <source>This mouse combination is assigned to %1</source>
+            <translation>Эта комбинация мыши уже назначена действию «%1»</translation>
         </message>
     </context>
     <context>
@@ -1095,16 +1107,16 @@
             <translation>Не удалось сохранить действие мышью.</translation>
         </message>
         <message>
-            <source>The unmodified left single-click is reserved for selection.</source>
-            <translation>Одиночный щелчок левой кнопкой без модификаторов зарезервирован для выделения.</translation>
+            <source>The unmodified left single-click is reserved for selection</source>
+            <translation>Одиночный щелчок левой кнопкой без модификаторов зарезервирован для выделения</translation>
         </message>
         <message>
-            <source>This gesture is assigned to %1.</source>
-            <translation>Этот жест уже назначен действию «%1».</translation>
+            <source>This gesture is assigned to %1</source>
+            <translation>Этот жест уже назначен действию «%1»</translation>
         </message>
         <message>
-            <source>Unmodified right clicks are reserved for Go back one step.</source>
-            <translation>Щелчки правой кнопкой без модификаторов зарезервированы для действия «Вернуться на шаг назад».</translation>
+            <source>Unmodified right clicks are reserved for Go back one step</source>
+            <translation>Щелчки правой кнопкой без модификаторов зарезервированы для действия «Вернуться на шаг назад»</translation>
         </message>
     </context>
     <context>
@@ -1433,6 +1445,25 @@
         </message>
     </context>
     <context>
+        <name>RadialMenuEditor</name>
+        <message>
+            <source>Could not save the wheel layout</source>
+            <translation>Не удалось сохранить раскладку кругового меню</translation>
+        </message>
+        <message>
+            <source>Drag tools here to hide them from the wheel menu</source>
+            <translation>Перетащите инструменты сюда, чтобы скрыть их из кругового меню</translation>
+        </message>
+        <message>
+            <source>Hidden wheel menu tools</source>
+            <translation>Скрытые инструменты кругового меню</translation>
+        </message>
+        <message>
+            <source>Wheel menu preview</source>
+            <translation>Предпросмотр кругового меню</translation>
+        </message>
+    </context>
+    <context>
         <name>RecordingToolbarEditorSettingsWidget</name>
         <message>
             <source>Close recording</source>
@@ -1583,6 +1614,10 @@
         <message>
             <source>Hidden tools</source>
             <translation>Скрытые инструменты</translation>
+        </message>
+        <message>
+            <source>Image editing</source>
+            <translation>Редактирование изображения</translation>
         </message>
         <message>
             <source>LaTeX formula recognition</source>
@@ -1795,8 +1830,8 @@
             <translation>Добавлять маску для подсветки результатов распознавания текста</translation>
         </message>
         <message>
-            <source>Add edit with Snow Shot to the Windows context menu to pin a supported image or document file to the screen</source>
-            <translation>Добавить «Редактировать в Snow Shot» в контекстное меню Windows, чтобы закреплять на экране поддерживаемые изображения и документы</translation>
+            <source>Add screenshot region</source>
+            <translation>Добавить область скриншота</translation>
         </message>
         <message>
             <source>Adjust MP4 quality and file size</source>
@@ -1947,6 +1982,10 @@
             <translation>Горячие клавиши приложения</translation>
         </message>
         <message>
+            <source>Applies to</source>
+            <translation>Применять в сценариях</translation>
+        </message>
+        <message>
             <source>Applies to all three skins. Overlay fills each surface and crops the edges. Contain shows the whole image</source>
             <translation>Применяется ко всем трём оформлениям. «Заполнить» заполняет каждую поверхность и обрезает края, «Вписать» показывает изображение целиком.</translation>
         </message>
@@ -1961,6 +2000,10 @@
         <message>
             <source>Applies when Copy current view copies an image</source>
             <translation>Применяется, когда «Копировать текущий вид» копирует изображение</translation>
+        </message>
+        <message>
+            <source>Applies when Normal screenshot is selected</source>
+            <translation>Действует, если выбран «Обычный скриншот»</translation>
         </message>
         <message>
             <source>Apply to recognized text when editing or copying</source>
@@ -1981,6 +2024,10 @@
         <message>
             <source>Ask for confirmation when using the cancel screenshot shortcut</source>
             <translation>Запрашивать подтверждение при использовании горячей клавиши отмены скриншота</translation>
+        </message>
+        <message>
+            <source>Audio quality</source>
+            <translation>Качество звука</translation>
         </message>
         <message>
             <source>Auto</source>
@@ -2057,10 +2104,6 @@
         <message>
             <source>Automatically disable when a focused fullscreen window exists</source>
             <translation>Автоматически отключать при наличии активного полноэкранного окна</translation>
-        </message>
-        <message>
-            <source>Automatically enable annotation mode in new pin to screen windows opened with edit with Snow Shot</source>
-            <translation>Автоматически включать режим разметки в новых закреплённых окнах, открытых через «Редактировать в Snow Shot»</translation>
         </message>
         <message>
             <source>Automatically exit screen recording after the recording is saved</source>
@@ -2143,6 +2186,10 @@
             <translation>Цвет границы</translation>
         </message>
         <message>
+            <source>Border width</source>
+            <translation>Ширина границы</translation>
+        </message>
+        <message>
             <source>Bottom center</source>
             <translation>По центру снизу</translation>
         </message>
@@ -2153,10 +2200,6 @@
         <message>
             <source>Bottom right</source>
             <translation>Справа снизу</translation>
-        </message>
-        <message>
-            <source>Bracket annotation</source>
-            <translation>Разметка скобкой</translation>
         </message>
         <message>
             <source>Browse</source>
@@ -2171,12 +2214,12 @@
             <translation>Кисть</translation>
         </message>
         <message>
-            <source>Brush filter</source>
-            <translation>Фильтр кисти</translation>
-        </message>
-        <message>
             <source>Brush highlight</source>
             <translation>Подсветка кистью</translation>
+        </message>
+        <message>
+            <source>Brush mosaic</source>
+            <translation>Мозаика кистью</translation>
         </message>
         <message>
             <source>Cancel</source>
@@ -2263,6 +2306,10 @@
             <translation>Дочерние элементы</translation>
         </message>
         <message>
+            <source>Choose actions that use their usual screenshot workflow</source>
+            <translation>Выберите действия, для которых сохраняется обычный порядок работы со снимком</translation>
+        </message>
+        <message>
             <source>Choose an image for Spring ScreenShot's custom tray menu. Native system menus keep their system appearance. Clear the path to remove this skin</source>
             <translation>Выберите изображение для пользовательского меню Spring ScreenShot в системном трее. Системные меню сохраняют свой вид. Очистите путь, чтобы убрать это оформление.</translation>
         </message>
@@ -2305,6 +2352,10 @@
         <message>
             <source>Choose the OCR model version and size to balance recognition speed and accuracy</source>
             <translation>Выберите версию и размер модели OCR, чтобы сбалансировать скорость и точность распознавания</translation>
+        </message>
+        <message>
+            <source>Choose the actions to show in File Explorer</source>
+            <translation>Выберите действия для показа в Проводнике</translation>
         </message>
         <message>
             <source>Choose the bundled icon used in dark theme, or reuse the regular icon settings</source>
@@ -2395,6 +2446,10 @@
             <translation>Выберите сервис перевода или модель ИИ</translation>
         </message>
         <message>
+            <source>Choose tools for each wheel sector</source>
+            <translation>Выберите инструменты для секторов кругового меню</translation>
+        </message>
+        <message>
             <source>Choose what happens automatically when text recognition completes</source>
             <translation>Выберите, что выполнять автоматически по завершении распознавания текста</translation>
         </message>
@@ -2419,6 +2474,10 @@
             <translation>Выберите, когда распознанный текст можно выделять на закреплённых скриншотах</translation>
         </message>
         <message>
+            <source>Choose when to close the screenshot interface and run the action in the background</source>
+            <translation>Выберите, когда закрывать интерфейс снимка и выполнять действие в фоновом режиме</translation>
+        </message>
+        <message>
             <source>Choose when to play the shutter sound</source>
             <translation>Выберите, когда воспроизводить звук затвора</translation>
         </message>
@@ -2433,6 +2492,10 @@
         <message>
             <source>Choose whether to keep editable screenshot sessions, only final images, or no new history</source>
             <translation>Выберите, сохранять ли редактируемые сеансы скриншотов, только итоговые изображения или не вести новую историю</translation>
+        </message>
+        <message>
+            <source>Choose which file types show Snow Shot actions in File Explorer</source>
+            <translation>Выберите типы файлов, для которых Проводник показывает действия Snow Shot</translation>
         </message>
         <message>
             <source>Choose which fullscreen windows trigger automatic disabling</source>
@@ -2487,6 +2550,10 @@
             <translation>Содержимое буфера обмена</translation>
         </message>
         <message>
+            <source>Close</source>
+            <translation>Закрыть</translation>
+        </message>
+        <message>
             <source>Close all windows</source>
             <translation>Закрыть все окна</translation>
         </message>
@@ -2521,6 +2588,10 @@
         <message>
             <source>Color picker display mode</source>
             <translation>Режим отображения палитры цветов</translation>
+        </message>
+        <message>
+            <source>Compress images</source>
+            <translation>Сжать изображения</translation>
         </message>
         <message>
             <source>Compress selected images</source>
@@ -2915,10 +2986,6 @@
             <translation>Показывать исходное изображение рядом с результатами распознавания и перевода</translation>
         </message>
         <message>
-            <source>Display translated text in the original image</source>
-            <translation>Показывать переведённый текст на исходном изображении</translation>
-        </message>
-        <message>
             <source>Distance annotation</source>
             <translation>Измерение расстояния</translation>
         </message>
@@ -2971,8 +3038,24 @@
             <translation>Рисовать четыре отрезка направляющих вокруг центрального пикселя образца</translation>
         </message>
         <message>
+            <source>Draw solid grid lines along the screenshot selection edges</source>
+            <translation>Рисовать сплошные линии сетки вдоль границ выделенной области скриншота</translation>
+        </message>
+        <message>
+            <source>Drop tools into wheel sectors to arrange them</source>
+            <translation>Распределите инструменты по секторам кругового меню</translation>
+        </message>
+        <message>
             <source>Duplicate latest region</source>
             <translation>Дублировать последнюю область</translation>
+        </message>
+        <message>
+            <source>Each group's main button shows the active tool's icon and tooltip. When the group has no active tool, it shows the first item in its popover.</source>
+            <translation>Главная кнопка группы показывает значок и подсказку активного инструмента. Если в группе нет активного инструмента, она показывает первый элемент всплывающей панели.</translation>
+        </message>
+        <message>
+            <source>Edit images</source>
+            <translation>Редактировать изображения</translation>
         </message>
         <message>
             <source>Edit selected images</source>
@@ -2983,20 +3066,8 @@
             <translation>Редактировать выделение</translation>
         </message>
         <message>
-            <source>Edit with Snow Shot</source>
-            <translation>Редактировать в Snow Shot</translation>
-        </message>
-        <message>
-            <source>Edit with Snow Shot Mini</source>
-            <translation>Редактировать в Snow Shot Mini</translation>
-        </message>
-        <message>
             <source>Enable MCP integration</source>
             <translation>Включить интеграцию с MCP</translation>
-        </message>
-        <message>
-            <source>Enable annotation mode when opening for editing</source>
-            <translation>Включать режим разметки при открытии для редактирования</translation>
         </message>
         <message>
             <source>Enable edit mode</source>
@@ -3043,6 +3114,10 @@
             <translation>Ластик</translation>
         </message>
         <message>
+            <source>Excluded actions</source>
+            <translation>Исключённые действия</translation>
+        </message>
+        <message>
             <source>Execution order</source>
             <translation>Порядок выполнения</translation>
         </message>
@@ -3069,6 +3144,10 @@
         <message>
             <source>Export configuration</source>
             <translation>Экспорт конфигурации</translation>
+        </message>
+        <message>
+            <source>Export encoding preset</source>
+            <translation>Предустановка кодирования при экспорте</translation>
         </message>
         <message>
             <source>Export logs</source>
@@ -3109,10 +3188,6 @@
         <message>
             <source>Fill style</source>
             <translation>Стиль заливки</translation>
-        </message>
-        <message>
-            <source>Filter</source>
-            <translation>Фильтр</translation>
         </message>
         <message>
             <source>Fix bottom-left corner</source>
@@ -3255,6 +3330,10 @@
             <translation>Группировать распознанный текст перед переводом</translation>
         </message>
         <message>
+            <source>Group two or more checked actions in a submenu in the classic File Explorer context menu</source>
+            <translation>Помещать два и более выбранных действия в подменю классического контекстного меню Проводника</translation>
+        </message>
+        <message>
             <source>H.264</source>
             <translation>H.264</translation>
         </message>
@@ -3299,6 +3378,10 @@
             <translation>Скрыть другие окна</translation>
         </message>
         <message>
+            <source>Hide the selection mask, area type hint, and shortcut hints when a silent action is known at the start</source>
+            <translation>Скрывать маску выделения, подсказку типа области и подсказки горячих клавиш, если в начале съёмки уже известно, что действие будет выполнено в фоновом режиме</translation>
+        </message>
+        <message>
             <source>Hide the toolbar near the left or right screen edge. Hover over the edge control to show it again</source>
             <translation>Скрывать панель у левого или правого края экрана. Наведите указатель на край, чтобы показать её снова.</translation>
         </message>
@@ -3315,6 +3398,10 @@
             <translation>Высокий</translation>
         </message>
         <message>
+            <source>Highest</source>
+            <translation>Наивысшее</translation>
+        </message>
+        <message>
             <source>Highlight</source>
             <translation>Подсветка</translation>
         </message>
@@ -3329,6 +3416,10 @@
         <message>
             <source>Icon</source>
             <translation>Значок</translation>
+        </message>
+        <message>
+            <source>Ignore image processing on export</source>
+            <translation>Игнорировать обработку изображения при экспорте</translation>
         </message>
         <message>
             <source>Image and document files</source>
@@ -3363,6 +3454,10 @@
             <translation>Формат изображения</translation>
         </message>
         <message>
+            <source>Image processing options</source>
+            <translation>Параметры обработки изображения</translation>
+        </message>
+        <message>
             <source>Image quality</source>
             <translation>Качество изображения</translation>
         </message>
@@ -3371,8 +3466,20 @@
             <translation>Распознавание изображений</translation>
         </message>
         <message>
+            <source>Image rendering</source>
+            <translation>Отрисовка изображения</translation>
+        </message>
+        <message>
+            <source>Image sampling for pinned content and scaled exports</source>
+            <translation>Интерполяция изображений в закреплённых окнах и при экспорте с масштабированием</translation>
+        </message>
+        <message>
             <source>Image save directory</source>
             <translation>Каталог сохранения изображений</translation>
+        </message>
+        <message>
+            <source>Image scaling effect</source>
+            <translation>Режим масштабирования изображения</translation>
         </message>
         <message>
             <source>Image size</source>
@@ -3499,10 +3606,6 @@
             <translation>Оставлять диалог сохранения Snow Shot открытым после сохранения, чтобы показать результат</translation>
         </message>
         <message>
-            <source>Keep the first button of each toolbar group visible instead of the last used button</source>
-            <translation>Показывать первую кнопку каждой группы панели инструментов вместо последней использованной</translation>
-        </message>
-        <message>
             <source>Keep the recognition process running to avoid startup delays. Uses memory while idle</source>
             <translation>Оставлять процесс распознавания запущенным, чтобы избежать задержек при запуске. В простое занимает память</translation>
         </message>
@@ -3513,6 +3616,10 @@
         <message>
             <source>Keyboard shortcuts used within Spring ScreenShot tools</source>
             <translation>Сочетания клавиш, используемые в инструментах Spring ScreenShot</translation>
+        </message>
+        <message>
+            <source>Korean V5</source>
+            <translation>Корейский V5</translation>
         </message>
         <message>
             <source>Landscape A4</source>
@@ -3695,12 +3802,20 @@
             <translation>Параметры меню</translation>
         </message>
         <message>
+            <source>Merge Windows context menu items</source>
+            <translation>Объединять пункты контекстного меню Windows</translation>
+        </message>
+        <message>
             <source>Microphone</source>
             <translation>Микрофон</translation>
         </message>
         <message>
             <source>Middle mouse button action</source>
             <translation>Действие средней кнопкой мыши</translation>
+        </message>
+        <message>
+            <source>Minimal mode</source>
+            <translation>Минималистичный режим</translation>
         </message>
         <message>
             <source>Minimum confidence required to switch to the secondary target language</source>
@@ -3723,12 +3838,20 @@
             <translation>Цвет центральной направляющей монитора</translation>
         </message>
         <message>
+            <source>Mosaic</source>
+            <translation>Мозаика</translation>
+        </message>
+        <message>
             <source>Mouse actions for the current selection or smart selection preview</source>
             <translation>Действия мыши для текущей области или предпросмотра умного выделения</translation>
         </message>
         <message>
             <source>Mouse combinations for screenshot actions</source>
             <translation>Сочетания кнопок мыши для действий со скриншотами</translation>
+        </message>
+        <message>
+            <source>Mouse effects frame rate</source>
+            <translation>Частота кадров эффектов мыши</translation>
         </message>
         <message>
             <source>Mouse gestures for screenshots and pinned windows</source>
@@ -3859,6 +3982,10 @@
             <translation>Только при отображении</translation>
         </message>
         <message>
+            <source>Opacity</source>
+            <translation>Непрозрачность</translation>
+        </message>
+        <message>
             <source>Open a canvas on the current display or toggle click-through</source>
             <translation>Открыть холст на текущем дисплее или переключить пропуск кликов</translation>
         </message>
@@ -3907,8 +4034,16 @@
             <translation>Открыть страницу управления закреплёнными окнами в главном окне</translation>
         </message>
         <message>
+            <source>Open the plain-text editor first when this setting is off</source>
+            <translation>Если этот параметр выключен, сначала открывается текстовый редактор</translation>
+        </message>
+        <message>
             <source>Open the screenshot history page in the main window</source>
             <translation>Открыть историю скриншотов в главном окне</translation>
+        </message>
+        <message>
+            <source>Open the wheel menu at the pointer</source>
+            <translation>Открыть круговое меню в позиции указателя</translation>
         </message>
         <message>
             <source>Optional. Record your microphone when microphone audio is enabled for recording</source>
@@ -3917,10 +4052,6 @@
         <message>
             <source>Original</source>
             <translation>Оригинал</translation>
-        </message>
-        <message>
-            <source>Original image translation</source>
-            <translation>Перевод исходного изображения</translation>
         </message>
         <message>
             <source>Other</source>
@@ -4027,6 +4158,10 @@
             <translation>Закрепить на экране (скриншот с прокруткой)</translation>
         </message>
         <message>
+            <source>Pin to screen and annotate</source>
+            <translation>Закрепить на экране и добавить аннотации</translation>
+        </message>
+        <message>
             <source>Pin to screen management</source>
             <translation>Управление закреплёнными окнами</translation>
         </message>
@@ -4101,6 +4236,10 @@
         <message>
             <source>Play saved GIF, APNG, and WebP recordings repeatedly</source>
             <translation>Повторно воспроизводить сохранённые записи GIF, APNG и WebP</translation>
+        </message>
+        <message>
+            <source>Play shutter sound on export</source>
+            <translation>Воспроизводить звук затвора при экспорте</translation>
         </message>
         <message>
             <source>Portrait A4</source>
@@ -4191,6 +4330,10 @@
             <translation>Быстро двигать закреплённое окно туда-сюда, чтобы показать скрытые закреплённые окна текущей группы или скрыть остальные, если скрытых нет</translation>
         </message>
         <message>
+            <source>Re-encode MP4 video to save space. For full SDR recordings, Maximum compression can try several bitrates to find a smaller file that preserves detail</source>
+            <translation>Перекодировать видео MP4 для экономии места. При экспорте полной записи в SDR режим «Максимальное сжатие» может попробовать несколько значений битрейта, чтобы уменьшить размер файла и сохранить детали изображения</translation>
+        </message>
+        <message>
             <source>Real-time</source>
             <translation>В реальном времени</translation>
         </message>
@@ -4279,12 +4422,12 @@
             <translation>Панель инструментов записи экрана</translation>
         </message>
         <message>
-            <source>Rectangle filter</source>
-            <translation>Фильтр-прямоугольник</translation>
-        </message>
-        <message>
             <source>Rectangle highlight</source>
             <translation>Прямоугольная подсветка</translation>
+        </message>
+        <message>
+            <source>Rectangle mosaic</source>
+            <translation>Прямоугольная мозаика</translation>
         </message>
         <message>
             <source>Redo</source>
@@ -4463,6 +4606,10 @@
             <translation>Выполнять после загрузки скриншота</translation>
         </message>
         <message>
+            <source>Run screenshot actions in the background</source>
+            <translation>Выполнение действий со снимком в фоновом режиме</translation>
+        </message>
+        <message>
             <source>Runs after a successful manual cloud upload</source>
             <translation>Выполняется после успешной ручной загрузки в облако</translation>
         </message>
@@ -4481,6 +4628,10 @@
         <message>
             <source>Runs when AirDrop confirms sharing</source>
             <translation>Выполняется, когда AirDrop подтверждает отправку</translation>
+        </message>
+        <message>
+            <source>Russian V5</source>
+            <translation>Русский V5</translation>
         </message>
         <message>
             <source>Save as file</source>
@@ -4503,8 +4654,8 @@
             <translation>Места сохранения, работа с буфером обмена, история и очистка</translation>
         </message>
         <message>
-            <source>Save system audio and microphone audio as separate MP4 tracks for independent editing. Most players play one track at a time</source>
-            <translation>Сохранять системный звук и звук микрофона отдельными дорожками MP4 для независимого редактирования. Большинство проигрывателей воспроизводят только одну дорожку за раз</translation>
+            <source>Save system audio and microphone audio as separate MP4 or M4A tracks for independent editing. Most players play one track at a time</source>
+            <translation>Сохранять системный звук и звук микрофона на отдельных дорожках MP4 или M4A для независимого редактирования. Большинство проигрывателей воспроизводят одну дорожку за раз</translation>
         </message>
         <message>
             <source>Save the confirmed screenshot selection to a file</source>
@@ -4517,6 +4668,10 @@
         <message>
             <source>Saved screenshots</source>
             <translation>Сохранённые скриншоты</translation>
+        </message>
+        <message>
+            <source>Scale</source>
+            <translation>Масштаб</translation>
         </message>
         <message>
             <source>Scale down to 28.6% (350%)</source>
@@ -4691,6 +4846,10 @@
             <translation>Дополнительный целевой язык</translation>
         </message>
         <message>
+            <source>Select actions</source>
+            <translation>Выберите действия</translation>
+        </message>
+        <message>
             <source>Select dark theme tray icon</source>
             <translation>Тёмный значок в трее для тёмной темы</translation>
         </message>
@@ -4751,6 +4910,10 @@
             <translation>Цвет центральной направляющей выделения</translation>
         </message>
         <message>
+            <source>Selection grid guide color</source>
+            <translation>Цвет направляющих сетки выделения</translation>
+        </message>
+        <message>
             <source>Selection mask color</source>
             <translation>Цвет маски выделения</translation>
         </message>
@@ -4771,6 +4934,10 @@
             <translation>Настроить шаг изменения непрозрачности закреплённого окна при Ctrl+колесе мыши</translation>
         </message>
         <message>
+            <source>Set how often mouse positions are sampled for effects such as trails. Sampling runs at least as fast as video</source>
+            <translation>Задайте частоту замера положения указателя для эффектов, например следа. Она будет не ниже частоты кадров видео</translation>
+        </message>
+        <message>
             <source>Set quality for image files saved outside the Spring ScreenShot dialog</source>
             <translation>Задать качество для файлов изображений, сохраняемых вне диалога Spring ScreenShot</translation>
         </message>
@@ -4789,6 +4956,10 @@
         <message>
             <source>Set the border color of the screenshot selection</source>
             <translation>Задать цвет границы выделения скриншота</translation>
+        </message>
+        <message>
+            <source>Set the border width of pinned windows in logical pixels</source>
+            <translation>Задать ширину границы закреплённых окон в логических пикселях</translation>
         </message>
         <message>
             <source>Set the color and opacity outside the screenshot selection</source>
@@ -4837,6 +5008,10 @@
         <message>
             <source>Set the shadow color of pinned screenshots while they have focus</source>
             <translation>Задать цвет тени закреплённых изображений в фокусе</translation>
+        </message>
+        <message>
+            <source>Set the target bitrate for each MP4 or M4A audio track</source>
+            <translation>Задать целевой битрейт каждой звуковой дорожки MP4 или M4A</translation>
         </message>
         <message>
             <source>Set the zoom percentage levels used by the mouse wheel</source>
@@ -4889,6 +5064,14 @@
         <message>
             <source>Shared image export settings for screenshot and pin-to-screen windows</source>
             <translation>Общие настройки экспорта изображений для окон скриншотов и закреплённых окон</translation>
+        </message>
+        <message>
+            <source>Sharp</source>
+            <translation>Резкое</translation>
+        </message>
+        <message>
+            <source>Sharp keeps pixel edges crisp when enlarging. Both modes smooth reductions</source>
+            <translation>Резкий режим сохраняет чёткие границы пикселей при увеличении. При уменьшении оба режима используют сглаживание</translation>
         </message>
         <message>
             <source>Shortcut hint opacity</source>
@@ -5007,6 +5190,10 @@
             <translation>Показывать плавающую панель инструментов на рабочем столе</translation>
         </message>
         <message>
+            <source>Show the recording format and audio source states in the recording region</source>
+            <translation>Показывать формат записи и состояние источников звука в области записи</translation>
+        </message>
+        <message>
             <source>Show the shadow on new pinned windows</source>
             <translation>Показывать тень у новых закреплённых окон</translation>
         </message>
@@ -5015,12 +5202,12 @@
             <translation>Показывать дополнительную панель инструмента редактирования выделенной области</translation>
         </message>
         <message>
-            <source>Show the video format and microphone and system audio status in the center of the motion preview area</source>
-            <translation>Показывать формат видео, а также состояние микрофона и системного звука в центре области предпросмотра анимации</translation>
-        </message>
-        <message>
             <source>Show toolbar</source>
             <translation>Показывать панель инструментов</translation>
+        </message>
+        <message>
+            <source>Show translation on the original image by default</source>
+            <translation>По умолчанию показывать перевод на исходном изображении</translation>
         </message>
         <message>
             <source>Show window buttons</source>
@@ -5029,6 +5216,10 @@
         <message>
             <source>Shutter sound notification</source>
             <translation>Уведомление со звуком затвора</translation>
+        </message>
+        <message>
+            <source>Silent execution</source>
+            <translation>Фоновое выполнение</translation>
         </message>
         <message>
             <source>Skin blur level</source>
@@ -5071,6 +5262,10 @@
             <translation>Умное выделение</translation>
         </message>
         <message>
+            <source>Smooth</source>
+            <translation>Плавное</translation>
+        </message>
+        <message>
             <source>Soft</source>
             <translation>Мягкий</translation>
         </message>
@@ -5097,6 +5292,10 @@
         <message>
             <source>Speed first reduces computation on short text and may change recognition results</source>
             <translation>«Приоритет скорости» снижает вычисления на коротком тексте и может изменить результаты распознавания</translation>
+        </message>
+        <message>
+            <source>Split images</source>
+            <translation>Разделить изображения</translation>
         </message>
         <message>
             <source>Split selected images</source>
@@ -5163,6 +5362,10 @@
             <translation>Запуск и обновления</translation>
         </message>
         <message>
+            <source>Stitch images</source>
+            <translation>Объединить изображения</translation>
+        </message>
+        <message>
             <source>Stitch selected images</source>
             <translation>Склеить выбранные изображения</translation>
         </message>
@@ -5191,8 +5394,16 @@
             <translation>Пресеты цвета обводки</translation>
         </message>
         <message>
+            <source>Subtract screenshot region</source>
+            <translation>Вычесть область скриншота</translation>
+        </message>
+        <message>
             <source>Switch window group</source>
             <translation>Переключить группу окон</translation>
+        </message>
+        <message>
+            <source>Symbol annotation</source>
+            <translation>Аннотация символом</translation>
         </message>
         <message>
             <source>Sync tool colors</source>
@@ -5375,6 +5586,14 @@
             <translation>Сверху справа</translation>
         </message>
         <message>
+            <source>Transform</source>
+            <translation>Преобразование</translation>
+        </message>
+        <message>
+            <source>Transform includes rotation and both flips</source>
+            <translation>Преобразование включает поворот и отражение по обеим осям</translation>
+        </message>
+        <message>
             <source>Translate selected text</source>
             <translation>Перевести выделенный текст</translation>
         </message>
@@ -5427,8 +5646,8 @@
             <translation>Трей</translation>
         </message>
         <message>
-            <source>Tray &amp; floating toolbar</source>
-            <translation>Трей и плавающая панель инструментов</translation>
+            <source>Tray and Auxiliary Tools</source>
+            <translation>Область уведомлений и вспомогательные инструменты</translation>
         </message>
         <message>
             <source>Tray appearance</source>
@@ -5599,6 +5818,18 @@
             <translation>WebP</translation>
         </message>
         <message>
+            <source>Wheel Menu</source>
+            <translation>Круговое меню</translation>
+        </message>
+        <message>
+            <source>Wheel layout</source>
+            <translation>Раскладка кругового меню</translation>
+        </message>
+        <message>
+            <source>Wheel menu</source>
+            <translation>Круговое меню</translation>
+        </message>
+        <message>
             <source>When pinning duplicate content</source>
             <translation>При закреплении повторяющегося содержимого</translation>
         </message>
@@ -5639,8 +5870,20 @@
             <translation>Контекстное меню Windows</translation>
         </message>
         <message>
+            <source>Windows context menu options</source>
+            <translation>Действия контекстного меню Windows</translation>
+        </message>
+        <message>
+            <source>Windows context menu scope</source>
+            <translation>Область действия контекстного меню Windows</translation>
+        </message>
+        <message>
             <source>Zip archives (*.zip);;All files (*.*)</source>
             <translation>Архивы Zip (*.zip);;Все файлы (*.*)</translation>
+        </message>
+        <message>
+            <source>fps</source>
+            <translation>кадр/с</translation>
         </message>
         <message>
             <source>px</source>
@@ -5768,6 +6011,10 @@
     <context>
         <name>ShellContextMenuRegistration</name>
         <message>
+            <source>Compress images</source>
+            <translation>Сжать изображения</translation>
+        </message>
+        <message>
             <source>Could not access the Windows context menu registry. Windows error %1</source>
             <translation>Не удалось получить доступ к реестру контекстного меню Windows. Ошибка Windows %1</translation>
         </message>
@@ -5784,12 +6031,24 @@
             <translation>Не удалось сохранить настройку контекстного меню Windows</translation>
         </message>
         <message>
-            <source>Edit with Snow Shot</source>
-            <translation>Редактировать в Snow Shot</translation>
+            <source>Edit images</source>
+            <translation>Редактировать изображения</translation>
         </message>
         <message>
-            <source>Edit with Snow Shot Mini</source>
-            <translation>Редактировать в Snow Shot Mini</translation>
+            <source>Pin to screen</source>
+            <translation>Закрепить на экране</translation>
+        </message>
+        <message>
+            <source>Pin to screen and annotate</source>
+            <translation>Закрепить на экране и добавить аннотации</translation>
+        </message>
+        <message>
+            <source>Split images</source>
+            <translation>Разделить изображения</translation>
+        </message>
+        <message>
+            <source>Stitch images</source>
+            <translation>Объединить изображения</translation>
         </message>
         <message>
             <source>The Windows context menu entry is owned by another application</source>
@@ -5798,10 +6057,6 @@
         <message>
             <source>The Windows context menu is only supported on Windows</source>
             <translation>Контекстное меню Windows поддерживается только в Windows</translation>
-        </message>
-        <message>
-            <source>The context menu access key must be one letter (A–Z) or digit (0–9)</source>
-            <translation>Клавиша доступа в контекстном меню должна быть одной буквой (A–Z) или цифрой (0–9)</translation>
         </message>
     </context>
     <context>
@@ -5817,6 +6072,10 @@
         <message>
             <source>Already used by another application or action</source>
             <translation>Уже используется другим приложением или действием</translation>
+        </message>
+        <message>
+            <source>Assigned to %1</source>
+            <translation>Назначено действию «%1»</translation>
         </message>
         <message>
             <source>Cancel</source>
@@ -6483,8 +6742,12 @@ Unavailable: %2</source>
             <translation>Некоторые пользовательские конфигурации API недопустимы и были пропущены</translation>
         </message>
         <message>
-            <source>The mouse operation is already assigned.</source>
-            <translation>Это действие мыши уже назначено.</translation>
+            <source>The mouse operation is already assigned</source>
+            <translation>Это действие мыши уже назначено</translation>
+        </message>
+        <message>
+            <source>This context menu shortcut is already assigned</source>
+            <translation>Эта клавиша контекстного меню уже назначена</translation>
         </message>
     </context>
 </TS>

@@ -39,6 +39,7 @@ struct PresentationLifecycle {
     quint64 displayRevision = 0;
     bool captureInProgress = false;
     bool suppressed = false;
+    bool minimalMode = false;
     bool cursorAvailable = false;
     bool cursorVisible = false;
     bool operator==(const PresentationLifecycle&) const = default;
@@ -51,6 +52,7 @@ PresentationLifecycle presentationLifecycle(const ScreenshotPresentationServices
             context.overlayCoordinator.presentationRevision(),
             context.captureState.captureInProgress,
             context.captureState.presentationSuppressed,
+            context.displaySession.minimalMode,
             context.displaySession.cursorAvailable,
             context.displaySession.cursorVisible};
 }
@@ -69,7 +71,14 @@ selectionVisualState(const ScreenshotPresentationServicesContext& context, bool 
     visualState.handlesVisible = !context.interaction.intelligentSelecting() &&
                                  context.interaction.selectionHandlesVisible() &&
                                  context.selection.resizable();
-    visualState.backgroundOpacityPercent = context.selection.backgroundOpacityPercent();
+    visualState.backgroundOpacityPercent =
+        context.interaction.selectionBackgroundPreviewOpacity().value_or(
+            context.selection.backgroundOpacityPercent());
+    if (visualState.backgroundOpacityPercent > 0) {
+        visualState.backgroundBlurPercent =
+            context.interaction.selectionBackgroundPreviewBlur().value_or(
+                context.selection.backgroundBlurPercent());
+    }
     visualState.cornerRadius = context.selection.cornerRadius();
     visualState.borderType = context.selection.borderType();
     visualState.effectWidth = context.selection.effectWidth();
@@ -178,6 +187,8 @@ struct ScreenshotPresentationServices::State {
     bool selectionEffectsDirty = false;
     bool geometryDirty = false;
     bool pointerDirty = false;
+    QPointer<QScreen> externalDragScreen;
+    bool externalDragPending = false;
     bool pointerKnown = false;
     bool inFrame = false;
 };
@@ -191,9 +202,10 @@ ScreenshotPresentationServices::ScreenshotPresentationServices(
         [this] { return nowNanoseconds(); },
         [this] {
             const qint64 now = nowNanoseconds();
-            if (!m_state->semanticDirty && !m_state->selectionDragDirty &&
-                !m_state->selectionEffectsDirty && !m_state->geometryDirty &&
-                !m_state->pointerDirty && m_state->colorPickerSource == ColorPickerSource::None &&
+            if (!m_state->externalDragPending && !m_state->semanticDirty &&
+                !m_state->selectionDragDirty && !m_state->selectionEffectsDirty &&
+                !m_state->geometryDirty && !m_state->pointerDirty &&
+                m_state->colorPickerSource == ColorPickerSource::None &&
                 !m_smartSelectionTransition.isRunning()) {
                 m_state->scheduler->cancelDeadline();
                 return;
@@ -240,6 +252,16 @@ void ScreenshotPresentationServices::moveToolbar() {
     if (m_selectionMovementActive)
         return;
     m_context.toolbarPresenter.moveToolbar(toolbarPresentationState());
+}
+
+void ScreenshotPresentationServices::moveToolbarForScrollingSelection() {
+    if (m_context.captureState.presentationSuppressed || !m_context.interaction.scrollingCapture())
+        return;
+    using PlacementMode = ScreenshotToolbarPresenter::PlacementMode;
+    m_context.toolbarPresenter.moveToolbar(toolbarPresentationState(),
+                                           m_selectionMovementActive
+                                               ? PlacementMode::ScrollingDrag
+                                               : PlacementMode::ScrollingDragFinished);
 }
 
 void ScreenshotPresentationServices::repositionToolbarForContentChange() {
@@ -318,6 +340,8 @@ qint64 ScreenshotPresentationServices::nowNanoseconds() const {
 }
 
 void ScreenshotPresentationServices::resetPresentation() {
+    m_selectionMovementActive = false;
+    m_context.overlayCoordinator.updateSelectionGridGuide(nullptr, {}, Qt::transparent);
     m_state->scheduler->stop();
     m_state->frameClock.reset();
     discardColorPickerPresentation();
@@ -348,6 +372,8 @@ void ScreenshotPresentationServices::resetPresentation() {
     m_state->geometryDirty = false;
     m_state->pointerDirty = false;
     m_state->pointerKnown = false;
+    m_state->externalDragPending = false;
+    m_state->externalDragScreen.clear();
     // Keep inFrame intact when a semantic subscriber ends the capture reentrantly.
 }
 
@@ -451,7 +477,9 @@ ScreenshotPresentationServices::Preparation ScreenshotPresentationServices::prep
     m_state->visual = visual;
     m_state->hints = std::move(hints);
     m_state->dragMode = dragMode;
-    m_state->hintMode = screenshotShortcutHintModeForContext(m_state->hints);
+    m_state->hintMode = lifecycle.minimalMode
+                            ? ScreenshotShortcutHintMode::Hidden
+                            : screenshotShortcutHintModeForContext(m_state->hints);
     m_state->sessionId = m_context.captureState.sessionId;
     m_state->initialized = true;
     m_state->semanticDirty = true;
@@ -483,10 +511,18 @@ void ScreenshotPresentationServices::updatePointerPresentation(ScreenshotOverlay
     scheduleFrame();
 }
 
+void ScreenshotPresentationServices::requestExternalDragFrame(QScreen* screen) {
+    m_state->externalDragPending = true;
+    m_state->externalDragScreen = screen;
+    scheduleFrame();
+}
+
 void ScreenshotPresentationServices::scheduleFrame() {
     if (m_state->inFrame)
         return;
-    QScreen* screen = m_state->pointerOwner ? m_state->pointerOwner->screen() : nullptr;
+    QScreen* screen = m_state->externalDragScreen.data();
+    if (!screen && m_state->pointerOwner)
+        screen = m_state->pointerOwner->screen();
     if (!screen) {
         const auto* display = m_context.geometry.displayForCanvasRect(
             m_context.displaySession, m_state->toolbar.selectionCanvas);
@@ -583,13 +619,22 @@ void ScreenshotPresentationServices::flushPendingFrame() {
         resetPresentation();
         return;
     }
+    m_state->inFrame = true;
+    if (std::exchange(m_state->externalDragPending, false)) {
+        m_state->externalDragScreen.clear();
+        if (m_context.sampleExternalDrag)
+            m_context.sampleExternalDrag();
+        if (!m_state->initialized || m_state->sessionId != m_context.captureState.sessionId) {
+            m_state->inFrame = false;
+            return;
+        }
+    }
     if (m_state->selectionDragDirty || m_state->selectionEffectsDirty ||
         m_state->hints.captureMode != m_context.interaction.mode() ||
         m_state->dragMode != m_context.interaction.dragMode() ||
         m_state->lifecycle != presentationLifecycle(m_context)) {
         (void)prepareOverlayState();
     }
-    m_state->inFrame = true;
     const qint64 now = nowNanoseconds();
     const PresentationSnapshot snapshot{m_state->toolbar, m_state->visual, m_state->hints,
                                         m_state->lifecycle, m_state->dragMode};
@@ -648,8 +693,9 @@ void ScreenshotPresentationServices::flushPendingFrame() {
     m_state->frameClock.advancePast(nowNanoseconds());
     if (m_context.interaction.inactive()) {
         m_state->scheduler->stop();
-    } else if (m_state->semanticDirty || m_state->selectionDragDirty ||
-               m_state->selectionEffectsDirty || m_state->geometryDirty || m_state->pointerDirty ||
+    } else if (m_state->externalDragPending || m_state->semanticDirty ||
+               m_state->selectionDragDirty || m_state->selectionEffectsDirty ||
+               m_state->geometryDirty || m_state->pointerDirty ||
                m_state->colorPickerSource != ColorPickerSource::None ||
                m_smartSelectionTransition.isRunning()) {
         scheduleFrame();
@@ -701,6 +747,7 @@ void ScreenshotPresentationServices::presentOverlayState(const QRectF& selection
             m_context.displaySession, visualState, m_context.interaction.intelligentSelecting(),
             m_context.interaction.marqueeSelecting(), m_context.interaction.dragging(),
             semanticChanged);
+        presentSelectionGridGuide();
         m_state->selectionOwner.clear();
         m_state->selectionGlobal = {};
         if (selection.isValid() && !selection.isEmpty()) {
@@ -722,15 +769,15 @@ void ScreenshotPresentationServices::presentOverlayState(const QRectF& selection
             }
         }
     }
-    const bool preselection = m_context.interaction.preselectionActive(m_context.selection);
-    if (semanticChanged || geometryChanged ||
-        (preselection && m_uiPreferences.screenshotAreaTypeHintEnabled)) {
+    const bool showAreaTypeHint = !m_context.displaySession.minimalMode &&
+                                  m_uiPreferences.screenshotAreaTypeHintEnabled &&
+                                  m_context.interaction.preselectionActive(m_context.selection);
+    if (semanticChanged || geometryChanged || showAreaTypeHint) {
         m_context.displaySession.forEachOverlay([&](qsizetype, ScreenshotOverlayWindow* overlay) {
             if (overlay)
-                overlay->setRegionTypeControlVisible(
-                    m_uiPreferences.screenshotAreaTypeHintEnabled && overlay == cursorOwner &&
-                        preselection,
-                    m_context.selection.regionType(), m_state->selectionGlobal, cursorPosition);
+                overlay->setRegionTypeControlVisible(showAreaTypeHint && overlay == cursorOwner,
+                                                     m_context.selection.regionType(),
+                                                     m_state->selectionGlobal, cursorPosition);
         });
     }
     if (semanticChanged || m_guideLinesVisible || m_state->pointerOwner) {
@@ -765,6 +812,32 @@ void ScreenshotPresentationServices::updateOverlayCursors() const {
         m_context.interaction.intelligentSelecting() || m_context.interaction.marqueeSelecting();
     m_context.overlayCoordinator.updateOverlayCursors(m_context.displaySession, selecting,
                                                       m_context.interaction.dragging());
+}
+
+void ScreenshotPresentationServices::presentSelectionGridGuide() const {
+    const QRectF& bounds = m_state->displayedSelectionBounds;
+    const QColor& color = m_uiPreferences.selectionGridGuideLineColor;
+    ScreenshotOverlayWindow* owner = nullptr;
+    if (m_guideLinesVisible && color.alpha() > 0 && !bounds.isEmpty() &&
+        !m_context.interaction.inactive() && !m_context.captureState.presentationSuppressed) {
+        const auto& session = m_context.displaySession;
+        const auto* display = m_context.geometry.displayForCanvasRect(session, bounds);
+        owner = session.overlayForDisplay(display);
+        if (owner && !ScreenshotGeometryMapper::displayCanvasRect(*display).intersects(bounds)) {
+            // A center in a monitor gap can assign the selection to a nearby display.
+            // A wholly off-screen selection has no visible decoration.
+            bool visible = false;
+            session.forEachActiveOverlay([&](qsizetype, const CapturedDisplayModel& active,
+                                             ScreenshotOverlayWindow*) {
+                visible = visible ||
+                          ScreenshotGeometryMapper::displayCanvasRect(active).intersects(bounds);
+            });
+            if (!visible) {
+                owner = nullptr;
+            }
+        }
+    }
+    m_context.overlayCoordinator.updateSelectionGridGuide(owner, bounds, color);
 }
 
 void ScreenshotPresentationServices::presentGuideLines(ScreenshotOverlayWindow* owner,

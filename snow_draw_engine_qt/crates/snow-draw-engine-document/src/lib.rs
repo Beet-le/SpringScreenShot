@@ -1,4 +1,6 @@
 mod angle;
+mod symbol;
+pub use symbol::*;
 mod bracket;
 pub use bracket::*;
 #[path = "arrow/data.rs"]
@@ -38,13 +40,17 @@ pub use auto_filter::*;
 pub use distance::*;
 mod diamond;
 mod document_geometry;
+mod orientation;
 pub use diamond::*;
+pub use orientation::{CanvasAxes, CanvasOrientation};
 mod free_draw;
 mod magnifier;
 pub use magnifier::*;
 mod serial_number_format;
 mod speech_bubble;
 pub use speech_bubble::*;
+mod strip_edit;
+pub use strip_edit::{AppliedImageStrip, ImageStripAxis, ImageStripEdit, ImageStripTransaction};
 mod transaction;
 pub use serial_number_format::{SerialNumberNumericType, format_serial_number};
 

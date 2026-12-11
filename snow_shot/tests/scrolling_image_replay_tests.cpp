@@ -7,6 +7,7 @@
 #include "snow_shot/runtime/runtimeactivitytracker.h"
 
 #include <QApplication>
+#include <QBuffer>
 #include <QEventLoop>
 #include <QJsonArray>
 #include <QMouseEvent>
@@ -252,7 +253,9 @@ void nativeShutdownDoesNotBlockGui() {
     auto state = std::make_shared<BlockingShutdownState>();
     auto pipeline = std::make_unique<ScreenshotScrollingPipeline>(
         [](ScrollingPipelineFrame) { require(false, "shutdown source must not deliver frames"); },
-        [](quint64, QString) { require(false, "shutdown source must not fail"); });
+        [](quint64, const snow_shot::CaptureFailure&) {
+            require(false, "shutdown source must not fail");
+        });
     pipeline->begin(1, QSize(64, 64), ScreenshotScrollingRecognitionMode::Vertical,
                     [state] { return std::make_unique<BlockingShutdownSource>(state); });
     {
@@ -449,7 +452,7 @@ void scrollingQoSTest(const QString& profile) {
                     "QoS fixture must produce an initial stitched frame");
             ++received;
         },
-        [&](quint64, QString) { failed = true; });
+        [&](quint64, const snow_shot::CaptureFailure&) { failed = true; });
     for (quint64 generation = 1; generation <= 2; ++generation) {
         auto lease = std::make_shared<ScrollingQoSImageLease>();
         lease->pixels = fixture().copy(0, 0, 400, 400);
@@ -557,8 +560,9 @@ void pipelineTest(ScreenshotScrollingRecognitionMode mode) {
                 painter.end();
                 expectedTiles = std::move(joined);
             }
+            const int extent = horizontal ? result.sourceSize.width() : result.sourceSize.height();
             thumbnail.setStitchedImage(result.previewImage, result.sourceSize, result.change,
-                                       result.addedRows, result.previewReplaced,
+                                       {0, extent}, result.previewReplaced,
                                        result.replacedPreviewRows);
             require(thumbnail.previewImageForTesting() == expectedTiles,
                     "preview tiles differ from the accepted edge patches");
@@ -591,7 +595,8 @@ void pipelineTest(ScreenshotScrollingRecognitionMode mode) {
                         "snapshot request rejected");
             }
         },
-        [&](quint64, QString value) {
+        [&](quint64, const snow_shot::CaptureFailure& failure) {
+            const auto& value = failure.detail;
             error = std::move(value);
             loop.quit();
         });
@@ -631,10 +636,11 @@ void pauseWithDispatchedFramePreservesPreview() {
         [&](ScrollingPipelineFrame result) {
             ++delivered;
             thumbnail.setStitchedImage(result.previewImage, result.sourceSize, result.change,
-                                       result.addedRows, result.previewReplaced,
+                                       {0, result.sourceSize.height()}, result.previewReplaced,
                                        result.replacedPreviewRows);
         },
-        [&](quint64, QString value) {
+        [&](quint64, const snow_shot::CaptureFailure& failure) {
+            const auto& value = failure.detail;
             error = value;
             loop.quit();
         });
@@ -710,7 +716,8 @@ void viewportPreviewTest(ScreenshotScrollingRecognitionMode mode) {
                 loop.quit();
             });
         },
-        [&](quint64, QString value) {
+        [&](quint64, const snow_shot::CaptureFailure& failure) {
+            const auto& value = failure.detail;
             error = std::move(value);
             loop.quit();
         });
@@ -903,7 +910,10 @@ void acceptedSnapshotsSurviveTeardown() {
     for (const auto mode : {ScreenshotScrollingRecognitionMode::Vertical,
                             ScreenshotScrollingRecognitionMode::Horizontal}) {
         auto state = std::make_shared<ManualState>();
-        const QImage frame = fixture();
+        QImage frame = fixture();
+        // The smaller trim excludes this pixel. The larger one includes it
+        // in the final row batch, in both scrolling directions.
+        frame.setPixelColor(609, 609, QColor(20, 30, 40, 128));
         state->push(frame);
         QEventLoop loop;
         bool ready = false;
@@ -912,7 +922,7 @@ void acceptedSnapshotsSurviveTeardown() {
                 ready = result.changed && !result.fatalError;
                 loop.quit();
             },
-            [&](quint64, QString) { loop.quit(); });
+            [&](quint64, const snow_shot::CaptureFailure&) { loop.quit(); });
         QTimer timeout;
         timeout.setSingleShot(true);
         QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
@@ -929,16 +939,68 @@ void acceptedSnapshotsSurviveTeardown() {
             require(
                 pipeline->requestSnapshot(
                     30, trimEnd, &loop,
-                    [&, checkCancellation, trimEnd](ScreenshotScrollingSnapshot snapshot) {
+                    [&, checkCancellation, trimEnd, index](ScreenshotScrollingSnapshot snapshot) {
                         const auto expected = mode == ScreenshotScrollingRecognitionMode::Horizontal
                                                   ? frame.copy(30, 0, trimEnd - 30, frame.height())
                                                   : frame.copy(0, 30, frame.width(), trimEnd - 30);
                         require(snapshotMatchesSrgbPixels(snapshot.materialize(), expected),
                                 "detached snapshot must retain its pixels");
+                        if (index < 2) {
+                            bool cancelScan = false;
+                            const auto rows = snapshot.rowSource([&] { return cancelScan; });
+                            const auto expectedAlpha = checkCancellation
+                                                           ? ScreenshotImageAlphaContent::NonOpaque
+                                                           : ScreenshotImageAlphaContent::Opaque;
+                            require(rows.verifiedAlphaContent() == expectedAlpha,
+                                    "snapshot opacity must describe only its retained pixels");
+                            QBuffer encoded;
+                            require(encoded.open(QIODevice::WriteOnly) &&
+                                        snow_shot::image_codec::encodeToDevice(
+                                            rows, &encoded, snow::image::Format::png, {}),
+                                    "snapshot rows must encode as a lossless PNG");
+                            const QImage png = QImage::fromData(encoded.data(), "PNG");
+                            require(png.hasAlphaChannel() == checkCancellation,
+                                    "only a fully opaque trim may omit PNG alpha");
+                            auto decoded = png.convertToFormat(QImage::Format_RGBA8888);
+                            decoded.setColorSpace(expected.colorSpace());
+                            require(decoded == expected, "trimmed PNG pixels must round trip");
+                            cancelScan = true;
+                            require(rows.verifiedAlphaContent() == expectedAlpha,
+                                    "immutable row sources must reuse their verified opacity");
+                            require(
+                                snapshot.rowSource([] { return true; }).verifiedAlphaContent() ==
+                                    ScreenshotImageAlphaContent::Unknown,
+                                "cancelled opacity scans must preserve unknown status");
+                            if (!checkCancellation) {
+                                const auto resized = snow_shot::image_codec::resizedRowSource(
+                                    snapshot.rowSource(), {64, 64});
+                                require(resized.isValid(), "the resized snapshot must be readable");
+                                auto cancelled = resized;
+                                cancelled.cancellationRequested = [] { return true; };
+                                require(cancelled.verifiedAlphaContent() ==
+                                            ScreenshotImageAlphaContent::Unknown,
+                                        "resize must forward the active export cancellation");
+                                require(resized.verifiedAlphaContent() == expectedAlpha,
+                                        "a cancelled resize scan must leave opacity retryable");
+                            }
+                        }
                         if (checkCancellation) {
                             require(snapshotMatchesSrgbPixels(
                                         snapshot.materialize([] { return false; }), expected),
                                     "cancellable materialization must preserve native pixels");
+                            int opacityChecks = 0;
+                            const auto original = snapshot.rowSource();
+                            auto interrupted = original;
+                            interrupted.cancellationRequested = [&] {
+                                return ++opacityChecks == 3;
+                            };
+                            require(interrupted.verifiedAlphaContent() ==
+                                            ScreenshotImageAlphaContent::Unknown &&
+                                        opacityChecks == 3,
+                                    "opacity scans must honor export cancellation between chunks");
+                            require(original.verifiedAlphaContent() ==
+                                        ScreenshotImageAlphaContent::NonOpaque,
+                                    "an interrupted scan must leave later exports able to retry");
                             int preCancelledChecks = 0;
                             require(snapshot.materialize([&] {
                                                 ++preCancelledChecks;
@@ -1001,7 +1063,9 @@ void nativeFrameLeasesRemainBoundedAndSurviveStitching() {
                                               }),
                     "native snapshot request must be accepted");
         },
-        [&](quint64, QString) { require(false, "native input source failed"); });
+        [&](quint64, const snow_shot::CaptureFailure&) {
+            require(false, "native input source failed");
+        });
     pipeline->begin(1, pixels.size(), ScreenshotScrollingRecognitionMode::Vertical,
                     [state]() { return std::make_unique<ManualSource>(state); });
     {
@@ -1069,7 +1133,8 @@ void overloadTest() {
             if (inputStopped)
                 loop.quit();
         },
-        [&](quint64, QString value) {
+        [&](quint64, const snow_shot::CaptureFailure& failure) {
+            const auto& value = failure.detail;
             error = std::move(value);
             loop.quit();
         });
@@ -1102,7 +1167,7 @@ void overloadTest() {
 void replaySourceTest() {
     const QImage image = fixture();
     ReplayState state(image, 400, 25, 30);
-    auto source = state.factory()();
+    auto source = std::get<std::unique_ptr<ScrollingFrameSource>>(state.factory()());
     const auto first = source->receive(5000);
     require(first.kind == ScrollingSourceEvent::Kind::Frame && first.frame.trace->offset == 0 &&
                 first.frame.image == image.copy(0, 0, 640, 400),
@@ -1137,7 +1202,16 @@ void interruptedThumbnailDragTest() {
             const QSize size = horizontal ? QSize(256, 128) : QSize(128, 256);
             QImage image(size, QImage::Format_RGBA8888);
             image.fill(Qt::white);
-            thumbnail.setStitchedImage(image, size, ScreenshotScrollingStitchChange::Initial, 0);
+            constexpr int extent = 256;
+            thumbnail.setStitchedImage(image, size, ScreenshotScrollingStitchChange::Initial,
+                                       {0, extent});
+            QObject::connect(&thumbnail, &ScreenshotScrollingThumbnailWidget::trimBoundaryMoved,
+                             &thumbnail,
+                             [&thumbnail](ScreenshotScrollingTrimEdge edge, int position) {
+                                 const ScreenshotScrollingTrimRange trim{thumbnail.trimTop(),
+                                                                         thumbnail.trimBottom()};
+                                 thumbnail.setTrimRange(trim.withBoundary(edge, position, extent));
+                             });
             parent.show();
             QApplication::processEvents();
             const auto sendMouse = [&](QEvent::Type type, int position, Qt::MouseButton button,
@@ -1232,7 +1306,7 @@ void pipelineDiagnosticsTest() {
                 preview = frame.changed && !frame.previewImage.isNull();
                 loop.quit();
             },
-            [&](quint64, QString) {
+            [&](quint64, const snow_shot::CaptureFailure&) {
                 failed = true;
                 loop.quit();
             });
@@ -1291,7 +1365,8 @@ void viewportReconfigurationTest() {
             [](ScrollingPipelineFrame) {
                 require(false, "changed-scale frame reached the stitcher");
             },
-            [&](quint64 generation, QString error) {
+            [&](quint64 generation, const snow_shot::CaptureFailure& failure) {
+                const auto& error = failure.detail;
                 failed = generation == 7 && !error.isEmpty();
                 loop.quit();
             });
@@ -1312,7 +1387,8 @@ void sourceFailureTest() {
     bool failed = false;
     ScreenshotScrollingPipeline pipeline(
         [](ScrollingPipelineFrame) { require(false, "failed source delivered a frame"); },
-        [&](quint64 generation, QString error) {
+        [&](quint64 generation, const snow_shot::CaptureFailure& failure) {
+            const auto& error = failure.detail;
             failed = generation == 9 && !error.isEmpty();
             loop.quit();
         });

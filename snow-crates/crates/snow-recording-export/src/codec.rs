@@ -18,6 +18,7 @@ pub(crate) fn choose_video_codec_id(
             VideoCodec::H264 => ffmpeg::codec::Id::H264,
             VideoCodec::H265 => ffmpeg::codec::Id::HEVC,
         },
+        ExportFormat::M4a => ffmpeg::codec::Id::None,
         ExportFormat::Avi => ffmpeg::codec::Id::MPEG4,
         ExportFormat::Gif => ffmpeg::codec::Id::GIF,
         ExportFormat::Apng => ffmpeg::codec::Id::APNG,
@@ -34,9 +35,12 @@ pub(crate) fn choose_video_pixel_format(
     mode: ExportExecutionMode,
 ) -> ffmpeg::format::Pixel {
     let preferred = match format {
+        ExportFormat::M4a => return ffmpeg::format::Pixel::None,
         // Standalone FFmpeg GIF encoding accepts palette indices; the streaming
         // backend instead encodes RGB24 directly without an FFmpeg codec.
         ExportFormat::Gif => return ffmpeg::format::Pixel::PAL8,
+        // Alpha preserves source transparency and lets APNG encode unchanged pixels
+        // within a frame's update rectangle as transparent.
         ExportFormat::Apng => [
             ffmpeg::format::Pixel::RGBA,
             ffmpeg::format::Pixel::RGB24,
@@ -87,6 +91,7 @@ pub(crate) fn choose_video_pixel_format(
     }
 
     source_hint.unwrap_or(match format {
+        ExportFormat::M4a => ffmpeg::format::Pixel::None,
         ExportFormat::Gif => ffmpeg::format::Pixel::PAL8,
         ExportFormat::Apng => ffmpeg::format::Pixel::RGBA,
         ExportFormat::Webp => ffmpeg::format::Pixel::YUVA420P,
@@ -96,7 +101,7 @@ pub(crate) fn choose_video_pixel_format(
 
 pub(crate) fn choose_audio_codec(format: ExportFormat) -> Option<ffmpeg::Codec> {
     match format {
-        ExportFormat::Mp4 => ffmpeg::encoder::find(ffmpeg::codec::Id::AAC),
+        ExportFormat::Mp4 | ExportFormat::M4a => ffmpeg::encoder::find(ffmpeg::codec::Id::AAC),
         ExportFormat::Avi => ffmpeg::encoder::find_by_name("libmp3lame")
             .or_else(|| ffmpeg::encoder::find_by_name("libshine"))
             .or_else(|| ffmpeg::encoder::find(ffmpeg::codec::Id::MP3))
@@ -293,10 +298,6 @@ pub(crate) fn exact_mp4_encoder(codec: VideoCodec) -> (&'static str, &'static st
     }
 }
 
-pub(crate) fn effective_video_config(video_config: &VideoEncodeConfig) -> VideoEncodeConfig {
-    *video_config
-}
-
 pub(crate) fn configure_codec_threads(
     context: &mut ffmpeg::codec::context::Context,
     configured_threads: u8,
@@ -411,12 +412,22 @@ pub(crate) fn open_with_hardware_compatibility<T>(
 ) -> Result<T> {
     match open(purpose) {
         Err(primary) if hardware && purpose == VideoEncoderPurpose::OfflineOutput => {
-            open(VideoEncoderPurpose::LiveOutput).map_err(|compatible| {
-                ScreenRecorderError::Export(format!("{primary}; compatibility retry: {compatible}"))
+            open(VideoEncoderPurpose::LiveOutput).map_err(|compatible| match compatible {
+                ScreenRecorderError::Encode(reason) => {
+                    ScreenRecorderError::Encode(format!("{primary}; compatibility retry: {reason}"))
+                }
+                other => other,
             })
         }
         result => result,
     }
+}
+
+#[derive(Default)]
+pub(crate) struct VideoRateControl {
+    pub fps: u32,
+    pub compact: bool,
+    pub target_rate: Option<usize>,
 }
 
 pub(crate) fn open_video_encoder(
@@ -424,8 +435,9 @@ pub(crate) fn open_video_encoder(
     codec: &ffmpeg::Codec,
     video_config: &VideoEncodeConfig,
     purpose: VideoEncoderPurpose,
-    fps: u32,
+    rate: VideoRateControl,
     hardware_surface_capacity: Option<usize>,
+    export_preset: Option<VideoEncodingSpeed>,
 ) -> Result<ffmpeg::encoder::video::Encoder> {
     // Recording exports while capture runs, but is not a network livestream.
     // Let the selected preset use B-frames, lookahead and frame workers; stop
@@ -434,21 +446,38 @@ pub(crate) fn open_video_encoder(
     let offline = purpose == VideoEncoderPurpose::OfflineOutput;
     let mut options = ffmpeg::Dictionary::new();
     if source || is_hardware_video_encoder(codec) {
-        // Keep seeking bounded without FFmpeg's short default hardware GOP.
-        let gop = fps
-            .saturating_mul(if source { 1 } else { 2 })
-            .min(i32::MAX as u32);
-        video_encoder.set_gop(gop);
+        // Allow longer prediction chains after capture. Software presets already
+        // choose their own GOP and scene cuts.
+        let seconds = if rate.compact && offline {
+            8
+        } else if source {
+            1
+        } else {
+            2
+        };
+        video_encoder.set_gop(rate.fps.saturating_mul(seconds).min(i32::MAX as u32));
         if !offline {
             video_encoder.set_max_b_frames(0);
         }
     }
     if should_use_x264_options(codec) || should_use_x265_options(codec) {
-        options.set("preset", x264_preset_for(video_config.speed));
+        options.set(
+            "preset",
+            x264_preset_for(export_preset.unwrap_or(video_config.speed)),
+        );
         options.set(
             "crf",
             &quality_to_h264_crf(video_config.quality).to_string(),
         );
+        if let Some(target) = rate.target_rate {
+            // Constrained CRF spends less on easy frames and allows a four-second
+            // reservoir for bursts of motion and detailed scene changes.
+            video_encoder.set_max_bit_rate(target);
+            unsafe {
+                (*video_encoder.as_mut_ptr()).rc_buffer_size =
+                    target.saturating_mul(4).min(i32::MAX as usize) as i32;
+            }
+        }
         if source {
             options.set("tune", "zerolatency");
             if should_use_x264_options(codec) {
@@ -462,12 +491,30 @@ pub(crate) fn open_video_encoder(
         codec.name(),
         video_config.quality,
         purpose,
+        offline && rate.target_rate.is_some(),
     ) {
-        if offline && codec.name().contains("nvenc") {
+        if let Some(preset) = export_preset {
+            crate::presets::set_hardware_effort(&mut options, codec.name(), preset);
+        }
+        if offline && codec.name().contains("nvenc") && rate.target_rate.is_none() {
             // CQ VBR must not inherit the resolution-based average bitrate target.
             video_encoder.set_bit_rate(0);
         }
-        if codec.name().ends_with("_videotoolbox") && cfg!(target_arch = "aarch64") {
+        if offline
+            && let Some(target) = rate.target_rate
+            && !codec.name().ends_with("_videotoolbox")
+        {
+            // Give hardware VBR headroom for scene changes. VideoToolbox uses the
+            // average alone; its peak is a hard one-second data limit.
+            video_encoder.set_max_bit_rate(target.saturating_mul(2));
+        }
+        if offline && rate.compact && codec.name().contains("nvenc") {
+            options.set("multipass", "fullres");
+        }
+        if codec.name().ends_with("_videotoolbox")
+            && cfg!(target_arch = "aarch64")
+            && rate.target_rate.is_none()
+        {
             // Apple Silicon accepts normalized quality; zero disables that mode.
             // Intel VideoToolbox retains the explicit bitrate fallback.
             unsafe {
@@ -484,7 +531,7 @@ pub(crate) fn open_video_encoder(
         }
     }
     video_encoder.open_as_with(*codec, options).map_err(|err| {
-        ScreenRecorderError::Export(format!(
+        ScreenRecorderError::Encode(format!(
             "failed to open video encoder {}: {err}",
             codec.name()
         ))
@@ -496,8 +543,8 @@ pub(crate) fn apply_hardware_encoder_options(
     name: &str,
     quality: u8,
     purpose: VideoEncoderPurpose,
+    budgeted: bool,
 ) -> bool {
-    let source = purpose == VideoEncoderPurpose::RecordingSource;
     let offline = purpose == VideoEncoderPurpose::OfflineOutput;
     let qp = quality_to_h264_crf(quality).to_string();
     // Offline CPU uploads can buffer and reorder. Live surfaces and recovery
@@ -510,16 +557,17 @@ pub(crate) fn apply_hardware_encoder_options(
         return true;
     }
     if name.contains("nvenc") {
+        options.set("preset", crate::presets::nvenc_default(purpose).0);
         if offline {
-            options.set("preset", "p5");
             options.set("tune", "hq");
             options.set("rc", "vbr");
-            options.set("cq", &qp);
+            if !budgeted {
+                options.set("cq", &qp);
+            }
             options.set("rc-lookahead", "16");
             options.set("bf", "3");
             return true;
         }
-        options.set("preset", if source { "p1" } else { "p4" });
         options.set("tune", "ull");
         options.set("rc", "constqp");
         options.set("qp", &qp);
@@ -531,18 +579,16 @@ pub(crate) fn apply_hardware_encoder_options(
     if name.contains("qsv") {
         options.set(
             "preset",
-            if source {
-                "veryfast"
-            } else if offline {
-                "slow"
-            } else {
-                "medium"
+            match purpose {
+                VideoEncoderPurpose::RecordingSource => "veryfast",
+                VideoEncoderPurpose::LiveOutput => "medium",
+                VideoEncoderPurpose::OfflineOutput => "slow",
             },
         );
-        options.set("global_quality", &qp);
-        // HEVC QSV has no look_ahead option. Its look_ahead_depth applies to
-        // extended VBR, not the ICQ quality mode used here. Keep ICQ on HEVC;
-        // H.264 can use LA_ICQ for offline compression.
+        if !budgeted {
+            options.set("global_quality", &qp);
+        }
+        // Only H.264 QSV supports this lookahead option for offline ICQ and VBR.
         if name == "h264_qsv" {
             options.set("look_ahead", if offline { "1" } else { "0" });
             if offline {
@@ -564,34 +610,37 @@ pub(crate) fn apply_hardware_encoder_options(
         );
         options.set(
             "quality",
-            if source {
-                "speed"
-            } else if offline {
-                "quality"
-            } else {
-                "balanced"
+            match purpose {
+                VideoEncoderPurpose::RecordingSource => "speed",
+                VideoEncoderPurpose::LiveOutput => "balanced",
+                VideoEncoderPurpose::OfflineOutput => "quality",
             },
         );
-        options.set("rc", "cqp");
-        options.set("qp_i", &qp);
-        options.set("qp_p", &qp);
-        // CQP keeps the existing quality scale; preencode is for bitrate control.
-        options.set("preanalysis", if offline { "1" } else { "0" });
+        if budgeted {
+            options.set("rc", "vbr_peak");
+        } else {
+            options.set("rc", "cqp");
+            options.set("qp_i", &qp);
+            options.set("qp_p", &qp);
+        }
+        // The export preset can use pre-analysis with a VBR budget. Quality-mode
+        // recording keeps its bounded single pass.
+        options.set("preanalysis", if budgeted { "1" } else { "0" });
         options.set("preencode", "0");
         // FFmpeg's AMF reorder-delay initialization requires a successor PTS.
-        // Coalesced exports can contain one picture, so retain preanalysis
-        // without either fixed or adaptive B-frames.
+        // Coalesced exports can contain just one picture.
         options.set("bf", "0");
-        if offline && name == "h264_amf" {
-            options.set("pa_adaptive_mini_gop", "0");
-        }
         return true;
     }
     if name.contains("mf") {
         // FFmpeg Media Foundation defaults to a software MFT unless requested.
         options.set("hw_encoding", "1");
-        options.set("rate_control", "quality");
-        options.set("quality", &quality.min(100).to_string());
+        if budgeted {
+            options.set("rate_control", "pc_vbr");
+        } else {
+            options.set("rate_control", "quality");
+            options.set("quality", &quality.min(100).to_string());
+        }
         if offline {
             options.set("scenario", "archive");
         }
@@ -700,6 +749,42 @@ mod tests {
     }
 
     #[test]
+    fn rejected_video_encoder_settings_remain_retryable_after_compatibility_fallback() {
+        crate::ffmpeg_util::ensure_ffmpeg_initialized().unwrap();
+        let codec = ffmpeg::encoder::find_by_name("libx264").unwrap();
+        let mut attempts = 0;
+        let result =
+            open_with_hardware_compatibility(VideoEncoderPurpose::OfflineOutput, true, |purpose| {
+                attempts += 1;
+                let mut encoder = ffmpeg::codec::context::Context::new_with_codec(codec)
+                    .encoder()
+                    .video()
+                    .unwrap();
+                // An odd width is rejected by libx264 for 4:2:0, on every host.
+                encoder.set_width(31);
+                encoder.set_height(24);
+                encoder.set_format(ffmpeg::format::Pixel::YUV420P);
+                encoder.set_time_base((1, 30));
+                open_video_encoder(
+                    encoder,
+                    &codec,
+                    &VideoEncodeConfig::default(),
+                    purpose,
+                    VideoRateControl {
+                        fps: 30,
+                        compact: true,
+                        target_rate: Some(256_000),
+                    },
+                    None,
+                    None,
+                )
+            });
+        assert_eq!(attempts, 2);
+        assert!(matches!(result, Err(ScreenRecorderError::Encode(message))
+            if message.contains("failed to open video encoder") && message.contains("compatibility retry")));
+    }
+
+    #[test]
     fn hevc_qsv_keeps_icq_without_h264_only_lookahead_options() {
         for purpose in [
             VideoEncoderPurpose::LiveOutput,
@@ -711,11 +796,35 @@ mod tests {
                 &mut options,
                 "hevc_qsv",
                 80,
-                purpose
+                purpose,
+                false
             ));
             assert_eq!(options.get("global_quality"), Some("18"));
             assert_eq!(options.get("look_ahead"), None);
             assert_eq!(options.get("look_ahead_depth"), None);
+        }
+    }
+
+    #[test]
+    fn full_recording_budget_uses_variable_rate_control() {
+        for (name, mode, unused_quality) in [
+            ("h264_nvenc", Some(("rc", "vbr")), "cq"),
+            ("hevc_qsv", None, "global_quality"),
+            ("h264_amf", Some(("rc", "vbr_peak")), "qp_i"),
+            ("hevc_mf", Some(("rate_control", "pc_vbr")), "quality"),
+        ] {
+            let mut options = ffmpeg::Dictionary::new();
+            assert!(apply_hardware_encoder_options(
+                &mut options,
+                name,
+                80,
+                VideoEncoderPurpose::OfflineOutput,
+                true
+            ));
+            if let Some((key, value)) = mode {
+                assert_eq!(options.get(key), Some(value));
+            }
+            assert_eq!(options.get(unused_quality), None);
         }
     }
 
@@ -751,13 +860,15 @@ mod tests {
                 &mut lower,
                 name,
                 40,
-                VideoEncoderPurpose::LiveOutput
+                VideoEncoderPurpose::LiveOutput,
+                false
             ));
             assert!(apply_hardware_encoder_options(
                 &mut higher,
                 name,
                 80,
-                VideoEncoderPurpose::LiveOutput
+                VideoEncoderPurpose::LiveOutput,
+                false
             ));
             for key in keys {
                 let low: u8 = lower.get(key).unwrap().parse().unwrap();
@@ -774,7 +885,13 @@ mod tests {
             assert_eq!(higher.get("bf"), Some("0"));
         }
         let mut mf = ffmpeg::Dictionary::new();
-        apply_hardware_encoder_options(&mut mf, "h264_mf", 80, VideoEncoderPurpose::LiveOutput);
+        apply_hardware_encoder_options(
+            &mut mf,
+            "h264_mf",
+            80,
+            VideoEncoderPurpose::LiveOutput,
+            false,
+        );
         assert_eq!(mf.get("hw_encoding"), Some("1"));
         assert_eq!(mf.get("rate_control"), Some("quality"));
         assert_eq!(mf.get("quality"), Some("80"));
@@ -795,7 +912,7 @@ mod tests {
                 (VideoEncoderPurpose::RecordingSource, source),
             ] {
                 let mut options = ffmpeg::Dictionary::new();
-                apply_hardware_encoder_options(&mut options, name, 80, purpose);
+                apply_hardware_encoder_options(&mut options, name, 80, purpose, false);
                 assert_eq!(options.get(key), Some(expected));
             }
         }
@@ -821,14 +938,15 @@ mod tests {
                 &mut options,
                 name,
                 80,
-                VideoEncoderPurpose::OfflineOutput
+                VideoEncoderPurpose::OfflineOutput,
+                false
             ));
             assert_eq!(options.get("bf"), Some(b_frames));
-            if name == "h264_amf" {
-                assert_eq!(options.get("pa_adaptive_mini_gop"), Some("0"));
-                assert_eq!(options.get("preanalysis"), Some("1"));
+            if name.ends_with("_amf") {
+                assert_eq!(options.get("preanalysis"), Some("0"));
                 assert_eq!(options.get("usage"), Some("transcoding"));
                 assert_eq!(options.get("quality"), Some("quality"));
+                assert_eq!(options.get("rc"), Some("cqp"));
             }
             if !quality_key.is_empty() {
                 assert_eq!(
@@ -879,7 +997,11 @@ mod tests {
             &codec,
             &VideoEncodeConfig::default(),
             VideoEncoderPurpose::OfflineOutput,
-            30,
+            VideoRateControl {
+                fps: 30,
+                ..Default::default()
+            },
+            None,
             None,
         )
         .unwrap();

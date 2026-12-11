@@ -1,6 +1,7 @@
 #ifndef SNOW_SHOT_PRESENTATION_SCREENSHOTPINNEDWINDOW_H
 #define SNOW_SHOT_PRESENTATION_SCREENSHOTPINNEDWINDOW_H
 
+#include "snow_shot/presentation/screenshotrecognitioncopy.h"
 #include "snow_shot/presentation/mouseoperationinput.h"
 #include "snow_shot/presentation/screenshotexporttasks.h"
 #include "snow_shot/app/editionfeatures.h"
@@ -20,6 +21,7 @@
 #include "snow_shot/presentation/screenshotrecognitionfileexport.h"
 #include "snow_shot/presentation/screenshotresultcompositor.h"
 #include "snow_shot/storage/pinnedwindowtypes.h"
+#include "snow_shot/storage/pinnedimageexportoptions.h"
 #include "snow_shot/storage/pinnedwindowplacement.h"
 #include "snow_shot/presentation/screenshottextannotation.h"
 #include "snow_shot/presentation/screenshottextannotationrenderer.h"
@@ -45,6 +47,8 @@
 #include <optional>
 #include <functional>
 #include <vector>
+
+Q_MOC_INCLUDE("snow_shot/presentation/screenshotexportartifact.h")
 
 template <typename T> class QFutureWatcher;
 
@@ -168,7 +172,10 @@ class ScreenshotPinnedWindow final : public QWidget {
         bool changed = false;
         Action action = Action::Hide;
     };
-    enum class PresentationPolicy { Activate, PreserveFocus };
+    enum class PresentationPolicy { Activate, PreserveFocus, PersistOnly };
+    enum class ReplacementPersistenceResult { Accepted, PendingCreation, Failed };
+    using ReplacementPersistenceWriter =
+        std::function<ReplacementPersistenceResult(const snow_shot::storage::PinnedWindowRecord&)>;
     struct Config {
         PresentationPolicy presentationPolicy = PresentationPolicy::Activate;
         QPointer<snow_shot::presentation::PinnedWindowStackingCoordinator> stackingCoordinator;
@@ -225,6 +232,7 @@ class ScreenshotPinnedWindow final : public QWidget {
         QSizeF persistedExactInitialWindowSize;
         double persistedScalePercent = 0;
         std::optional<QRectF> persistedCropRect;
+        QRectF persistedContentCanvasRect;
         QTransform persistedImageTransform;
         int persistedQuarterTurns = 0;
         bool persistedHideToTopMode = false;
@@ -246,13 +254,16 @@ class ScreenshotPinnedWindow final : public QWidget {
         bool persistedRecognitionVisible = false;
         bool persistedTranslationVisible = false;
         std::function<void(const snow_shot::storage::PinnedWindowRecord&)> persistenceWriter;
-        std::function<void(const snow_shot::storage::PinnedWindowRecord&)>
-            replacementPersistenceWriter;
+        ReplacementPersistenceWriter replacementPersistenceWriter;
         std::function<void(const QString&)> persistenceRemover;
         std::function<void(const snow_shot::storage::PinnedWindowRecord&)> persistenceCloser;
         std::function<bool(const snow_shot::storage::PinnedWindowRecord&)> persistenceHider;
         std::function<void()> showAllWindowsRequested;
         std::function<void(const QString&)> hideOtherWindowsRequested;
+        std::function<snow_shot::storage::UnpresentedPins(const QString&, const QSet<QString>&)>
+            unpresentedGroupPins;
+        std::function<bool(const QString&, const snow_shot::storage::UnpresentedPins&)>
+            closeUnpresentedPins;
         std::function<OtherWindowsVisibilityResult(const QString&)>
             shakeToggleOtherWindowsRequested;
         snow_shot::storage::PinnedWindowCreationSource creationSource =
@@ -275,9 +286,15 @@ class ScreenshotPinnedWindow final : public QWidget {
     bool prewarm(QScreen* screen = nullptr);
     QRect currentNativeGeometry() const;
     [[nodiscard]] snow_shot::storage::PinnedWindowRecord persistenceSnapshot() const;
+    void acknowledgePersistedFile(const snow_shot::storage::PinnedWindowRecord& snapshot);
+    void initialPersistenceFailed();
+    static void showPersistenceFailure(QWidget* owner = nullptr);
     void requestRenderedImageSnapshot(
         std::function<void(ScreenshotPinnedImageSnapshot)> ready,
         ScreenshotPinnedRenderMode mode = ScreenshotPinnedRenderMode::WindowAppearance);
+    void requestRenderedImageSnapshot(std::function<void(ScreenshotPinnedImageSnapshot)> ready,
+                                      ScreenshotPinnedRenderMode mode,
+                                      snow_shot::storage::PinnedImageExportOptions options);
     [[nodiscard]] std::shared_ptr<ScreenshotExportArtifact> fileSaveArtifact();
     void checkpointStorage();
     [[nodiscard]] ScreenshotPinnedImageSnapshot stitchingSnapshot();
@@ -295,11 +312,12 @@ class ScreenshotPinnedWindow final : public QWidget {
             snow_shot::storage::PinnedTransparentLayerMode::Checkerboard);
     }
     [[nodiscard]] QJsonObject automationState() const;
-#if SNOW_SHOT_ENABLE_DOCUMENT_RECOGNITION
-    [[nodiscard]] ScreenshotDocumentCopyRequest automationDocumentCopyRequest() const;
-#endif
     [[nodiscard]] bool blocksMemoryTrimming() const;
-    [[nodiscard]] bool automationUpdate(const QJsonObject& properties, QString* error);
+    // Prepare any live pixels before the caller rechecks its revision and applies the update.
+    void prepareAutomationUpdate(const QJsonObject& properties,
+                                 std::function<void(QImage, QString)> completion);
+    [[nodiscard]] bool automationUpdate(const QJsonObject& properties, QString* error,
+                                        const QImage& liveFrame = {});
     [[nodiscard]] bool automationAction(const QString& action);
     [[nodiscard]] QJsonObject automationEdit(const QString& action, const QJsonObject& payload,
                                              QString* error);
@@ -307,9 +325,10 @@ class ScreenshotPinnedWindow final : public QWidget {
     [[nodiscard]] std::shared_ptr<ScreenshotExportArtifact>
     automationArtifact(bool original = false, bool viewport = false);
     [[nodiscard]] std::unique_ptr<QMimeData> automationClipboardMimeData(bool original) const;
-    bool
-    prepareAutomationSmartClipboard(bool original,
-                                    std::function<void(std::unique_ptr<QMimeData>)> completion);
+    bool prepareAutomationClipboard(bool original,
+                                    ScreenshotClipboardService::PublicationId publication,
+                                    QObject* receiver,
+                                    std::function<void(std::unique_ptr<QMimeData>)> ready);
     [[nodiscard]] std::optional<ScreenshotRecognitionFileSnapshot> automationFileSnapshot() const;
     [[nodiscard]] ScreenshotRecognitionResults recognitionSnapshot() const;
     [[nodiscard]] static ScreenshotRecognitionResults
@@ -338,6 +357,7 @@ class ScreenshotPinnedWindow final : public QWidget {
     void cancelDeferredInactiveGroupClose();
 
   public:
+    static void setRuntimeBorderWidth(int logicalWidth);
     static void setRuntimeBorderColor(const QColor& color);
     static void setRuntimeBorderActiveColor(const QColor& color);
     static void setRuntimeLockedBorderColor(const QColor& color);
@@ -347,6 +367,8 @@ class ScreenshotPinnedWindow final : public QWidget {
     static void setRuntimeTrayEnabled(bool enabled);
 
   signals:
+    void menuShortcutDisplaysChanged();
+    void lockModeChanged();
     void renderedImageSnapshotInvalidated();
     void batchClipboardTextChanged();
     void automationWorkflowStateChanged() const;
@@ -355,6 +377,7 @@ class ScreenshotPinnedWindow final : public QWidget {
     void imageEditingRequested(const QString& recordId);
     void imageCompressionRequested(const ScreenshotPinnedImageSnapshot& snapshot);
     void imageEditingSnapshotRequested(const snow_shot::presentation::ImageEditingSource& source);
+    void imageEditingOutputRequested(const ScreenshotExportSource& source);
     void closingForPersistence(const snow_shot::storage::PinnedWindowRecord& snapshot,
                                snow_shot::storage::PinnedWindowCloseIntent intent);
 
@@ -372,6 +395,9 @@ class ScreenshotPinnedWindow final : public QWidget {
     quint64 m_liveFrameGeneration = 0;
     bool m_livePresentationUpdatePending = false;
     bool m_liveNativePresentation = false;
+    bool m_livePresentationConnected = false;
+    std::optional<QTransform> m_pendingLiveTransform;
+    int m_pendingLiveQuarterTurns = 0;
     bool m_liveSnapshotPending = false;
     friend class snow_shot::presentation::PinnedWindowSelectionController;
 
@@ -410,7 +436,6 @@ class ScreenshotPinnedWindow final : public QWidget {
     void setFileDragActive(bool active);
 
     [[nodiscard]] QRectF visibleCanvasRect() const;
-    [[nodiscard]] QRectF exportVisibleCanvasRect() const;
     [[nodiscard]] QSizeF scaleReferenceSize() const;
     [[nodiscard]] bool cropSelectionAllowed() const;
     [[nodiscard]] bool cropActionsAllowed() const;
@@ -447,11 +472,13 @@ class ScreenshotPinnedWindow final : public QWidget {
     bool setCropCanvasRect(std::optional<QRectF> rect);
     void applyCrop();
     void cancelCrop();
+    void cancelCropPreparation();
     bool commitPreparedCrop(const QRect& pixels, QImage original, QImage transformed,
                             const QTransform& transform,
                             std::shared_ptr<const ScreenshotAnimationSource> animation,
                             bool bakedStyle);
-    bool m_cropApplying = false;
+    ScreenshotExportJobHandle m_cropJob;
+    quint64 m_cropPreparationGeneration = 0;
     [[nodiscard]] QRectF cropSelectionViewRect(const QWidget* target) const;
     void paintCropSelection(QPainter& painter, const QWidget* target) const;
     void updateCropPresentation();
@@ -471,6 +498,7 @@ class ScreenshotPinnedWindow final : public QWidget {
     void registerWindowShortcuts();
     void reloadPinnedWindowShortcuts();
     void refreshMenuShortcutDisplays();
+    void refreshSelectionMenuShortcutDisplays(adqt::widgets::AdContextMenu* menu) const;
     void createContextMenu();
     void resetContextMenuActions();
     [[nodiscard]] bool liveCommandAllowed(const QString& command) const;
@@ -478,6 +506,8 @@ class ScreenshotPinnedWindow final : public QWidget {
     bool initializeLivePresentation(QString* error = nullptr);
     void scheduleLivePresentation();
     bool synchronizeLivePresentation(QString* error = nullptr);
+    bool commitLiveTransform(const QTransform& transform, int quarterTurns);
+    void requestLiveTransformFrame();
     void updateLiveState();
     void queueLiveFrame(QImage frame);
     void installLiveFrame(QImage original);
@@ -490,15 +520,17 @@ class ScreenshotPinnedWindow final : public QWidget {
         ImageOutput,
         StandardComposite,
     };
+    using ExportOptions = snow_shot::storage::PinnedImageExportOptions;
     void requestViewportSnapshot(ViewportExportMode mode,
-                                 std::function<void(ScreenshotPinnedImageSnapshot)> ready);
-    [[nodiscard]] ScreenshotExportSource liveExportSource(ViewportExportMode mode, QSize& size);
+                                 std::function<void(ScreenshotPinnedImageSnapshot)> ready,
+                                 ExportOptions options);
+    [[nodiscard]] ScreenshotExportSource liveExportSource(ExportOptions options, QSize& size);
     void requestLiveSnapshot(std::function<void(QImage, QString)> completion,
-                             ViewportExportMode mode);
+                             ViewportExportMode mode, ExportOptions options);
     void convertLiveToImage();
     void splitLiveImage();
     void editLiveImage();
-    void finishLiveConversion(QImage image);
+    void finishLiveConversion(QImage image, ExportOptions options = {});
     void stopLiveSource();
     enum class MenuCommand {
         SplitImage,
@@ -510,10 +542,34 @@ class ScreenshotPinnedWindow final : public QWidget {
         CloseAllWindows
     };
     [[nodiscard]] bool menuCommandAvailable(MenuCommand command) const;
-    void executeMenuCommand(MenuCommand command);
+    bool executeMenuCommand(MenuCommand command);
+    bool imageCommandAvailable(const QString& id) const;
     bool executeImageCommand(const QString& id);
     void confirmDestroy();
-    void showCloseConfirmation(snow_shot::storage::PinnedWindowCloseIntent intent);
+    enum class CloseCommand {
+        Close,
+        Destroy,
+        CloseOthers,
+        CloseAll,
+        CloseDisplayed,
+        DestroyDisplayed
+    };
+    struct CloseTargets {
+        QList<QPointer<ScreenshotPinnedWindow>> windows;
+        QString groupId{};
+        snow_shot::storage::UnpresentedPins unpresented{};
+
+        bool isEmpty() const {
+            return windows.isEmpty() && unpresented.isEmpty();
+        }
+    };
+    struct CloseBatch;
+    void requestCloseCommand(CloseCommand command, bool useSelection = true);
+    CloseTargets groupCloseTargets(const QList<QPointer<ScreenshotPinnedWindow>>& keep) const;
+    void runCloseBatch(CloseCommand command, const CloseTargets& targets,
+                       bool selectionDependent = false);
+    bool reuseOrDismissCloseConfirmation(const CloseBatch& next, bool confirm);
+    void applyCloseBatch(const CloseBatch& batch);
     void retranslateCloseConfirmations();
     void rebuildGroupMenu();
     void refreshContextMenuIfVisible();
@@ -531,6 +587,7 @@ class ScreenshotPinnedWindow final : public QWidget {
     [[nodiscard]] bool animatedImage() const;
     void showContextMenu(const QPoint& globalPosition);
     void updateCanvasViewport();
+    void updateImageUpscalingMode();
     void updateBorderOutline();
     void updateTransparentLayer();
     void updateChildStackingOrder();
@@ -551,6 +608,7 @@ class ScreenshotPinnedWindow final : public QWidget {
     void configureRecognitionTarget();
     void scheduleDeferredPresentationSetup();
     void finishDeferredPresentationSetup(quint64 generation);
+    void scheduleAutomaticTextRecognition();
     void finishPresentation(bool succeeded, QImage image = {});
     void commitClipboardPayload(ScreenshotClipboardPayload payload,
                                 ScreenshotClipboardService::PublicationId publicationId);
@@ -578,7 +636,8 @@ class ScreenshotPinnedWindow final : public QWidget {
     void destroyQuickTextAnnotationToolbar();
     void clearTextAnnotations();
     void textAnnotationsChanged();
-    [[nodiscard]] ScreenshotTextAnnotationRenderSnapshot textAnnotationSnapshot() const;
+    [[nodiscard]] ScreenshotTextAnnotationRenderSnapshot
+    textAnnotationSnapshot(const QTransform& displayedToExportCanvas = {}) const;
     [[nodiscard]] bool copyHiddenTextSelection(bool closeAfter = false);
     void updateOcrPresentation();
     void updateRecognitionContentGeometry();
@@ -586,14 +645,13 @@ class ScreenshotPinnedWindow final : public QWidget {
     void beginAuxiliaryWindowInteraction();
     void endAuxiliaryWindowInteraction();
     bool activateRecognitionMode(int mode,
-                                 std::optional<Transition> openToolbar = Transition::Animated,
-                                 ScreenshotClipboardService::PublicationId copySourceOnReady = 0);
+                                 std::optional<Transition> openToolbar = Transition::Animated);
     void toggleTextRecognitionResults();
-    void copyRecognizedSourceText();
+    void copyRecognizedText();
     void initializeTextType(const Config& config);
     void updateTextType(snow_shot::storage::PinnedTextType type);
     void setTextType(snow_shot::storage::PinnedTextType type);
-    void activateSelectedTextResults();
+    void activateSelectedTextResults(bool restoreTranslationOverlay = false);
     void completePendingTextTranslation();
     void ensureRecognitionProviders();
     void deactivateRecognition();
@@ -610,9 +668,13 @@ class ScreenshotPinnedWindow final : public QWidget {
     void handleTableSplitRequested();
     void handleTableResetRequested();
     QPointF canvasPositionForViewPosition(const QPointF& position) const;
-    void copyEditToolbarContent(bool closeAfter = false);
+    bool
+    copyEditToolbarContent(bool closeAfter = false,
+                           ScreenshotRecognitionCopy intent = ScreenshotRecognitionCopy::Result);
     void copyCurrentAndMaybeClose(bool closeAfter);
-    bool scheduleCloseAfterPublication(ScreenshotClipboardService::PublicationId id);
+    bool scheduleCloseAfterPublication(ScreenshotClipboardService::PublicationId id,
+                                       bool closeTask = false);
+    void scheduleCloseAfterExport(ScreenshotClipboardService::PublicationId id = 0);
     void publishCopyMime(std::unique_ptr<QMimeData> mime,
                          ScreenshotClipboardService::PublicationId id, bool selectedText = false);
     void copyCurrentViewport();
@@ -631,10 +693,15 @@ class ScreenshotPinnedWindow final : public QWidget {
     void cancelContentReplacement();
     void printContent();
     void airDropContent();
+    void
+    requestImageOutputArtifact(std::function<void(std::shared_ptr<ScreenshotExportArtifact>)> ready,
+                               ExportOptions options);
     void requestImageOutputArtifact(
         std::function<void(std::shared_ptr<ScreenshotExportArtifact>)> ready);
     void requestNativeExportImage(std::function<void(ScreenshotExportImageResult)> ready);
     void saveAsFile();
+    [[nodiscard]] bool imageEditingOutputAvailable() const;
+    bool openImageOutputInEditor();
     void saveImageAsFile(std::shared_ptr<ScreenshotExportArtifact> artifact);
     void saveDisplayedPinnedWindowsToDirectory(const QString& directory);
     void savePinnedWindows(const QList<QPointer<ScreenshotPinnedWindow>>& targets,
@@ -651,12 +718,23 @@ class ScreenshotPinnedWindow final : public QWidget {
     ScreenshotExportTasks tasksFor(snow_shot::storage::ExportTrigger trigger);
     void runTasks(const ScreenshotExportTasks& tasks,
                   std::shared_ptr<ScreenshotExportArtifact> image = {},
-                  ScreenshotEncodedExport file = {}, QImage printed = {});
+                  ScreenshotEncodedExport file = {}, QImage printed = {},
+                  ScreenshotClipboardService::PublicationId copyPublication = 0);
     void cancelCloudUpload();
-    [[nodiscard]] ScreenshotPinnedImageSnapshot
-    renderedImageSnapshot(ViewportExportMode mode = ViewportExportMode::Complete);
+    struct ExportBackground {
+        QImage image;
+        QRectF canvasRect;
+        QTransform imageTransform;
+        QTransform displayedToExportCanvas;
+        std::optional<QRectF> crop;
+    };
+    [[nodiscard]] ExportBackground exportBackground(bool ignoreTransform) const;
+    [[nodiscard]] ScreenshotPinnedImageSnapshot renderedImageSnapshot(ViewportExportMode mode,
+                                                                      ExportOptions options);
     [[nodiscard]] std::shared_ptr<ScreenshotExportArtifact>
     viewportArtifact(ViewportExportMode mode = ViewportExportMode::Complete);
+    [[nodiscard]] std::shared_ptr<ScreenshotExportArtifact>
+    viewportArtifact(ViewportExportMode mode, ExportOptions options);
     [[nodiscard]] ScreenshotExportSource
     cachedPinnedExportSource(ScreenshotPinnedViewportExportSource request,
                              ScreenshotPinnedImageSnapshot& snapshot, bool recognitionImage);
@@ -675,15 +753,18 @@ class ScreenshotPinnedWindow final : public QWidget {
                            ScreenshotClipboardService::PublicationId publicationId);
     bool applyImageOperation(const QTransform& operation, int quarterTurnDelta = 0);
     bool resetImageTransform();
-    bool applyImageTransform(const QTransform& transform, int quarterTurns);
+    bool applyImageTransform(const QTransform& transform, int quarterTurns,
+                             const QImage* preparedLiveFrame = nullptr);
     bool commitImageTransformGeometry(const QTransform& transform, int quarterTurns);
     void commitPreparedAnimationTransform(const QTransform& transform, int quarterTurns,
                                           QImage original, QImage transformed, int frameIndex,
                                           quint64 token);
     [[nodiscard]] QRect imageTransformGeometry(int quarterTurns) const;
-    void rebuildTransformedImage();
+    void rebuildTransformedImage(QRectF displayedCanvas);
     bool canScaleContent() const;
-    const char* applyAutomationGeometry(const QJsonObject& properties, bool& exitEditing);
+    const char* validateAutomationUpdate(const QJsonObject& properties);
+    const char* applyAutomationGeometry(const QJsonObject& properties, bool& exitEditing,
+                                        const QImage& liveFrame);
     bool applyScale(double percent, std::optional<QPointF> nativeCursor = {},
                     bool exitingRecognition = false);
     void applyPointerScale(double percent, const QPointF& nativeCursor);
@@ -698,6 +779,9 @@ class ScreenshotPinnedWindow final : public QWidget {
     void showScaleReadout();
     void showOpacityReadout();
     void showLockedReadout();
+    [[nodiscard]] QList<QPointer<ScreenshotPinnedWindow>> commandWindows();
+    static bool allWindowsLocked(const QList<QPointer<ScreenshotPinnedWindow>>& targets);
+    void toggleLockMode();
     void setLockedMode(bool enabled);
     [[nodiscard]] bool rejectLockedGeometryChange(const QRect& target);
     void scheduleNativeScaleAdoption();
@@ -705,6 +789,13 @@ class ScreenshotPinnedWindow final : public QWidget {
     void setOpacityPercent(int percent);
     void schedulePersistence();
     void persistNow();
+    [[nodiscard]] bool hasPendingPersistenceSource() const {
+        return m_replacementPersistenceWriter &&
+               m_persistenceSourceRevision != m_savedPersistenceSourceRevision;
+    }
+    bool persistPendingReplacementBeforeClose();
+    ReplacementPersistenceResult
+    writePersistenceRecord(const snow_shot::storage::PinnedWindowRecord& snapshot);
     void removePersistence();
     [[nodiscard]] snow_shot::storage::PinnedWindowRecord persistenceRecord() const;
     void restorePersistentState(const Config& config);
@@ -771,8 +862,6 @@ class ScreenshotPinnedWindow final : public QWidget {
     void refreshBatchActionsMenu();
     void showAllPinnedWindows();
     void hideOtherPinnedWindows();
-    void closeOtherPinnedWindows();
-    void closeAllPinnedWindows();
     void requestUserClose();
     void closeAfterConfirmation();
     [[nodiscard]] std::optional<QPoint> physicalCursorPosition() const;
@@ -815,7 +904,7 @@ class ScreenshotPinnedWindow final : public QWidget {
     bool handleExportDrag(QObject* watched, QEvent* event);
     bool exportDragEnabledAt(const QPoint& position,
                              Qt::KeyboardModifiers modifiers = Qt::NoModifier) const;
-    void beginExportDrag();
+    void beginExportDrag(ExportOptions options);
     void cancelExportDrag();
     std::unique_ptr<ScreenshotPinnedDragExport> m_dragExport;
     Qt::MouseButton m_exportButton = Qt::LeftButton;
@@ -880,9 +969,6 @@ class ScreenshotPinnedWindow final : public QWidget {
     QPointer<ScreenshotCloudUploadJob> m_cloudUploadJob;
     bool m_cloudUploadPreparing = false;
     ScreenshotClipboardCommitHandle m_clipboardCommit;
-#if SNOW_SHOT_ENABLE_DOCUMENT_RECOGNITION
-    ScreenshotExportJobHandle m_documentCopyJob;
-#endif
     std::vector<MaterializationCallback> m_materializationCallbacks;
     PresentationCompletion m_presentationCompletion;
     ScreenshotImageLoader m_imageLoader;
@@ -914,8 +1000,7 @@ class ScreenshotPinnedWindow final : public QWidget {
     std::unique_ptr<QWidget> m_clickThroughOpacityEditor;
     adqt::widgets::AdSlider* m_clickThroughOpacitySlider = nullptr;
     QPointer<adqt::widgets::AdContextMenu> m_contextMenu;
-    QPointer<adqt::widgets::AdModal> m_destroyConfirmation;
-    QPointer<adqt::widgets::AdModal> m_closeConfirmation;
+    std::shared_ptr<CloseBatch> m_pendingCloseBatch;
     QPointer<adqt::widgets::AdContextMenu> m_groupMenu;
     QPointer<adqt::widgets::AdContextMenu> m_batchActionsMenu;
     QPointer<QAction> m_groupMenuAction;
@@ -1037,13 +1122,16 @@ class ScreenshotPinnedWindow final : public QWidget {
     snow_shot::storage::PinnedWindowPlacement m_preThumbnailPlacement;
     std::unique_ptr<ScreenshotPinnedNativeGeometryController> m_nativeGeometryController;
     std::function<void(const snow_shot::storage::PinnedWindowRecord&)> m_persistenceWriter;
-    std::function<void(const snow_shot::storage::PinnedWindowRecord&)>
-        m_replacementPersistenceWriter;
+    ReplacementPersistenceWriter m_replacementPersistenceWriter;
+    quint64 m_persistenceSourceRevision = 0;
+    quint64 m_savedPersistenceSourceRevision = 0;
     std::function<void(const QString&)> m_persistenceRemover;
     std::function<void(const snow_shot::storage::PinnedWindowRecord&)> m_persistenceCloser;
     std::function<bool(const snow_shot::storage::PinnedWindowRecord&)> m_persistenceHider;
     std::function<void()> m_showAllWindowsRequested;
     std::function<void(const QString&)> m_hideOtherWindowsRequested;
+    decltype(Config::unpresentedGroupPins) m_unpresentedGroupPins;
+    decltype(Config::closeUnpresentedPins) m_closeUnpresentedPins;
     std::function<OtherWindowsVisibilityResult(const QString&)> m_shakeToggleOtherWindowsRequested;
     std::unique_ptr<ScreenshotPinnedShakeGesture> m_shakeGesture;
     QPointer<adqt::widgets::AdMessageHandle> m_shakeMessage;

@@ -5,11 +5,20 @@
 #include <QImage>
 #include <QColorSpace>
 #include <QTransform>
+#include <memory>
+
+// Native pixel bytes including Qt scanline alignment. Zero means invalid or unrepresentable.
+[[nodiscard]] qsizetype snowCanvasImageStorageBytes(const QSize& size, QImage::Format format);
 
 // Large rasters return their storage to the OS when the last sharing image is
 // destroyed. Small rasters use Qt's normal allocator. As with QImage, a writable
 // detached copy must be allocated explicitly if its storage policy matters.
 [[nodiscard]] QImage snowCanvasAllocateImage(const QSize& size, QImage::Format format);
+[[nodiscard]] QImage snowCanvasAllocateImageLike(const QImage& source, const QSize& size);
+
+// Share existing pixels and metadata with a read-only view. All copies of the view
+// keep the supplied resource alive until the last reader releases the raster.
+[[nodiscard]] QImage snowCanvasRetainImage(const QImage& image, std::shared_ptr<void> resource);
 
 // Initialize every storage byte, including row padding, to zero. Alpha formats
 // start transparent; opaque and indexed formats interpret zero according to
@@ -50,14 +59,21 @@
                                               const QColorSpace& colorSpace = {},
                                               Qt::ImageConversionFlags flags = Qt::AutoColor);
 
+// Compare the projected device-pixel extent before clipping. A reduction on either
+// axis keeps smooth sampling, and subpixel rounding does not count as enlargement.
+[[nodiscard]] bool snowCanvasUsesNearestNeighborForUpscaling(Qt::TransformationMode mode,
+                                                             const QSize& sourcePixels,
+                                                             const QSizeF& targetPixels);
+
 // Quarter-turn rotations use tiled pixel copies into their final storage.
 // Large smooth flips use bounded conversion chunks to retain Qt's alpha rounding.
 // Common arbitrary 32-bit rotations paint directly into their final storage.
-// Uncommon transforms and scaling preserve Qt resampling, then transfer large
-// results into managed storage; Qt owns their temporary resampling allocation.
+// Uncommon transforms preserve Qt resampling, then transfer large results into managed storage.
 [[nodiscard]] QImage snowCanvasTransformImage(const QImage& image, const QTransform& transform,
                                               Qt::TransformationMode mode = Qt::FastTransformation);
 
+// Match QImage::scaled dimensions and pixels. Strong reductions of large straight-alpha images
+// can filter directly into a thumbnail. Large results use managed storage.
 [[nodiscard]] QImage snowCanvasScaleImage(const QImage& image, const QSize& size,
                                           Qt::AspectRatioMode aspectRatio = Qt::IgnoreAspectRatio,
                                           Qt::TransformationMode mode = Qt::FastTransformation);

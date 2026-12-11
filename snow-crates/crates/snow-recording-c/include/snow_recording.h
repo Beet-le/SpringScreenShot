@@ -11,15 +11,33 @@ typedef struct SnowRecordingRenderTaskImpl SnowRecordingRenderTask;
 typedef struct SnowRecordingClipImpl SnowRecordingClip;
 typedef struct SnowRecordingClipFrameImpl SnowRecordingClipFrame;
 typedef struct SnowRecordingClipExportImpl SnowRecordingClipExport;
+typedef struct SnowRecordingClipExportPlanImpl SnowRecordingClipExportPlan;
+typedef struct SnowRecordingClipExportResultImpl SnowRecordingClipExportResult;
 /* Null options open a deferred source bundle using its immutable settings. */
 typedef struct SnowRecordingClipOptions {
     uint32_t version, struct_size;
     uint32_t format, codec, preset, quality, fps, hardware, loop;
 } SnowRecordingClipOptions;
+#define SNOW_RECORDING_CLIP_EXPORT_OPTIONS_VERSION 2u
+#define SNOW_RECORDING_CLIP_EXPORT_PRESET_INHERIT 6u
+/* A zero-initialized target retains the recorded encoder settings. Otherwise target
+ * uses version 1 and maximum dimensions are oriented to the source canvas. */
+typedef struct SnowRecordingClipExportOptions {
+    uint32_t version, struct_size;
+    SnowRecordingClipOptions target;
+    uint32_t maximum_width, maximum_height, audio_bitrate_kbps;
+    uint32_t speed_percent, volume_percent;
+    /* Version 2: 0 disables the override, 1..5 are SnowCaptureVideoEncodingPreset + 1,
+     * and SNOW_RECORDING_CLIP_EXPORT_PRESET_INHERIT uses a saved bundle preference. */
+    uint32_t export_preset;
+} SnowRecordingClipExportOptions;
+/* For M4A, width and height are zero and timeline boundaries are millisecond ticks.
+ * Use snow_recording_clip_boundary for the exact presentation time of each boundary. */
 typedef struct SnowRecordingClipInfo {
     uint32_t width, height;
     uint64_t duration_us, frame_count;
 } SnowRecordingClipInfo;
+/* Audio-only clips publish position and playing state with null rgba and zero bytes. */
 typedef struct SnowRecordingClipPreview {
     uint64_t revision, position_us;
     uint32_t playing;
@@ -38,6 +56,10 @@ uint64_t snow_recording_clip_seek(SnowRecordingClip* clip, uint64_t frame, uint6
  * Preserves the current source position and play/pause state; returns the new revision.
  * Subsequent seeks retain this speed. Invalid input returns zero and sets last error. */
 uint64_t snow_recording_clip_set_speed(SnowRecordingClip* clip, uint32_t speed_percent);
+/* Present video, silent animation or audio only at the current playhead. Volume is 0..200.
+ * A presentation that requires missing video returns zero and sets last error. */
+uint64_t snow_recording_clip_set_presentation(SnowRecordingClip* clip, uint32_t format,
+                                              uint32_t volume_percent);
 SnowRecordingClipFrame* snow_recording_clip_acquire(const SnowRecordingClip* clip,
                                                     SnowRecordingClipPreview* preview);
 void snow_recording_clip_frame_destroy(SnowRecordingClipFrame* frame);
@@ -50,10 +72,49 @@ SnowRecordingClipExport* snow_recording_clip_export_start_with_speed(const SnowR
                                                                      uint64_t first, uint64_t end,
                                                                      const char* destination,
                                                                      uint32_t speed_percent);
-/* States match SnowRecordingRenderState. Cancellation and destruction are worker operations. */
+uint8_t snow_recording_clip_can_reuse_source(const SnowRecordingClip* clip, uint64_t first,
+                                             uint64_t end,
+                                             const SnowRecordingClipExportOptions* options);
+SnowRecordingClipExport*
+snow_recording_clip_export_start_with_options(const SnowRecordingClip* clip, uint64_t first,
+                                              uint64_t end, const char* destination,
+                                              const SnowRecordingClipExportOptions* options);
+/* Preparation snapshots the effective output settings and retains the source. Plans can be
+ * compared and destroyed on the UI thread. A started worker owns its snapshot. */
+SnowRecordingClipExportPlan*
+snow_recording_clip_prepare_export(const SnowRecordingClip* clip, uint64_t first, uint64_t end,
+                                   const SnowRecordingClipExportOptions* options);
+uint8_t snow_recording_clip_export_plan_reuses_source(const SnowRecordingClipExportPlan* plan);
+uint8_t snow_recording_clip_export_plan_is_preset_upgrade(const SnowRecordingClipExportPlan* plan);
+uint8_t snow_recording_clip_export_plan_matches(const SnowRecordingClipExportPlan* a,
+                                                const SnowRecordingClipExportPlan* b);
+SnowRecordingClipExport*
+snow_recording_clip_export_plan_start(const SnowRecordingClipExportPlan* plan,
+                                      const char* destination);
+/* Deliver a rendered file atomically, or report that the original can be reused.
+ * When replace is 0, a concurrent writer at the destination wins. */
+SnowRecordingClipExport*
+snow_recording_clip_export_plan_deliver(const SnowRecordingClipExportPlan* plan,
+                                        const char* destination, uint8_t replace);
+/* Verify a preset upgrade's original. Null destination checks the source for Copy;
+ * otherwise Save atomically publishes a copy of the verified file. */
+SnowRecordingClipExport*
+snow_recording_clip_export_plan_deliver_original(const SnowRecordingClipExportPlan* plan,
+                                                 const char* destination);
+void snow_recording_clip_export_plan_destroy(SnowRecordingClipExportPlan* plan);
 uint32_t snow_recording_clip_export_poll(const SnowRecordingClipExport* task, float* percent);
+/* A successful task returns an owned result that may outlive the task. */
+SnowRecordingClipExportResult*
+snow_recording_clip_export_result(const SnowRecordingClipExport* task);
+uint8_t
+snow_recording_clip_export_result_reuses_source(const SnowRecordingClipExportResult* result);
+uint8_t snow_recording_clip_export_result_matches(const SnowRecordingClipExportResult* result,
+                                                  const SnowRecordingClipExportPlan* plan);
+void snow_recording_clip_export_result_destroy(SnowRecordingClipExportResult* result);
 size_t snow_recording_clip_export_error(const SnowRecordingClipExport* task, char* buffer,
                                         size_t capacity);
+/* Nonzero when an upgrade failed because the original changed or disappeared. */
+uint8_t snow_recording_clip_export_source_changed(const SnowRecordingClipExport* task);
 void snow_recording_clip_export_cancel(SnowRecordingClipExport* task);
 void snow_recording_clip_export_destroy(SnowRecordingClipExport* task);
 typedef struct SnowRecordingConfig {
@@ -98,6 +159,7 @@ typedef enum SnowRecordingOutputFormat {
     SNOW_RECORDING_OUTPUT_FORMAT_GIF = 1,
     SNOW_RECORDING_OUTPUT_FORMAT_APNG = 2,
     SNOW_RECORDING_OUTPUT_FORMAT_WEBP = 3,
+    SNOW_RECORDING_OUTPUT_FORMAT_M4A = 4,
 } SnowRecordingOutputFormat;
 
 typedef enum SnowRecordingExportFormat {
@@ -156,7 +218,7 @@ typedef struct SnowCaptureExclusions {
 } SnowCaptureExclusions;
 #endif
 
-#define SNOW_CAPTURE_DIRECT_RECORDING_CONFIG_VERSION 19u
+#define SNOW_CAPTURE_DIRECT_RECORDING_CONFIG_VERSION 22u
 
 /* Strings are bounded UTF-8 key names, copied during session creation. */
 typedef struct SnowCaptureKeyboardLabel {
@@ -165,7 +227,7 @@ typedef struct SnowCaptureKeyboardLabel {
     uint32_t utf8_len;
 } SnowCaptureKeyboardLabel;
 
-/* Separate MP4 tracks use speaker audio as the default when both sources are enabled. */
+/* Separate MP4 and M4A tracks use speaker audio as the default when both sources are enabled. */
 typedef enum SnowCaptureRecordingAudioMode {
     SNOW_CAPTURE_RECORDING_AUDIO_MIXED = 0,
     SNOW_CAPTURE_RECORDING_AUDIO_SEPARATE = 1
@@ -254,9 +316,17 @@ typedef struct SnowCaptureDirectRecordingConfig {
     /* Version 19: follow motion options, each 0 or 1. Older callers use immediate centering. */
     uint32_t follow_mouse_smooth_movement;
     uint32_t follow_mouse_reduce_jitter;
+    /* Version 20: AAC target per track. 0 or older versions use 160 kbps. */
+    uint32_t audio_bitrate_kbps;
+    /* Version 21: requested mouse effects samples per second, capped at 120.
+       0 or older versions use 60. Video frame rates may raise the effective rate. */
+    uint32_t mouse_effects_fps;
+    /* Version 22: follow entire displays when the initial selection exactly matches one
+       monitor. 0 or older versions retain region following. */
+    uint32_t follow_mouse_optimize_full_screen;
 } SnowCaptureDirectRecordingConfig;
 
-#define SNOW_RECORDING_DEFERRED_OPTIONS_VERSION 1u
+#define SNOW_RECORDING_DEFERRED_OPTIONS_VERSION 3u
 #define SNOW_RECORDING_RENDER_PROGRESS_VERSION 1u
 
 typedef enum SnowRecordingPlaybackOverlay {
@@ -273,6 +343,9 @@ typedef struct SnowRecordingDeferredOptions {
     uint32_t overlay;
     uint32_t progress_bar_rgba;
     const char* working_directory_utf8;
+    uint32_t progress_bar_size; /* Final output pixels, 3..32. Zero selects the default (12). */
+    /* Version 3: same optional encoding as SnowRecordingClipExportOptions::export_preset. */
+    uint32_t export_preset;
 } SnowRecordingDeferredOptions;
 
 typedef enum SnowRecordingRenderState {
@@ -307,6 +380,14 @@ snow_recording_session_create_deferred(const SnowCaptureDirectRecordingConfig* c
  * from the session and from each render attempt. Failed rendering never deletes it. */
 SnowRecordingResult snow_recording_session_finalize_deferred(SnowRecordingSession* session,
                                                              SnowRecordingSource** out_source);
+/* Worker-only, no preview. Returns a null source when the finalized MP4 can be delivered
+ * immediately. A retained source supports serial render attempts and stays playable on failure. */
+SnowRecordingResult snow_recording_prepare_mp4_upgrade(const char* path,
+                                                       const SnowRecordingClipOptions* capture,
+                                                       uint32_t export_preset,
+                                                       SnowRecordingSource** out_source);
+/* Worker-only. Verify the original at the retained MP4 upgrade's path. */
+SnowRecordingResult snow_recording_source_verify_original(const SnowRecordingSource* source);
 SnowRecordingResult snow_recording_source_render_start(SnowRecordingSource* source,
                                                        SnowRecordingRenderTask** out_task);
 /* String getters return required bytes INCLUDING the terminator. A null buffer
@@ -325,6 +406,8 @@ SnowRecordingResult snow_recording_render_task_poll(const SnowRecordingRenderTas
 SnowRecordingResult snow_recording_render_task_cancel(SnowRecordingRenderTask* task);
 size_t snow_recording_render_task_error(const SnowRecordingRenderTask* task, char* buffer,
                                         size_t capacity);
+/* Nonzero when an upgrade failed because the original changed or disappeared. */
+uint8_t snow_recording_render_task_source_changed(const SnowRecordingRenderTask* task);
 /* Empty before success. The completed output path belongs to the task snapshot. */
 size_t snow_recording_render_task_output_path(const SnowRecordingRenderTask* task, char* buffer,
                                               size_t capacity);
@@ -333,7 +416,7 @@ size_t snow_recording_render_task_output_path(const SnowRecordingRenderTask* tas
 void snow_recording_render_task_destroy(SnowRecordingRenderTask* task);
 
 /* Worker-thread query. macOS region coordinates are points; output is pixels.
- * Uses the same display transform and sizing policy as native recording startup. */
+ * Uses the native recording display transform. M4A returns 0 x 0 without querying displays. */
 int32_t snow_recording_region_output_dimensions(int32_t x, int32_t y, uint32_t width,
                                                 uint32_t height, uint32_t maximum_width,
                                                 uint32_t maximum_height, uint32_t format,
@@ -342,7 +425,7 @@ int32_t snow_recording_region_output_dimensions(int32_t x, int32_t y, uint32_t w
 // Compatibility constructor: available when Cargo feature legacy-capture is enabled.
 // Snow Shot disables it; direct/deferred capture and old-bundle readers remain available.
 SnowRecordingSession* snow_recording_session_create(const SnowRecordingConfig* config);
-/* Pure output sizing shared by recording and effects preview. Zero maximums mean uncapped. */
+/* Pure output sizing. Zero maximums mean uncapped. Audio-only output has zero dimensions. */
 int32_t snow_recording_output_dimensions(uint32_t width, uint32_t height, uint32_t maximum_width,
                                          uint32_t maximum_height, uint32_t format,
                                          uint32_t* output_width, uint32_t* output_height);
@@ -438,6 +521,30 @@ typedef struct SnowRecordingCaptureViewport {
 uint8_t snow_recording_session_capture_viewport(const SnowRecordingSession* session,
                                                 SnowRecordingCaptureViewport* viewport);
 
+typedef struct SnowRecordingDesktopRect {
+    double x;
+    double y;
+    double width;
+    double height;
+} SnowRecordingDesktopRect;
+
+typedef struct SnowRecordingFollowSnapshot {
+    uint64_t sequence;
+    uint64_t sampled_at_us;
+    uint64_t display_id;
+    SnowRecordingDesktopRect display_bounds;
+    SnowRecordingDesktopRect crop;
+    double target_x;
+    double target_y;
+} SnowRecordingFollowSnapshot;
+/* Last accepted follow frame, in desktop pixels on Windows and points on macOS.
+ * display_id is the session's HMONITOR or CGDirectDisplayID. target is the latched
+ * destination crop origin. Sample time is monotonic microseconds since session creation;
+ * sequence orders accepted observations, including across asynchronous display handoffs.
+ * Reusing a frame preserves its sample. Same availability and lifetime as capture_viewport. */
+uint8_t snow_recording_session_follow_snapshot(const SnowRecordingSession* session,
+                                               SnowRecordingFollowSnapshot* snapshot);
+
 /* Copies all IDs immediately. Required windows must appear in the native content snapshot. */
 uint8_t snow_recording_session_request_exclusions(SnowRecordingSession* session,
                                                   const SnowCaptureExclusions* exclusions,
@@ -447,6 +554,25 @@ uint8_t snow_recording_session_exclusion_status(const SnowRecordingSession* sess
                                                 SnowRecordingExclusionStatus* status);
 
 const char* snow_recording_last_error_message(void);
+typedef enum SnowRecordingAudioInputIssue {
+    SNOW_RECORDING_AUDIO_INPUT_OK = 0,
+    SNOW_RECORDING_AUDIO_INPUT_PERMISSION_DENIED = 1,
+    SNOW_RECORDING_AUDIO_INPUT_UNAVAILABLE = 2,
+    SNOW_RECORDING_AUDIO_INPUT_TIMED_OUT = 3
+} SnowRecordingAudioInputIssue;
+typedef struct SnowRecordingAudioInputError {
+    uint32_t system;
+    uint32_t microphone;
+    const char* saved_file_utf8;
+} SnowRecordingAudioInputError;
+/* Available for audio input failures on the calling thread. The saved path can be empty. */
+uint8_t snow_recording_last_audio_input_error(SnowRecordingAudioInputError* out);
+typedef enum SnowRecordingErrorStatus {
+    SNOW_RECORDING_ERROR_OTHER = 0,
+    SNOW_RECORDING_ERROR_FIRST_FRAME_TIMEOUT = 1,
+    SNOW_RECORDING_ERROR_BLOCKING_FIRST_FRAME_TIMEOUT = 2
+} SnowRecordingErrorStatus;
+SnowRecordingErrorStatus snow_recording_last_error_status(void);
 #ifdef __cplusplus
 }
 #endif

@@ -357,13 +357,14 @@ MutationResult setAngleStylePatch(SnowRuntime runtime, SnowViewport viewport,
 }
 
 MutationResult setBracketStylePatch(SnowRuntime runtime, SnowViewport viewport,
-                                    const SnowBracketStyle& style, std::uint32_t properties) {
+                                    const SnowBracketStyle& style, SnowSymbolType symbolType,
+                                    double symbolWidth, std::uint32_t properties) {
     MutationResult result;
     if (!hasViewport(runtime, viewport))
         return result;
-    result.success =
-        snow_viewport_set_bracket_style_patch_ex(runtime, viewport, &style, properties,
-                                                 result.changedViewports.outParam()) == SNOW_OK;
+    result.success = snow_viewport_set_symbol_style_patch_v2_ex(
+                         runtime, viewport, &style, symbolType, symbolWidth, properties,
+                         result.changedViewports.outParam()) == SNOW_OK;
     return result;
 }
 
@@ -401,13 +402,15 @@ MutationResult setDistancePixelScale(SnowRuntime runtime, SnowViewport viewport,
 }
 
 MutationResult setWatermarkConfig(SnowRuntime runtime, SnowViewport viewport,
-                                  const SnowWatermarkConfig& config) {
+                                  const SnowWatermarkConfig& config, bool separateUndoStep) {
     MutationResult result;
     if (!hasViewport(runtime, viewport)) {
         return result;
     }
-    result.success = snow_viewport_set_watermark_config_ex(
-                         runtime, viewport, &config, result.changedViewports.outParam()) == SNOW_OK;
+    const auto setConfig = separateUndoStep ? snow_viewport_commit_watermark_config_ex
+                                            : snow_viewport_set_watermark_config_ex;
+    result.success =
+        setConfig(runtime, viewport, &config, result.changedViewports.outParam()) == SNOW_OK;
     return result;
 }
 
@@ -475,14 +478,14 @@ MutationResult setTextStyle(SnowRuntime runtime, SnowViewport viewport, const Sn
     return result;
 }
 
-MutationResult setTextCreationStyle(SnowRuntime runtime, SnowViewport viewport,
-                                    const SnowTextStyle& style, std::uint32_t properties) {
+MutationResult rememberDraftTextStyle(SnowRuntime runtime, SnowViewport viewport,
+                                      const SnowTextStyle& style, std::uint32_t properties) {
     MutationResult result;
     if (!hasViewport(runtime, viewport))
         return result;
     result.success =
-        snow_viewport_set_text_creation_style_ex(runtime, viewport, &style, properties,
-                                                 result.changedViewports.outParam()) == SNOW_OK;
+        snow_viewport_remember_draft_text_style_ex(runtime, viewport, &style, properties,
+                                                   result.changedViewports.outParam()) == SNOW_OK;
     return result;
 }
 

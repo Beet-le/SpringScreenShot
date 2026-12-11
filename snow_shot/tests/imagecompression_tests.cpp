@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "saturated_export_queue.h"
 #include "snow_shot/presentation/imagecompressionwindow.h"
 #include "snow_shot/presentation/screenshotclipboardservice.h"
 #include "snow_shot/presentation/screenshotexportcoordinator.h"
 #include "snow_shot/presentation/screenshotsavepreviewcanvas.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/capturehistoryrepository.h"
+#include "snow_shot/storage/clipboardfilecache.h"
 #include "snow_shot/storage/pinnedwindowrepository.h"
 #include "snow_shot/storage/settingsadapters.h"
 #include "snowimageqtcodec.h"
@@ -15,6 +17,7 @@
 #include "widgets/input_number.h"
 #include "widgets/message.h"
 #include "widgets/modal.h"
+#include "widgets/window_caption.h"
 #include "widgets/segmented.h"
 #include "widgets/select.h"
 #include "widgets/slider.h"
@@ -22,6 +25,7 @@
 #include <QAbstractButton>
 #include <QApplication>
 #include <QClipboard>
+#include <QDir>
 #include <QDragEnterEvent>
 #include <QElapsedTimer>
 #include <QFileDialog>
@@ -32,9 +36,11 @@
 #include <QMimeData>
 #include <QPointer>
 #include <QScopeGuard>
+#include <QScreen>
 #include <QSemaphore>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QToolButton>
 #include <QTimer>
 #include <QTranslator>
 #include <QUuid>
@@ -77,12 +83,13 @@ QByteArray contents(const QString& path) {
 class Selection final : public platform::SelectedFileBackend {
   public:
     QStringList paths;
+    platform::SelectedFileError error = platform::SelectedFileError::None;
     platform::SelectedFileTarget captureTarget() const override {
         return {1, 1};
     }
     platform::SelectedFileResult selectedFiles(const platform::SelectedFileTarget&,
                                                const std::function<bool()>&) const override {
-        return {paths, platform::SelectedFileError::None};
+        return {paths, error};
     }
 };
 void dropFile(QWidget* surface, const QString& path) {
@@ -105,6 +112,20 @@ void pasteKey(QWidget* receiver) {
     QApplication::sendEvent(receiver, &press);
     PhysicalKeyEvent release(QEvent::KeyRelease, key.key(), key.keyboardModifiers());
     QApplication::sendEvent(receiver, &release);
+}
+
+AdMessageHandle* compressionNotice(QWidget* editor, const char* key) {
+    for (auto* handle : editor->window()->findChildren<AdMessageHandle*>()) {
+        if (handle->isOpen() && handle->key() == QLatin1StringView(key))
+            return handle;
+    }
+    return nullptr;
+}
+AdMessageHandle* errorNotice(QWidget* editor) {
+    return compressionNotice(editor, "imageCompressionError");
+}
+AdMessageHandle* exportNotice(QWidget* editor) {
+    return compressionNotice(editor, "imageCompressionExport");
 }
 
 void clipboardImports(const QString& path, const QSize& fileSize) {
@@ -147,9 +168,7 @@ void clipboardImports(const QString& path, const QSize& fileSize) {
     broken->setData(QStringLiteral("image/png"), QByteArrayLiteral("not a PNG"));
     clipboard->setMimeData(broken);
     pasteKey(canvas);
-    until([&] {
-        return copy->isEnabled() && !child<QLabel>(editor, "saveErrorLabel")->text().isEmpty();
-    });
+    until([&] { return copy->isEnabled() && errorNotice(editor); });
     require(canvas->outputImage().size() == fileSize,
             "A failed clipboard replacement preserves the existing source");
 
@@ -163,13 +182,6 @@ void clipboardImports(const QString& path, const QSize& fileSize) {
     modal->reject();
 }
 
-AdMessageHandle* exportNotice(QWidget* window) {
-    for (auto* handle : window->window()->findChildren<AdMessageHandle*>()) {
-        if (handle->isOpen() && handle->key() == QStringLiteral("imageCompressionExport"))
-            return handle;
-    }
-    return nullptr;
-}
 void waitForExport(AdModal* modal) {
     const QPointer<AdModal> window(modal);
     until([&] { return !window || !window->isOpen() || exportNotice(window->contentWidget()); });
@@ -183,6 +195,29 @@ void waitForExport(AdModal* modal) {
         require(button->isEnabled() && !button->busy(), "Export actions can be used again");
     }
 }
+
+#ifndef Q_OS_WIN
+void clipboardFileSurvivesCloseDuringPublication(const ScreenshotPinnedImageSnapshot& snapshot) {
+    ImageCompressionWindowCoordinator windows;
+    windows.presentSnapshot(snapshot);
+    QPointer<AdModal> modal = child<AdModal>(&windows, "imageCompressionWindow");
+    auto* copy = child<AdButton>(modal->footerWidget(), "imageCompressionCopy");
+    auto* clipboard = QApplication::clipboard();
+    QString path;
+    QObject::connect(clipboard, &QClipboard::dataChanged, &windows, [&] {
+        if (modal) {
+            path = readExportTestClipboard().second;
+            if (!path.isEmpty())
+                modal->reject();
+        }
+    });
+    until([&] { return copy->isEnabled(); });
+    copy->click();
+    until([&] { return !modal; });
+    require(!path.isEmpty() && !contents(path).isEmpty(),
+            "A published file survives a synchronous close during clipboard notification");
+}
+#endif
 
 void saveCollisionAndDialogTranslations(const ScreenshotPinnedImageSnapshot& snapshot,
                                         const QTemporaryDir& dir) {
@@ -254,8 +289,8 @@ void saveCollisionAndDialogTranslations(const ScreenshotPinnedImageSnapshot& sna
     until([&] { return !picker && save->isEnabled() && !save->busy(); });
     require(contents(target) == "other export", "The save preserves the competing file");
     require(!exportNotice(editor), "The competing file prevents a success notice");
-    require(!child<QLabel>(editor, "saveErrorLabel")->text().isEmpty(),
-            "The save reports the destination collision");
+    require(errorNotice(editor) && errorNotice(editor)->type() == AdMessage::Type::Error,
+            "The save reports the destination collision in a window message");
 
     save->click();
     picker = editor->window()->findChild<QFileDialog*>();
@@ -298,6 +333,7 @@ void saveCollisionAndDialogTranslations(const ScreenshotPinnedImageSnapshot& sna
     until([&] { return confirm->windowTitle() == QStringLiteral("Replace file"); });
     confirm->accept();
     waitForExport(modal);
+    require(!errorNotice(editor), "Retrying the save clears the previous error message");
     require(image_codec::decodeFile(target, snow::image::Format::png).size() == snapshot.outputSize,
             "Explicit approval permits replacing the existing file");
 }
@@ -325,6 +361,23 @@ void runImageCompressionTests() {
         windows.presentSelectedFiles(selection, {});
         auto* modal = child<AdModal>(&windows, "imageCompressionWindow");
         auto* editor = modal->contentWidget();
+        const QSize available = editor->screen()->availableGeometry().size() - QSize(40, 40);
+        require(editor->window()->size() == QSize(1100, 660).boundedTo(available),
+                "image compression opens at the default size within the available screen");
+#ifdef Q_OS_MACOS
+        auto* caption = editor->window()->findChild<WindowCaption*>();
+        require(caption && caption->pinButton()->isVisible() && caption->pinButton()->isChecked(),
+                "The compression window opens with its existing pin enabled");
+        require(caption->rect().contains(caption->pinButton()->geometry()),
+                "The compression pin fits in the window caption");
+        for (bool pinned : {false, true}) {
+            caption->pinButton()->click();
+            const bool staysOnTop =
+                editor->window()->windowFlags().testFlag(Qt::WindowStaysOnTopHint);
+            require(modal->windowAlwaysOnTop() == pinned && staysOnTop == pinned,
+                    "The compression pin toggles stacking on its own window");
+        }
+#endif
         auto* format = child<AdSelect>(editor, "saveFormatSelect");
         require(format->currentValue() == QStringLiteral("png") && format->options().size() == 7,
                 "PDF defaults to PNG and the compression window offers seven raster formats");
@@ -421,13 +474,20 @@ void runImageCompressionTests() {
         broken.close();
         dropFile(surface, bad);
         require(output->text().isEmpty(), "Replacing the source clears stale export details");
-        until([&] {
-            return copy->isEnabled() && !child<QLabel>(editor, "saveErrorLabel")->text().isEmpty();
-        });
+        until([&] { return copy->isEnabled() && errorNotice(editor); });
         require(canvas->outputImage() == preview && output->text() == previousDescription,
                 "Failed replacement preserves the previous output");
         auto* width = child<AdInputNumber>(editor, "saveWidthInput");
         auto* height = child<AdInputNumber>(editor, "saveHeightInput");
+        width->setValue(0);
+        const auto* notice = errorNotice(editor);
+        require(notice && notice->type() == AdMessage::Type::Error &&
+                    notice->content() == ScreenshotImageFileService::unsupportedSizeError() &&
+                    !copy->isEnabled(),
+                "An invalid size updates the error message and disables export");
+        width->setValue(source.width());
+        require(!errorNotice(editor) && copy->isEnabled(),
+                "Correcting the size clears the error message and restores export");
         child<AdSegmented>(editor, "saveSizeUnitSegmented")
             ->setCurrentValue(QStringLiteral("percentage"));
         width->setValue(50);
@@ -444,6 +504,43 @@ void runImageCompressionTests() {
     clipboardImports(first, source.size());
     {
         ImageCompressionWindowCoordinator windows;
+        auto failedSelection = std::make_shared<Selection>();
+        failedSelection->error = platform::SelectedFileError::QueryFailed;
+        windows.presentSelectedFiles(failedSelection, failedSelection->captureTarget());
+        auto* editor = child<AdModal>(&windows, "imageCompressionWindow")->contentWidget();
+        until([&] { return errorNotice(editor); });
+        const auto* notice = errorNotice(editor);
+        require(
+            notice->type() == AdMessage::Type::Error &&
+                notice->content() ==
+                    QStringLiteral("Could not read the selected image files. Please try again") &&
+                !editor->findChild<QLabel*>(QStringLiteral("saveErrorLabel")),
+            "A selection failure uses a window message with no inline error label");
+    }
+    {
+        ImageCompressionWindowCoordinator windows;
+        const auto smaller = dir.filePath(QStringLiteral("smaller.png"));
+        require(source.copy(0, 0, 64, 48).save(smaller), "write a distinct compression input");
+        SaturatedExportQueue occupied(windows);
+        windows.presentFiles({first, dir.filePath(QStringLiteral("missing.png")), smaller});
+        require(windows.findChildren<AdModal*>().isEmpty(),
+                "queued compression files wait for a worker before opening windows");
+        occupied.release();
+        until([&] {
+            const auto modals =
+                windows.findChildren<AdModal*>(QStringLiteral("imageCompressionWindow"));
+            return modals.size() == 2 && modals[0]->isOpen() && modals[1]->isOpen();
+        });
+        const auto modals =
+            windows.findChildren<AdModal*>(QStringLiteral("imageCompressionWindow"));
+        require(child<AdInputNumber>(modals[0]->contentWidget(), "saveWidthInput")->value() ==
+                        source.width() &&
+                    child<AdInputNumber>(modals[1]->contentWidget(), "saveWidthInput")->value() ==
+                        64,
+                "queued compression windows retain the selected files in order");
+    }
+    {
+        ImageCompressionWindowCoordinator windows;
         selection->paths = {first, dir.filePath(QStringLiteral("ignored.txt")), second};
         windows.presentSelectedFiles(selection, selection->captureTarget());
         until([&] {
@@ -453,7 +550,7 @@ void runImageCompressionTests() {
     }
     {
         std::function<void(std::optional<ScreenshotPinnedImageSnapshot>)> deliver;
-        ImageCompressionWindowCoordinator windows([&](const QString& id, auto done) {
+        ImageCompressionWindowCoordinator windows([&](const QString& id, auto, auto done) {
             require(id == QStringLiteral("active-pin"), "Management requests its selected pin");
             deliver = std::move(done);
         });
@@ -556,6 +653,10 @@ void runImageCompressionTests() {
                             QApplication::installTranslator(&translator),
                         "Load compression translation");
                 QApplication::processEvents();
+                auto* caption = editor->window()->findChild<adqt::widgets::WindowCaption*>();
+                require(caption && editor->window()->windowTitle() == modal->windowTitle() &&
+                            caption->titleLabel()->text() == modal->windowTitle(),
+                        "the visible compression caption follows the selected language");
                 require(modal->windowTitle() ==
                             translator.translate("ImageCompressionWindow", "Image compression"),
                         "Compression window retranslates in place");
@@ -610,6 +711,11 @@ void runImageCompressionTests() {
     const auto decoded = image_codec::decode(jpeg, snow::image::Format::jpeg, "result.jpg");
     require(!decoded.isNull() && decoded.convertToFormat(source.format()) != source,
             "Fixture exposes lossy differences");
+    const auto filename =
+        QStringLiteral("compression-test-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    require(settings.setManualSaveFilenameFormat(filename), "Set a unique clipboard export name");
+    require(settings.setCopyImageFileToClipboard(true), "Enable staging for the superseded copy");
+    const QDir clipboardCache(storage::ClipboardFileCache::defaultRootDirectory());
     ImageCompressionWindowCoordinator windows;
     windows.presentSnapshot(snapshot);
     auto* modal = child<AdModal>(&windows, "imageCompressionWindow");
@@ -621,12 +727,20 @@ void runImageCompressionTests() {
     quality->setValue(80);
     quality->setValue(10);
     const auto previousFormat = settings.lastManualSaveFormat();
-    copy->click();
+    auto* preview = child<ScreenshotSavePreviewCanvas>(editor, "savePreviewCanvas");
+    preview->setFocus();
+    QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+    QApplication::sendEvent(preview, &enter);
     require(copy->busy(), "The copy is pending before supersession");
     static_cast<void>(ScreenshotClipboardService::reservePublication());
     until([&] { return copy->isEnabled() && !copy->busy(); });
     require(!exportNotice(editor) && settings.lastManualSaveFormat() == previousFormat,
             "A superseded copy restores editing without reporting or remembering an export");
+    for (const auto& entry :
+         clipboardCache.entryInfoList({QStringLiteral("export-*")}, QDir::Dirs)) {
+        require(!QDir(entry.absoluteFilePath()).exists(filename + QStringLiteral(".jpg")),
+                "Superseded compression must remove its unpublished file");
+    }
     for (bool withFile : {false, true}) {
         require(settings.setCopyImageFileToClipboard(withFile), "Set clipboard format preference");
         copy->click();
@@ -649,6 +763,8 @@ void runImageCompressionTests() {
                 require(pasted.pixel(x, y) == decoded.pixel(x, y),
                         "Clipboard contains decoded compressed pixels");
         if (withFile) {
+            require(QFileInfo(path).completeBaseName() == filename,
+                    "The test's unique file name reaches the clipboard cache");
             require(settings.manualSaveFormatOptions()
                             .value(QStringLiteral("jpeg"))
                             .toObject()
@@ -664,4 +780,7 @@ void runImageCompressionTests() {
                     "Commit another window's JPEG preference between exports");
         }
     }
+#ifndef Q_OS_WIN
+    clipboardFileSurvivesCloseDuringPublication(snapshot);
+#endif
 }

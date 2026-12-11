@@ -83,6 +83,7 @@ impl Editor {
                 })
             }
             _ => InteractionState::EditingSelection(self.begin_selection_edit_state(
+                document,
                 BeginSelectionEditRequest {
                     original_magnifiers,
                     pointer_id: request.pointer_id,
@@ -92,7 +93,6 @@ impl Editor {
                     original_bounds: request.original_bounds,
                     target: request.target,
                     canvas_point: request.canvas_point,
-                    frame_padding_override: Some(request.frame_padding),
                 },
             )),
         };
@@ -213,11 +213,6 @@ impl Editor {
         if original_elements.is_empty() && original_arrows.is_empty() {
             return InteractionOutput::default();
         }
-        let frame_padding = self.selection_frame_padding_for_selected_members(
-            document,
-            &original_elements,
-            &original_arrows,
-        );
         self.begin_selection_interaction(
             document,
             BeginSelectionInteractionRequest {
@@ -229,7 +224,6 @@ impl Editor {
                 original_bounds: bounds,
                 target,
                 canvas_point,
-                frame_padding,
             },
         )
     }
@@ -251,11 +245,6 @@ impl Editor {
         else {
             return InteractionOutput::default();
         };
-        let frame_padding = self.selection_frame_padding_for_selected_members(
-            document,
-            &original_elements,
-            &original_arrows,
-        );
         self.begin_selection_interaction(
             document,
             BeginSelectionInteractionRequest {
@@ -267,7 +256,6 @@ impl Editor {
                 original_bounds: bounds,
                 target: SelectionHitTarget::Move,
                 canvas_point,
-                frame_padding,
             },
         )
     }
@@ -315,6 +303,7 @@ impl Editor {
         event: PointerEvent,
         policy: ToolPolicy,
         canvas_point: Point<f64>,
+        snapped_line_start: Option<Point<f64>>,
     ) -> Result<InteractionOutput, ErrorCode> {
         if policy.empty_canvas_action.starts_creation() && !self.state.selection.is_empty() {
             self.clear_selection();
@@ -373,13 +362,24 @@ impl Editor {
                     cursor: CursorCommand::Set(policy.default_cursor),
                 })
             }
+            ToolEmptyCanvasAction::CreateArrow
+                if self.state.active_tool == ActiveTool::Bracket
+                    && self.state.default_bracket_style.symbol_type
+                        != snow_draw_engine_document::SymbolType::Bracket =>
+            {
+                if let Some(mark) = self.placement_mark(document, canvas_point, event.modifiers) {
+                    self.queue_arrow_creation(document, mark)?;
+                    self.state.interaction = InteractionState::PlacedSymbol(event.pointer_id);
+                    return Ok(InteractionOutput {
+                        consumed: true,
+                        capture: self.capture_command_for_start(event.pointer_id),
+                        cursor: CursorCommand::Set(CursorStyle::Crosshair),
+                    });
+                }
+                Ok(InteractionOutput::default())
+            }
             ToolEmptyCanvasAction::CreateArrow => {
-                let endpoint = if self.state.active_tool == ActiveTool::Line {
-                    self.nearby_line_endpoint(document, canvas_point, None)
-                } else {
-                    None
-                };
-                let start_canvas_position = endpoint.unwrap_or_else(|| {
+                let start_canvas_position = snapped_line_start.unwrap_or_else(|| {
                     self.snap_creation_start_position(canvas_point, event.modifiers)
                 });
                 self.begin_arrow_creation(
@@ -388,6 +388,10 @@ impl Editor {
                     start_canvas_position,
                     event.position,
                 );
+                if let InteractionState::CreatingArrow(state) = &mut self.state.interaction {
+                    state.line_start_snapped = snapped_line_start.is_some();
+                    state.line_last_snap_pointer = snapped_line_start.map(|_| canvas_point);
+                }
                 Ok(InteractionOutput {
                     consumed: true,
                     capture: self.capture_command_for_start(event.pointer_id),
@@ -546,7 +550,9 @@ impl Editor {
 
         let policy = self.tool_policy();
         let canvas_point = view_to_canvas(event.position, &self.camera(), self.surface_size());
-        if let Some(target) = self.resolve_free_draw_endpoint(document, canvas_point) {
+        if let Some(target) =
+            self.resolve_free_draw_endpoint(document, canvas_point, event.modifiers)
+        {
             self.begin_free_draw_continuation(document, event, target);
             return Ok(InteractionOutput {
                 consumed: true,
@@ -644,8 +650,16 @@ impl Editor {
                     cursor: CursorCommand::Set(CursorStyle::Text),
                 })
             }
+            PrimaryPointerIntent::BeginSnappedLine { point } => self
+                .handle_empty_canvas_pointer_down(
+                    document,
+                    event,
+                    policy,
+                    canvas_point,
+                    Some(point),
+                ),
             PrimaryPointerIntent::EmptyCanvas => {
-                self.handle_empty_canvas_pointer_down(document, event, policy, canvas_point)
+                self.handle_empty_canvas_pointer_down(document, event, policy, canvas_point, None)
             }
         }
     }
@@ -657,6 +671,17 @@ impl Editor {
     ) -> Result<InteractionOutput, ErrorCode> {
         let policy = self.tool_policy();
         let canvas_point = view_to_canvas(event.position, &self.camera(), self.surface_size());
+        if self
+            .resolve_free_draw_endpoint(document, canvas_point, event.modifiers)
+            .is_some()
+        {
+            self.set_hovered_element(None);
+            self.set_hovered_arrow_handle(None);
+            return Ok(InteractionOutput {
+                cursor: CursorCommand::Set(CursorStyle::Crosshair),
+                ..InteractionOutput::default()
+            });
+        }
         let intent =
             self.resolve_primary_pointer_intent(document, policy, canvas_point, event.modifiers);
         let cursor = self.update_hover_feedback_for_primary_pointer_intent(
@@ -665,20 +690,12 @@ impl Editor {
             intent,
             canvas_point,
         );
-        if self.state.active_tool == ActiveTool::FreeDraw {
-            self.state.ui.free_draw_hover_position = Some(event.position);
-            self.bump_overlay_state_revision();
-            if self
-                .resolve_free_draw_endpoint(document, canvas_point)
-                .is_some()
-            {
-                self.state.ui.hovered_element = None;
-                return Ok(InteractionOutput {
-                    consumed: false,
-                    capture: PointerCaptureCommand::NoChange,
-                    cursor: CursorCommand::Set(CursorStyle::Crosshair),
-                });
-            }
+        if self.state.active_tool == ActiveTool::Bracket {
+            self.symbol_hover = Some(crate::bracket::SymbolHover {
+                key: self.symbol_hover_key(document, canvas_point, event.modifiers, policy),
+                cursor,
+                empty_canvas: matches!(intent, PrimaryPointerIntent::EmptyCanvas),
+            });
         }
         Ok(InteractionOutput {
             consumed: false,
@@ -777,6 +794,69 @@ mod empty_canvas_selection_tests {
             buttons: PointerButtons(PointerButtons::PRIMARY),
             modifiers: Modifiers::default(),
         })
+    }
+
+    #[test]
+    fn symbol_preview_reuses_hover_until_the_hit_test_changes() {
+        use snow_draw_engine_document::{SymbolType, new_symbol_mark};
+
+        let mut document = DocumentModel::new();
+        let mut editor = Editor::new(EngineConfig::default()).unwrap();
+        editor.set_active_tool(ActiveTool::Bracket).unwrap();
+        editor.set_surface_size(200, 200).unwrap();
+        let position = Point::new(100.0, 100.0);
+        let hover = pointer(PointerEventType::Move, position);
+        editor.process_input(&document, hover).unwrap();
+        let resolutions = editor.primary_intent_resolutions.get();
+        assert_eq!(resolutions, 1);
+
+        let preview = |editor: &Editor, document: &DocumentModel| {
+            editor
+                .symbol_cursor_preview(document, position, Modifiers::default())
+                .unwrap()
+        };
+        assert!(preview(&editor, &document).mark.is_none());
+        editor.state.default_bracket_style.symbol_type = SymbolType::Cross;
+        editor.state.default_bracket_style.symbol_width = 48.0;
+        assert_eq!(
+            preview(&editor, &document).mark.unwrap().symbol_width(),
+            Some(48.0)
+        );
+        assert_eq!(editor.primary_intent_resolutions.get(), resolutions);
+
+        let mut tx = Transaction::new("insert cross under pointer");
+        let mark = new_symbol_mark(
+            SymbolType::Cross,
+            Point::default(),
+            48.0,
+            0.0,
+            editor.state.default_bracket_style.stroke,
+            2.0,
+        )
+        .unwrap();
+        tx.insert_arrow(
+            document.peek_next_element_id(),
+            ElementMeta::default(),
+            mark,
+        );
+        document.apply_transaction(tx).unwrap();
+        assert!(preview(&editor, &document).mark.is_none());
+        assert_eq!(editor.primary_intent_resolutions.get(), resolutions + 1);
+        editor.process_input(&document, hover).unwrap();
+        assert!(preview(&editor, &document).mark.is_none());
+        assert_eq!(editor.primary_intent_resolutions.get(), resolutions + 2);
+
+        // Another viewport can query the same screen position with a different camera.
+        let mut other_view = editor.view.get();
+        other_view.camera.center.x = 100.0;
+        assert!(editor.with_view(&other_view, |editor| {
+            preview(editor, &document).mark.is_some()
+        }));
+        assert!(preview(&editor, &document).mark.is_none());
+
+        editor.set_quick_selection_disabled_tools(ActiveTool::Bracket.policy_bit());
+        assert!(preview(&editor, &document).mark.is_some());
+        assert_eq!(editor.primary_intent_resolutions.get(), resolutions + 4);
     }
 
     // Blank canvas at view (170, 170); the fixtures keep their elements within

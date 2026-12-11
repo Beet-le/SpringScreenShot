@@ -1,4 +1,5 @@
 use super::*;
+use crate::snapping::{EndpointSnap, EndpointSnapKind, LineSnapRay};
 use snow_draw_engine_core::arrow::{ArrowEndpointEdge, ArrowType, BindMode, StrokeStyle};
 use snow_draw_engine_document::{
     ArrowEndpointBinding, ArrowSuggestedBinding, ElementMeta, FilterData, TextLayoutSize,
@@ -10,6 +11,12 @@ use snow_draw_engine_document::{
 struct BoundArrowPreview {
     arrow: ArrowData,
     suggested_binding: Option<ArrowSuggestedBinding>,
+}
+
+struct ArrowCreationPosition {
+    point: Point<f64>,
+    guides: Vec<SnapGuide>,
+    endpoint_snap: Option<EndpointSnap>,
 }
 
 impl Editor {
@@ -129,6 +136,20 @@ impl Editor {
                 id.generation,
             ),
             pointer_id,
+            arrow_styles: matches!(
+                self.state.active_tool,
+                ActiveTool::Arrow | ActiveTool::SerialNumber
+            )
+            .then(|| {
+                let mut serial_number = self.state.bound_styles.serial_number_arrow;
+                if self.state.active_tool == ActiveTool::SerialNumber {
+                    serial_number.stroke = self.creation_stroke(serial_number.stroke);
+                }
+                crate::creation_styles::GestureArrowStyles {
+                    standalone: self.state.default_arrow_style,
+                    serial_number,
+                }
+            }),
             committed_points: vec![start_canvas_position],
             press_view_position: start_view_position,
             phase: ArrowCreationPhase::InitialPress,
@@ -205,8 +226,8 @@ impl Editor {
         } else {
             None
         };
-        let mut transaction = Transaction::new(if arrow.is_bracket() {
-            "create bracket"
+        let mut transaction = Transaction::new(if arrow.symbol_type().is_some() {
+            "create symbol"
         } else if arrow.is_angle() {
             "create angle"
         } else if arrow.is_distance() {
@@ -378,29 +399,41 @@ impl Editor {
         committed_points: &[Point<f64>],
         current: Point<f64>,
         modifiers: Modifiers,
-    ) -> (Point<f64>, Vec<SnapGuide>) {
+    ) -> ArrowCreationPosition {
         let (mut snapped_current, guides) =
             self.snap_arrow_creation_point(document, current, modifiers);
-        if modifiers.shift
-            && let Some(origin) = committed_points.last().copied()
-            && (self.state.active_tool == ActiveTool::Line
-                || self.state.default_arrow_style.arrow_type != ArrowType::Elbow)
-        {
-            snapped_current = lock_linear_point_to_discrete_angle(origin, snapped_current);
-        }
         if self.state.active_tool == ActiveTool::Line {
+            let ray = committed_points
+                .last()
+                .copied()
+                .filter(|_| modifiers.shift)
+                .map(|origin| {
+                    snapped_current = lock_linear_point_to_discrete_angle(origin, snapped_current);
+                    LineSnapRay::new(origin, snapped_current)
+                });
+            let on_ray = |point| ray.as_ref().is_none_or(|ray| ray.contains(point));
             if committed_points.len() >= 2
                 && point_distance(committed_points[0], snapped_current)
                     <= self.line_confirm_threshold()
+                && on_ray(committed_points[0])
             {
                 snapped_current = committed_points[0];
-            } else if !modifiers.shift
-                && let Some(endpoint) = self.nearby_line_endpoint(document, current, None)
+            } else if modifiers.ctrl
+                && let Some(endpoint) =
+                    self.nearby_endpoint(document, current, EndpointSnapKind::Line, None, on_ray)
             {
-                return (endpoint, Vec::new());
+                return ArrowCreationPosition {
+                    point: endpoint.point,
+                    guides: Vec::new(),
+                    endpoint_snap: Some(endpoint),
+                };
             }
         }
-        (snapped_current, guides)
+        ArrowCreationPosition {
+            point: snapped_current,
+            guides,
+            endpoint_snap: None,
+        }
     }
 
     fn arrow_creation_preview(
@@ -409,24 +442,117 @@ impl Editor {
         committed_points: &[Point<f64>],
         current: Point<f64>,
         modifiers: Modifiers,
-    ) -> (Point<f64>, Option<BoundArrowPreview>, Vec<SnapGuide>) {
-        let (snapped_current, guides) =
+    ) -> (ArrowCreationPosition, Option<BoundArrowPreview>) {
+        let mut placement =
             self.arrow_creation_position(document, committed_points, current, modifiers);
-        let mut points = committed_points.to_vec();
-        let should_append = points.last().is_none_or(|last| {
-            point_distance(*last, snapped_current) >= self.line_confirm_threshold()
-        });
-        if should_append {
-            points.push(snapped_current);
-        }
-
-        let preview_points = if points.len() >= 2 {
-            points
-        } else {
-            committed_points.to_vec()
+        let use_committed = |point| {
+            self.arrow_creation_confirms_last_point(committed_points, current, point, modifiers)
         };
-        let preview = self.arrow_preview_from_points(document, &preview_points, modifiers, false);
-        (snapped_current, preview, guides)
+        let preview_at = |point, endpoint_snap: Option<EndpointSnap>| {
+            if use_committed(point) {
+                return self.arrow_preview_from_points(
+                    document,
+                    committed_points,
+                    modifiers,
+                    false,
+                );
+            }
+            let mut points = committed_points.to_vec();
+            points.push(point);
+            self.arrow_preview_with_line_end_snap(
+                document,
+                &points,
+                modifiers,
+                false,
+                endpoint_snap.is_some(),
+            )
+        };
+        let snapped_current = placement.point;
+        if self.state.active_tool != ActiveTool::Line
+            && modifiers.shift
+            && let Some(origin) = committed_points.last().copied()
+        {
+            let locked = lock_linear_point_to_discrete_angle(origin, snapped_current);
+            let free_elbow = self
+                .gesture_arrow_style(ArrowCreationScenario::Standalone)
+                .arrow_type
+                .is_elbow();
+            let serial_elbow = self
+                .gesture_arrow_style(ArrowCreationScenario::SerialNumber)
+                .arrow_type
+                .is_elbow();
+            let serial_endpoint = if serial_elbow {
+                snapped_current
+            } else {
+                locked
+            };
+            if matches!(&self.state.interaction, InteractionState::CreatingArrow(state) if state.serial_number_source.is_some())
+            {
+                placement.point = serial_endpoint;
+            } else {
+                placement.point = if free_elbow { snapped_current } else { locked };
+                // A coalesced release must resolve the same angle constraint as a move at
+                // this position, even when the two profiles use different routing modes.
+                if self.state.active_tool == ActiveTool::Arrow
+                    && free_elbow != serial_elbow
+                    && locked != snapped_current
+                {
+                    let serial_preview = preview_at(serial_endpoint, None);
+                    if serial_preview.as_ref().is_some_and(|p| {
+                        crate::creation_styles::arrow_scenario(document, &p.arrow)
+                            == ArrowCreationScenario::SerialNumber
+                    }) {
+                        placement.point = serial_endpoint;
+                        return (placement, serial_preview);
+                    }
+                    let standalone_preview = preview_at(placement.point, None);
+                    // A badge at the raw endpoint can switch an elbow to a straight
+                    // or curved arrow. Keep the locked endpoint if that binding did
+                    // not also resolve there.
+                    if free_elbow
+                        && standalone_preview
+                            .as_ref()
+                            .is_some_and(|p| !p.arrow.is_elbow())
+                    {
+                        placement.point = serial_endpoint;
+                        return (placement, serial_preview);
+                    }
+                    return (placement, standalone_preview);
+                }
+            }
+        }
+        let preview = preview_at(placement.point, placement.endpoint_snap);
+        if placement.endpoint_snap.is_some_and(|target| {
+            preview
+                .as_ref()
+                .is_none_or(|preview| point_distance(preview.arrow.end(), target.point) > 1e-6)
+                && committed_points
+                    .last()
+                    .is_none_or(|point| point_distance(*point, target.point) > 1e-6)
+        }) {
+            placement.endpoint_snap = None;
+        }
+        (placement, preview)
+    }
+
+    fn arrow_creation_confirms_last_point(
+        &self,
+        committed_points: &[Point<f64>],
+        raw: Point<f64>,
+        resolved: Point<f64>,
+        modifiers: Modifiers,
+    ) -> bool {
+        let threshold = self.line_confirm_threshold();
+        let confirms_snap_click = |pointer| {
+            let distance = point_distance(pointer, raw);
+            distance <= 1e-6 || (!modifiers.ctrl && distance < threshold)
+        };
+        committed_points.last().is_some_and(|last| {
+            point_distance(*last, resolved) < threshold
+                || (self.state.active_tool == ActiveTool::Line
+                    && matches!(&self.state.interaction, InteractionState::CreatingArrow(state)
+                        if state.line_last_snap_pointer.is_some_and(confirms_snap_click)))
+        })
     }
 
     fn arrow_preview_from_points(
@@ -436,6 +562,29 @@ impl Editor {
         modifiers: Modifiers,
         finalize: bool,
     ) -> Option<BoundArrowPreview> {
+        let line_end_snapped = matches!(&self.state.interaction, InteractionState::CreatingArrow(state)
+            if state.line_last_snap_pointer.is_some());
+        self.arrow_preview_with_line_end_snap(
+            document,
+            points,
+            modifiers,
+            finalize,
+            line_end_snapped,
+        )
+    }
+
+    fn arrow_preview_with_line_end_snap(
+        &self,
+        document: &DocumentModel,
+        points: &[Point<f64>],
+        modifiers: Modifiers,
+        finalize: bool,
+        line_end_snapped: bool,
+    ) -> Option<BoundArrowPreview> {
+        let serial_number_source = match &self.state.interaction {
+            InteractionState::CreatingArrow(state) => state.serial_number_source,
+            _ => None,
+        };
         let arrow = if self.state.active_tool == ActiveTool::Line {
             let mut style = self.state.default_line_style;
             style.stroke = self.creation_stroke(style.stroke);
@@ -459,9 +608,12 @@ impl Editor {
             )?
             .into_line(style.fill, style.fill_style)
         } else {
-            let mut style = self.state.default_arrow_style;
-            style.stroke = self.creation_stroke(style.stroke);
-            preview_arrow_from_points(points, style)?
+            let scenario = if serial_number_source.is_some() {
+                ArrowCreationScenario::SerialNumber
+            } else {
+                ArrowCreationScenario::Standalone
+            };
+            preview_arrow_from_points(points, self.gesture_arrow_style(scenario))?
         };
         let arrow_id = document.peek_next_element_id();
         let bindables = self.bindable_elements(document, &[]);
@@ -474,10 +626,6 @@ impl Editor {
                 arrow_id.index,
                 arrow_id.generation,
             ),
-        };
-        let serial_number_source = match &self.state.interaction {
-            InteractionState::CreatingArrow(state) => state.serial_number_source,
-            _ => None,
         };
         let source_bindables = serial_number_source.map(|id| {
             bindables
@@ -535,12 +683,19 @@ impl Editor {
                 // point through the normal endpoint drag to retain orthogonal routing.
                 pointer = projected.start();
             }
-            // Keep a snapped endpoint at the join if a bindable shape is also nearby.
-            if preview_arrow.is_line()
-                && context.is_binding_enabled
-                && self.nearby_line_endpoint(document, pointer, None) == Some(pointer)
-            {
-                context.is_binding_enabled = false;
+            if preview_arrow.is_line() {
+                let line_start_snapped = matches!(&self.state.interaction, InteractionState::CreatingArrow(state)
+                    if state.line_start_snapped);
+                let exact = match edge {
+                    ArrowEndpointEdge::Start => line_start_snapped,
+                    ArrowEndpointEdge::End => {
+                        line_end_snapped || (line_start_snapped && points.first() == points.last())
+                    }
+                };
+                // A placed endpoint snap is a coordinate, independent of shape binding.
+                if exact {
+                    continue;
+                }
             }
             let result = compute_arrow_endpoint_drag(
                 arrow_id,
@@ -583,6 +738,34 @@ impl Editor {
                 // The binding solver falls back to its focus for very short arrows.
                 // Wait until the drag has enough room for an exterior tail instead.
                 return None;
+            }
+        }
+
+        // The endpoint solver owns binding identity. Reproject the chosen style against
+        // those same targets, including when switching between curved and elbow routing.
+        let style = self.gesture_arrow_style(ArrowCreationScenario::SerialNumber);
+        if serial_number_source.is_none()
+            && preview_arrow.is_regular_arrow()
+            && style != self.gesture_arrow_style(ArrowCreationScenario::Standalone)
+            && crate::creation_styles::arrow_scenario(document, &preview_arrow)
+                == ArrowCreationScenario::SerialNumber
+        {
+            if style.arrow_type == preview_arrow.arrow_type {
+                preview_arrow =
+                    arrow_with_style(arrow_id, &preview_arrow, style, &bindables, arrow_context);
+            } else {
+                let mut styled = preview_arrow_from_points(points, style)?;
+                styled.stroke_rendering_seed = preview_arrow.stroke_rendering_seed;
+                styled.start_binding = preview_arrow.start_binding;
+                styled.end_binding = preview_arrow.end_binding;
+                preview_arrow = recompute_arrow_after_bindable_change(
+                    arrow_id,
+                    &styled,
+                    &bindables,
+                    &[],
+                    arrow_context,
+                )
+                .arrow;
             }
         }
 
@@ -838,7 +1021,7 @@ impl Editor {
         event: PointerEvent,
     ) -> Result<InteractionOutput, ErrorCode> {
         if self.state.active_tool == ActiveTool::Bracket {
-            return self.process_bracket_creation_pointer_event(document, event);
+            return self.process_symbol_creation_pointer_event(document, event);
         }
         if self.state.active_tool == ActiveTool::Angle {
             return self.process_angle_creation_pointer_event(document, event);
@@ -878,25 +1061,29 @@ impl Editor {
         }
 
         let current_canvas = view_to_canvas(event.position, &self.camera(), self.surface_size());
-        let (snapped_current, _) = if self.state.active_tool == ActiveTool::Line {
+        let snapped_current = if self.state.active_tool == ActiveTool::Line {
             self.arrow_creation_position(
                 document,
                 &state.committed_points,
                 current_canvas,
                 event.modifiers,
             )
+            .point
         } else {
             self.snap_arrow_creation_point(document, current_canvas, event.modifiers)
-        };
-        let Some(last_committed) = state.committed_points.last().copied() else {
-            return Ok(InteractionOutput::default());
+                .0
         };
 
         // Qt emits the first click as a normal press/release before the
         // double-click event. That release has already committed the terminal
         // point, so match Excalidraw's commit-zone behavior: only a second
         // click at that point finalizes the existing linear element.
-        if point_distance(last_committed, snapped_current) >= self.line_confirm_threshold() {
+        if !self.arrow_creation_confirms_last_point(
+            &state.committed_points,
+            current_canvas,
+            snapped_current,
+            event.modifiers,
+        ) {
             return Ok(InteractionOutput::default());
         }
 
@@ -935,7 +1122,7 @@ impl Editor {
             Some(PointerButton::Primary) => {
                 let current_canvas =
                     view_to_canvas(event.position, &self.camera(), self.surface_size());
-                let (snapped_current, preview, snap_guides) = self.arrow_creation_preview(
+                let (placement, preview) = self.arrow_creation_preview(
                     document,
                     &state.committed_points,
                     current_canvas,
@@ -947,11 +1134,13 @@ impl Editor {
                 // not enter the multi-point creation flow used by lines and
                 // non-elbow arrows.
                 if self.state.active_tool == ActiveTool::Arrow
-                    && self.state.default_arrow_style.arrow_type == ArrowType::Elbow
+                    && preview
+                        .as_ref()
+                        .is_some_and(|preview| preview.arrow.is_elbow())
                     && let Some(start) = state.committed_points.first().copied()
                     && self.finalize_arrow_creation_from_points(
                         document,
-                        &[start, snapped_current],
+                        &[start, placement.point],
                         event.modifiers,
                     )?
                 {
@@ -963,7 +1152,8 @@ impl Editor {
                 }
 
                 self.arm_arrow_endpoint_creation(state, event.pointer_id, event.position);
-                self.set_arrow_creation_preview(preview, snap_guides);
+                self.set_endpoint_snap_marker(placement.endpoint_snap);
+                self.set_arrow_creation_preview(preview, placement.guides);
 
                 Ok(InteractionOutput {
                     consumed: true,
@@ -1007,13 +1197,14 @@ impl Editor {
         }
 
         let current_canvas = view_to_canvas(event.position, &self.camera(), self.surface_size());
-        let (_, preview, snap_guides) = self.arrow_creation_preview(
+        let (placement, preview) = self.arrow_creation_preview(
             document,
             &state.committed_points,
             current_canvas,
             event.modifiers,
         );
-        self.set_arrow_creation_preview(preview, snap_guides);
+        self.set_endpoint_snap_marker(placement.endpoint_snap);
+        self.set_arrow_creation_preview(preview, placement.guides);
 
         Ok(InteractionOutput {
             consumed: true,
@@ -1039,22 +1230,27 @@ impl Editor {
         }
 
         let current_canvas = view_to_canvas(event.position, &self.camera(), self.surface_size());
-        let (snapped_current, preview, snap_guides) = self.arrow_creation_preview(
+        let (placement, preview) = self.arrow_creation_preview(
             document,
             &state.committed_points,
             current_canvas,
             event.modifiers,
         );
+        let snapped_current = placement.point;
+        let snap_guides = placement.guides;
         let is_click_release = pointer_drag_distance(state.press_view_position, event.position)
             < MINIMUM_ARROW_SIZE_PX;
+        let confirms_last = self.arrow_creation_confirms_last_point(
+            &state.committed_points,
+            current_canvas,
+            snapped_current,
+            event.modifiers,
+        );
         let committed_arrow = preview
             .as_ref()
             .map(|preview| preview.arrow.clone())
             .filter(|arrow| {
-                arrow_length(arrow) >= self.minimum_drag_created_linear_length()
-                    && state.committed_points.last().is_none_or(|last| {
-                        point_distance(*last, snapped_current) >= self.line_confirm_threshold()
-                    })
+                arrow_length(arrow) >= self.minimum_drag_created_linear_length() && !confirms_last
             });
 
         if state.serial_number_source.is_some() {
@@ -1069,6 +1265,7 @@ impl Editor {
             });
         }
 
+        self.set_endpoint_snap_marker(placement.endpoint_snap);
         match state.phase {
             ArrowCreationPhase::InitialPress => {
                 if !is_click_release {
@@ -1093,9 +1290,7 @@ impl Editor {
                     } else {
                         self.keep_arrow_creation_active(state, preview, snap_guides);
                     }
-                } else if state.committed_points.last().is_some_and(|last| {
-                    point_distance(*last, snapped_current) < self.line_confirm_threshold()
-                }) {
+                } else if confirms_last {
                     if !self.finalize_arrow_creation_from_points(
                         document,
                         &state.committed_points,
@@ -1106,11 +1301,14 @@ impl Editor {
                 } else {
                     let mut next_state = state;
                     next_state.committed_points.push(snapped_current);
-                    let preview = self.arrow_preview_from_points(
+                    next_state.line_last_snap_pointer =
+                        placement.endpoint_snap.map(|_| current_canvas);
+                    let preview = self.arrow_preview_with_line_end_snap(
                         document,
                         &next_state.committed_points,
                         event.modifiers,
                         false,
+                        next_state.line_last_snap_pointer.is_some(),
                     );
                     self.keep_arrow_creation_active(next_state, preview, snap_guides);
                 }
@@ -1216,7 +1414,9 @@ impl Editor {
             // The drag label starts from the same definition the floating
             // toolbar's Create Text button uses, so both paths style and size
             // the bound label identically before the host measurement lands.
-            let mut text = crate::text::new_serial_bound_label(&self.state.default_text)?;
+            let mut text = crate::text::new_bound_label(
+                &self.text_creation_template(TextCreationScenario::SerialNumber),
+            )?;
             if let Some(colors) = self.state.creation_colors {
                 text.color = colors.foreground;
                 text.stroke = colors.stroke;
@@ -1617,13 +1817,13 @@ mod line_creation_tests {
         editor.set_active_tool(ActiveTool::Line).unwrap();
         let committed = [Point::new(10.0, 10.0), Point::new(80.0, 80.0)];
 
-        let (snapped, preview, _) = editor.arrow_creation_preview(
+        let (placement, preview) = editor.arrow_creation_preview(
             &document,
             &committed,
             Point::new(16.0, 14.0),
             Modifiers::default(),
         );
-        assert_eq!(snapped, committed[0]);
+        assert_eq!(placement.point, committed[0]);
         let preview = preview.unwrap();
         assert_eq!(
             preview.arrow.global_points().first(),

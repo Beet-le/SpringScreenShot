@@ -442,6 +442,12 @@ void ScreenshotOverlayInputHandler::updateExternalSelectionDrag(const QPointF& c
     }
 }
 
+void ScreenshotOverlayInputHandler::applyExternalReleasePosition(const QPointF& canvasPosition) {
+    // Confirmation presents the result. A modifier may have changed since the last mouse move.
+    if (m_externalDragActive && m_context.interaction.dragging())
+        updateSelectionDragState(canvasPosition);
+}
+
 void ScreenshotOverlayInputHandler::beginSelectionDrag(ScreenshotOverlayWindow* overlay,
                                                        const QPointF& virtualPosition,
                                                        ScreenshotSelectionDragMode dragMode,
@@ -859,10 +865,8 @@ ScreenshotOverlayInputHandler::handleRightClick(ScreenshotOverlayWindow* overlay
 
     if (m_context.interaction.manualSelecting() || m_context.interaction.movingSelection()) {
         resetTransientShortcuts();
-        if (m_context.actions.returnToCurrentScreenshot()) {
-            restoreToolAfterReselection();
-            return ScreenshotOverlayRightClickResult::Handled;
-        }
+        if (m_context.actions.reselectHistoricalScreenshot())
+            return ScreenshotOverlayRightClickResult::ReselectingHistory;
         m_context.actions.returnToIntelligentSelection(physicalPoint);
         return ScreenshotOverlayRightClickResult::Handled;
     }
@@ -956,6 +960,10 @@ bool ScreenshotOverlayInputHandler::handleWheel(ScreenshotOverlayWindow* overlay
         return canvas->adjustMagnifierFromWheel(event);
     const int deltaY =
         !event.pixelDelta().isNull() ? event.pixelDelta().y() : event.angleDelta().y();
+    if (deltaY && canvas && m_context.interaction.activeTool() == ScreenshotActiveTool::Bracket &&
+        canvas->canvasBracketStyle().symbolType != SnowCanvasSymbolType::Bracket)
+        return event.modifiers() == Qt::NoModifier &&
+               m_context.actions.stepStrokeWidth(deltaY > 0 ? 1 : -1);
     if (deltaY != 0 &&
         snow_shot::presentation::strokeWidthWheelTarget(m_context.interaction.activeTool())) {
         return m_context.actions.stepStrokeWidth(deltaY > 0 ? 1 : -1);
@@ -1711,6 +1719,14 @@ void ScreenshotOverlayInputHandler::cancelCanvasColorSampling() {
     }
     m_canvasColorSamplingArmed = false;
     m_context.actions.cancelCanvasColorSampling();
+}
+
+bool ScreenshotOverlayInputHandler::canActivateRegionOperationShortcut() const {
+    return m_context.interaction.moveToolActive() && m_context.interaction.movingSelection() &&
+           !selectionTransactionActive() && !m_canvasColorSamplingArmed &&
+           !m_context.captureState.captureInProgress && m_context.selection.hasPixelSelection() &&
+           m_context.actions.localShortcutInputAllowed() &&
+           m_context.actions.regionOperationAvailable();
 }
 
 void ScreenshotOverlayInputHandler::beginRegionOperation(bool subtract) {

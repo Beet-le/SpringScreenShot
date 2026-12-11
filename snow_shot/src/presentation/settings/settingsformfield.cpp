@@ -160,6 +160,9 @@ struct SettingsFormField::Impl {
                 } else if constexpr (std::is_same_v<Payload, SettingsMultiSelectDefinition>) {
                     metadata.placeholder = payload.placeholder;
                     const auto handle = fields::multiSelect(metadata, {}, options);
+                    if (payload.fitPopupToContents)
+                        handle.editor->setPopupWidthMode(
+                            adqt::widgets::AdMultiSelect::PopupWidthMode::ContentWidth);
                     field = handle.field;
                     editor = handle.editor;
                 } else if constexpr (std::is_same_v<Payload, SettingsSwitchDefinition>) {
@@ -183,8 +186,10 @@ struct SettingsFormField::Impl {
                         field = handle.field;
                         editor = handle.editor;
                     } else {
-                        // Keep drag previews local and apply only the completed adjustment.
-                        options.commitPolicy = fields::CommitPolicy::OnFinish;
+                        options.commitPolicy =
+                            payload.binding == SettingsSliderBinding::PinBorderWidth
+                                ? fields::CommitPolicy::Immediate
+                                : fields::CommitPolicy::OnFinish;
                         const auto handle = fields::slider(metadata, numberOptions, options);
                         field = handle.field;
                         editor = handle.editor;

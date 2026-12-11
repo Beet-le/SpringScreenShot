@@ -27,6 +27,7 @@ class RuntimeSession final {
 
     bool isValid() const;
     bool reset();
+    bool reorientDocument(const QTransform& transform, const std::function<bool()>& commitGeometry);
     bool cloneDocumentSessionFrom(const RuntimeSession& source);
     QByteArray serializeDocumentSession() const;
     QByteArray serializeDocumentSnapshot() const;
@@ -38,9 +39,12 @@ class RuntimeSession final {
     bool restoreDocumentHistoryPreservingEditorStyles(const QByteArray& payload);
     bool clearDocumentPreservingViewports();
     void clearRenderState();
+    bool prepareForImageExport();
     bool setAutomaticallySelectNewlyCreatedElements(bool enabled);
     bool setAutomaticSelectionExcludedTools(const QSet<SnowCanvasTool>& tools);
     bool setQuickSelectionDisabledTools(const QSet<SnowCanvasTool>& tools);
+    // Applies preferences to future creations and reapplies them on document replacement.
+    bool setTextAndArrowCreationStyles(const SnowCanvasStyleDefaults& defaults);
     bool setSharedCreationColor(const std::optional<QColor>& color);
     void destroyAsync(SnowCanvasRuntime& owner);
     void destroyForOwnerDestruction(SnowCanvasRuntime& owner, OwnerDestructionPolicy policy);
@@ -58,10 +62,12 @@ class RuntimeSession final {
     void syncChangedViewportIds(const std::vector<std::uint64_t>& changedViewportIds);
 
   private:
-    bool replaceRuntime(ScopedRuntimeHandle replacement);
+    bool replaceRuntime(ScopedRuntimeHandle replacement,
+                        const std::function<bool()>& commitGeometry = {});
     void destroyRuntimeAsync();
 
     SnowCanvasRuntimeConfig m_config;
+    std::optional<SnowTextAndArrowCreationStyles> m_creationPreferences;
     RuntimeLease m_runtime;
     std::uint64_t m_replacementGeneration = 0;
     mutable std::optional<std::uint64_t> m_checkpointRevision;

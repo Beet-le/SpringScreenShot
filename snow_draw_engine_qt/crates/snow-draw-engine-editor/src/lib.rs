@@ -4,6 +4,8 @@ mod arrow_ops;
 mod arrow_text;
 mod auto_filter_workflow;
 pub use arrow_text::ArrowTextLayoutRequest;
+mod creation_styles;
+pub use creation_styles::{ArrowCreationScenario, BoundCreationStyles, TextCreationScenario};
 mod creation_colors;
 mod creation_workflow;
 pub use creation_workflow::SerialNumberLabelLayoutRequest;
@@ -68,14 +70,14 @@ pub use api::{
     SHAPE_STYLE_PROPERTY_RECTANGLE, SHAPE_STYLE_PROPERTY_SHAPE,
     SHAPE_STYLE_PROPERTY_START_ARROWHEAD, SHAPE_STYLE_PROPERTY_STROKE,
     SHAPE_STYLE_PROPERTY_STROKE_RENDERING_STYLE, SHAPE_STYLE_PROPERTY_STROKE_STYLE,
-    SHAPE_STYLE_PROPERTY_STROKE_WIDTH, SelectionArrowState, SelectionBounds, SelectionRectState,
-    SerialNumberToolbarState, ShapeKind, ShapeStyle, ShapeStylePatch, SnapGuideTargets,
-    StyleToolbarSource, StyleToolbarState, TEXT_STYLE_ALL_PROPERTIES, TEXT_STYLE_MIXED_BOLD,
-    TEXT_STYLE_MIXED_COLOR, TEXT_STYLE_MIXED_CORNER_RADII, TEXT_STYLE_MIXED_FILL,
-    TEXT_STYLE_MIXED_FILL_STYLE, TEXT_STYLE_MIXED_FONT_FAMILY, TEXT_STYLE_MIXED_FONT_SIZE,
-    TEXT_STYLE_MIXED_HORIZONTAL_ALIGN, TEXT_STYLE_MIXED_ITALIC, TEXT_STYLE_MIXED_OPACITY,
-    TEXT_STYLE_MIXED_STROKE, TEXT_STYLE_MIXED_STROKE_WIDTH, TEXT_STYLE_MIXED_VERTICAL_ALIGN,
-    selection_box_visible_for_members,
+    SHAPE_STYLE_PROPERTY_STROKE_WIDTH, SelectionArrowState, SelectionBounds, SelectionFrameStyle,
+    SelectionRectState, SerialNumberToolbarState, ShapeKind, ShapeStyle, ShapeStylePatch,
+    SnapGuideTargets, StyleToolbarSource, StyleToolbarState, TEXT_STYLE_ALL_PROPERTIES,
+    TEXT_STYLE_MIXED_BOLD, TEXT_STYLE_MIXED_COLOR, TEXT_STYLE_MIXED_CORNER_RADII,
+    TEXT_STYLE_MIXED_FILL, TEXT_STYLE_MIXED_FILL_STYLE, TEXT_STYLE_MIXED_FONT_FAMILY,
+    TEXT_STYLE_MIXED_FONT_SIZE, TEXT_STYLE_MIXED_HORIZONTAL_ALIGN, TEXT_STYLE_MIXED_ITALIC,
+    TEXT_STYLE_MIXED_OPACITY, TEXT_STYLE_MIXED_STROKE, TEXT_STYLE_MIXED_STROKE_WIDTH,
+    TEXT_STYLE_MIXED_VERTICAL_ALIGN, selection_box_visible_for_members,
 };
 pub use api::{SHAPE_STYLE_MIXED_BRUSH_MODE, SHAPE_STYLE_PROPERTY_BRUSH_MODE};
 pub use defaults::{EditorStyleDefaults, editor_style_defaults};
@@ -184,6 +186,10 @@ pub struct Editor {
     speech_bubble_draft_geometry: Option<(ElementId, snow_draw_engine_document::SpeechBubbleData)>,
     captured_pointer: Option<u32>,
     pending_capture_release: bool,
+    endpoint_snap_generation: u64,
+    symbol_hover: Option<bracket::SymbolHover>,
+    #[cfg(test)]
+    primary_intent_resolutions: std::cell::Cell<u64>,
 }
 
 impl Editor {
@@ -213,6 +219,10 @@ impl Editor {
             speech_bubble_draft_geometry: None,
             captured_pointer: None,
             pending_capture_release: false,
+            endpoint_snap_generation: 0,
+            symbol_hover: None,
+            #[cfg(test)]
+            primary_intent_resolutions: Default::default(),
         })
     }
 
@@ -418,7 +428,8 @@ impl Editor {
         if self.state.shape_text_drag.take().is_some() {
             self.bump_scene_state_revision();
         }
-        self.state.ui.free_draw_hover_position = None;
+        self.endpoint_snap_generation = self.endpoint_snap_generation.wrapping_add(1);
+        self.view.get_mut().endpoint_snap_pointer = None;
         self.state.ui.hovered_arrow_handle = None;
         self.state.pending_text_edit = None;
         self.state.pending_distance_value_edit = None;
@@ -480,6 +491,7 @@ impl Editor {
     }
 
     fn clear_transient_visuals(&mut self) {
+        self.set_endpoint_snap_marker(None);
         if self.state.creation_preview.take().is_some() {
             self.bump_scene_state_revision();
         }

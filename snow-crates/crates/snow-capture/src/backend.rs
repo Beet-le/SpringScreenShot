@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::Instant;
 
 use crate::capture_session::CaptureTargetInfo;
@@ -22,6 +21,14 @@ pub enum CaptureWorkload {
 }
 
 pub(crate) type CaptureMode = CaptureWorkload;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotOperation {
+    Prepare,
+    Frame,
+    Region,
+    DesktopRegion,
+}
 
 /// WGC surface update strategy.
 ///
@@ -82,6 +89,16 @@ pub struct AutoBackendPolicy {
 }
 
 impl AutoBackendPolicy {
+    /// Try a requested backend first, preserving the platform's remaining fallback order.
+    pub fn prefer(kind: CaptureBackendKind) -> Self {
+        let mut policy = Self::default();
+        if kind != CaptureBackendKind::Auto {
+            policy.priority.retain(|candidate| *candidate != kind);
+            policy.priority.insert(0, kind);
+        }
+        policy
+    }
+
     pub fn normalized_priority(&self) -> Vec<CaptureBackendKind> {
         let mut normalized = Vec::new();
         for kind in &self.priority {
@@ -153,6 +170,9 @@ impl Default for CaptureSampleMetadata {
 }
 
 pub(crate) trait MonitorCapturer: Send {
+    #[cfg(windows)]
+    fn set_acquisition(&mut self, _acquisition: crate::first_frame::Acquisition) {}
+
     /// Persistent native windows may retain verified geometry while desktop
     /// discovery omits them (for example during minimization). The default
     /// keeps ordinary snapshot and recording inspection policies unchanged.
@@ -308,6 +328,13 @@ pub(crate) trait MonitorCapturer: Send {
     /// idle. This method is idempotent.
     fn release_capture_access(&mut self) {}
 
+    /// Close capture access and keep only preparation safe for the next snapshot.
+    /// Returning false leaves cleanup and preparation to the session.
+    #[cfg(windows)]
+    fn park_after_snapshot(&mut self) -> bool {
+        false
+    }
+
     /// Whether this capturer currently owns active OS capture access.
     fn capture_access_active(&self) -> bool {
         false
@@ -315,6 +342,11 @@ pub(crate) trait MonitorCapturer: Send {
 }
 
 pub(crate) trait CaptureBackend: Send + Sync {
+    #[cfg(windows)]
+    fn fixed_snapshot_backend(&self) -> Option<CaptureBackendKind> {
+        None
+    }
+
     /// Native target composition bypasses the legacy physical-pixel region planner.
     fn create_target_capturer(
         &self,
@@ -361,6 +393,13 @@ pub(crate) trait CaptureBackend: Send + Sync {
         &self,
         monitor: &MonitorId,
     ) -> CaptureResult<Box<dyn MonitorCapturer>>;
+    fn create_monitor_capturer_for_mode(
+        &self,
+        monitor: &MonitorId,
+        _mode: CaptureMode,
+    ) -> CaptureResult<Box<dyn MonitorCapturer>> {
+        self.create_monitor_capturer(monitor)
+    }
     fn create_window_capturer(
         &self,
         _window: &WindowId,
@@ -369,12 +408,4 @@ pub(crate) trait CaptureBackend: Send + Sync {
             "window capture is not supported by this backend".into(),
         ))
     }
-}
-
-pub(crate) fn backend_for_kind_with_auto_policy(
-    kind: CaptureBackendKind,
-    auto_policy: AutoBackendPolicy,
-    auto_policy_is_explicit: bool,
-) -> CaptureResult<Arc<dyn CaptureBackend>> {
-    crate::platform::build_backend(kind, auto_policy, auto_policy_is_explicit)
 }

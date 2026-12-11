@@ -705,6 +705,10 @@
             <translation>Add model</translation>
         </message>
         <message>
+            <source>Allow reasoning when on. When off, disable reasoning or use the lowest supported effort</source>
+            <translation>Allow reasoning when on. When off, disable reasoning or use the lowest supported effort</translation>
+        </message>
+        <message>
             <source>Allow this model to convert images to Markdown and HTML</source>
             <translation>Allow this model to convert images to Markdown and HTML</translation>
         </message>
@@ -773,8 +777,16 @@
             <translation>Enter the base URL without /chat/completions</translation>
         </message>
         <message>
-            <source>Explicitly enable or disable reasoning in model requests</source>
-            <translation>Explicitly enable or disable reasoning in model requests</translation>
+            <source>GLM</source>
+            <translation>GLM</translation>
+        </message>
+        <message>
+            <source>Gemini</source>
+            <translation>Gemini</translation>
+        </message>
+        <message>
+            <source>Kimi</source>
+            <translation>Kimi</translation>
         </message>
         <message>
             <source>Maximum simultaneous translation and image conversion requests for this model (1-16)</source>
@@ -868,10 +880,6 @@
             <translation>Arrow</translation>
         </message>
         <message>
-            <source>Bracket annotation</source>
-            <translation>Bracket annotation</translation>
-        </message>
-        <message>
             <source>Brush</source>
             <translation>Brush</translation>
         </message>
@@ -892,10 +900,6 @@
             <translation>Eraser</translation>
         </message>
         <message>
-            <source>Filter</source>
-            <translation>Filter</translation>
-        </message>
-        <message>
             <source>Hidden annotation toolbar tools</source>
             <translation>Hidden annotation toolbar tools</translation>
         </message>
@@ -914,6 +918,10 @@
         <message>
             <source>Magnifier</source>
             <translation>Magnifier</translation>
+        </message>
+        <message>
+            <source>Mosaic</source>
+            <translation>Mosaic</translation>
         </message>
         <message>
             <source>No hidden tools</source>
@@ -946,6 +954,10 @@
         <message>
             <source>Spotlight</source>
             <translation>Spotlight</translation>
+        </message>
+        <message>
+            <source>Symbol annotation</source>
+            <translation>Symbol annotation</translation>
         </message>
         <message>
             <source>Text</source>
@@ -1026,8 +1038,8 @@
             <translation>Select at least one activation key</translation>
         </message>
         <message>
-            <source>This mouse combination is already assigned to another action. Choose a different combination</source>
-            <translation>This mouse combination is already assigned to another action. Choose a different combination</translation>
+            <source>This mouse combination is assigned to %1</source>
+            <translation>This mouse combination is assigned to %1</translation>
         </message>
     </context>
     <context>
@@ -1095,16 +1107,16 @@
             <translation>The mouse operation could not be saved.</translation>
         </message>
         <message>
-            <source>The unmodified left single-click is reserved for selection.</source>
-            <translation>The unmodified left single-click is reserved for selection.</translation>
+            <source>The unmodified left single-click is reserved for selection</source>
+            <translation>The unmodified left single-click is reserved for selection</translation>
         </message>
         <message>
-            <source>This gesture is assigned to %1.</source>
-            <translation>This gesture is assigned to %1.</translation>
+            <source>This gesture is assigned to %1</source>
+            <translation>This gesture is assigned to %1</translation>
         </message>
         <message>
-            <source>Unmodified right clicks are reserved for Go back one step.</source>
-            <translation>Unmodified right clicks are reserved for Go back one step.</translation>
+            <source>Unmodified right clicks are reserved for Go back one step</source>
+            <translation>Unmodified right clicks are reserved for Go back one step</translation>
         </message>
     </context>
     <context>
@@ -1433,6 +1445,25 @@
         </message>
     </context>
     <context>
+        <name>RadialMenuEditor</name>
+        <message>
+            <source>Could not save the wheel layout</source>
+            <translation>Could not save the wheel layout</translation>
+        </message>
+        <message>
+            <source>Drag tools here to hide them from the wheel menu</source>
+            <translation>Drag tools here to hide them from the wheel menu</translation>
+        </message>
+        <message>
+            <source>Hidden wheel menu tools</source>
+            <translation>Hidden wheel menu tools</translation>
+        </message>
+        <message>
+            <source>Wheel menu preview</source>
+            <translation>Wheel menu preview</translation>
+        </message>
+    </context>
+    <context>
         <name>RecordingToolbarEditorSettingsWidget</name>
         <message>
             <source>Close recording</source>
@@ -1583,6 +1614,10 @@
         <message>
             <source>Hidden tools</source>
             <translation>Hidden tools</translation>
+        </message>
+        <message>
+            <source>Image editing</source>
+            <translation>Image editing</translation>
         </message>
         <message>
             <source>LaTeX formula recognition</source>
@@ -1795,8 +1830,8 @@
             <translation>Add a mask to highlight text recognition results</translation>
         </message>
         <message>
-            <source>Add edit with Snow Shot to the Windows context menu to pin a supported image or document file to the screen</source>
-            <translation>Add edit with Snow Shot to the Windows context menu to pin a supported image or document file to the screen</translation>
+            <source>Add screenshot region</source>
+            <translation>Add screenshot region</translation>
         </message>
         <message>
             <source>Adjust MP4 quality and file size</source>
@@ -1947,6 +1982,10 @@
             <translation>Application shortcuts</translation>
         </message>
         <message>
+            <source>Applies to</source>
+            <translation>Applies to</translation>
+        </message>
+        <message>
             <source>Applies to all three skins. Overlay fills each surface and crops the edges. Contain shows the whole image</source>
             <translation>Applies to all three skins. Overlay fills each surface and crops the edges. Contain shows the whole image</translation>
         </message>
@@ -1961,6 +2000,10 @@
         <message>
             <source>Applies when Copy current view copies an image</source>
             <translation>Applies when Copy current view copies an image</translation>
+        </message>
+        <message>
+            <source>Applies when Normal screenshot is selected</source>
+            <translation>Applies when Normal screenshot is selected</translation>
         </message>
         <message>
             <source>Apply to recognized text when editing or copying</source>
@@ -1981,6 +2024,10 @@
         <message>
             <source>Ask for confirmation when using the cancel screenshot shortcut</source>
             <translation>Ask for confirmation when using the cancel screenshot shortcut</translation>
+        </message>
+        <message>
+            <source>Audio quality</source>
+            <translation>Audio quality</translation>
         </message>
         <message>
             <source>Auto</source>
@@ -2057,10 +2104,6 @@
         <message>
             <source>Automatically disable when a focused fullscreen window exists</source>
             <translation>Automatically disable when a focused fullscreen window exists</translation>
-        </message>
-        <message>
-            <source>Automatically enable annotation mode in new pin to screen windows opened with edit with Snow Shot</source>
-            <translation>Automatically enable annotation mode in new pin to screen windows opened with edit with Snow Shot</translation>
         </message>
         <message>
             <source>Automatically exit screen recording after the recording is saved</source>
@@ -2143,6 +2186,10 @@
             <translation>Border color</translation>
         </message>
         <message>
+            <source>Border width</source>
+            <translation>Border width</translation>
+        </message>
+        <message>
             <source>Bottom center</source>
             <translation>Bottom center</translation>
         </message>
@@ -2153,10 +2200,6 @@
         <message>
             <source>Bottom right</source>
             <translation>Bottom right</translation>
-        </message>
-        <message>
-            <source>Bracket annotation</source>
-            <translation>Bracket annotation</translation>
         </message>
         <message>
             <source>Browse</source>
@@ -2171,12 +2214,12 @@
             <translation>Brush</translation>
         </message>
         <message>
-            <source>Brush filter</source>
-            <translation>Brush filter</translation>
-        </message>
-        <message>
             <source>Brush highlight</source>
             <translation>Brush highlight</translation>
+        </message>
+        <message>
+            <source>Brush mosaic</source>
+            <translation>Brush mosaic</translation>
         </message>
         <message>
             <source>Cancel</source>
@@ -2263,6 +2306,10 @@
             <translation>Child elements</translation>
         </message>
         <message>
+            <source>Choose actions that use their usual screenshot workflow</source>
+            <translation>Choose actions that use their usual screenshot workflow</translation>
+        </message>
+        <message>
             <source>Choose an image for Spring ScreenShot's custom tray menu. Native system menus keep their system appearance. Clear the path to remove this skin</source>
             <translation>Choose an image for Spring ScreenShot's custom tray menu. Native system menus keep their system appearance. Clear the path to remove this skin</translation>
         </message>
@@ -2305,6 +2352,10 @@
         <message>
             <source>Choose the OCR model version and size to balance recognition speed and accuracy</source>
             <translation>Choose the OCR model version and size to balance recognition speed and accuracy</translation>
+        </message>
+        <message>
+            <source>Choose the actions to show in File Explorer</source>
+            <translation>Choose the actions to show in File Explorer</translation>
         </message>
         <message>
             <source>Choose the bundled icon used in dark theme, or reuse the regular icon settings</source>
@@ -2395,6 +2446,10 @@
             <translation>Choose the translation service or AI model</translation>
         </message>
         <message>
+            <source>Choose tools for each wheel sector</source>
+            <translation>Choose tools for each wheel sector</translation>
+        </message>
+        <message>
             <source>Choose what happens automatically when text recognition completes</source>
             <translation>Choose what happens automatically when text recognition completes</translation>
         </message>
@@ -2419,6 +2474,10 @@
             <translation>Choose when recognized text can be selected on pinned screenshots</translation>
         </message>
         <message>
+            <source>Choose when to close the screenshot interface and run the action in the background</source>
+            <translation>Choose when to close the screenshot interface and run the action in the background</translation>
+        </message>
+        <message>
             <source>Choose when to play the shutter sound</source>
             <translation>Choose when to play the shutter sound</translation>
         </message>
@@ -2433,6 +2492,10 @@
         <message>
             <source>Choose whether to keep editable screenshot sessions, only final images, or no new history</source>
             <translation>Choose whether to keep editable screenshot sessions, only final images, or no new history</translation>
+        </message>
+        <message>
+            <source>Choose which file types show Snow Shot actions in File Explorer</source>
+            <translation>Choose which file types show Snow Shot actions in File Explorer</translation>
         </message>
         <message>
             <source>Choose which fullscreen windows trigger automatic disabling</source>
@@ -2487,6 +2550,10 @@
             <translation>Clipboard content</translation>
         </message>
         <message>
+            <source>Close</source>
+            <translation>Close</translation>
+        </message>
+        <message>
             <source>Close all windows</source>
             <translation>Close all windows</translation>
         </message>
@@ -2521,6 +2588,10 @@
         <message>
             <source>Color picker display mode</source>
             <translation>Color picker display mode</translation>
+        </message>
+        <message>
+            <source>Compress images</source>
+            <translation>Compress images</translation>
         </message>
         <message>
             <source>Compress selected images</source>
@@ -2915,10 +2986,6 @@
             <translation>Display the original image beside recognition and translation results</translation>
         </message>
         <message>
-            <source>Display translated text in the original image</source>
-            <translation>Display translated text in the original image</translation>
-        </message>
-        <message>
             <source>Distance annotation</source>
             <translation>Distance annotation</translation>
         </message>
@@ -2971,8 +3038,24 @@
             <translation>Draw four guide segments around the sampled center pixel</translation>
         </message>
         <message>
+            <source>Draw solid grid lines along the screenshot selection edges</source>
+            <translation>Draw solid grid lines along the screenshot selection edges</translation>
+        </message>
+        <message>
+            <source>Drop tools into wheel sectors to arrange them</source>
+            <translation>Drop tools into wheel sectors to arrange them</translation>
+        </message>
+        <message>
             <source>Duplicate latest region</source>
             <translation>Duplicate latest region</translation>
+        </message>
+        <message>
+            <source>Each group's main button shows the active tool's icon and tooltip. When the group has no active tool, it shows the first item in its popover.</source>
+            <translation>Each group's main button shows the active tool's icon and tooltip. When the group has no active tool, it shows the first item in its popover.</translation>
+        </message>
+        <message>
+            <source>Edit images</source>
+            <translation>Edit images</translation>
         </message>
         <message>
             <source>Edit selected images</source>
@@ -2983,20 +3066,8 @@
             <translation>Edit selection</translation>
         </message>
         <message>
-            <source>Edit with Snow Shot</source>
-            <translation>Edit with Snow Shot</translation>
-        </message>
-        <message>
-            <source>Edit with Snow Shot Mini</source>
-            <translation>Edit with Snow Shot Mini</translation>
-        </message>
-        <message>
             <source>Enable MCP integration</source>
             <translation>Enable MCP integration</translation>
-        </message>
-        <message>
-            <source>Enable annotation mode when opening for editing</source>
-            <translation>Enable annotation mode when opening for editing</translation>
         </message>
         <message>
             <source>Enable edit mode</source>
@@ -3043,6 +3114,10 @@
             <translation>Eraser</translation>
         </message>
         <message>
+            <source>Excluded actions</source>
+            <translation>Excluded actions</translation>
+        </message>
+        <message>
             <source>Execution order</source>
             <translation>Execution order</translation>
         </message>
@@ -3069,6 +3144,10 @@
         <message>
             <source>Export configuration</source>
             <translation>Export configuration</translation>
+        </message>
+        <message>
+            <source>Export encoding preset</source>
+            <translation>Export encoding preset</translation>
         </message>
         <message>
             <source>Export logs</source>
@@ -3109,10 +3188,6 @@
         <message>
             <source>Fill style</source>
             <translation>Fill style</translation>
-        </message>
-        <message>
-            <source>Filter</source>
-            <translation>Filter</translation>
         </message>
         <message>
             <source>Fix bottom-left corner</source>
@@ -3255,6 +3330,10 @@
             <translation>Group recognized text before translating</translation>
         </message>
         <message>
+            <source>Group two or more checked actions in a submenu in the classic File Explorer context menu</source>
+            <translation>Group two or more checked actions in a submenu in the classic File Explorer context menu</translation>
+        </message>
+        <message>
             <source>H.264</source>
             <translation>H.264</translation>
         </message>
@@ -3299,6 +3378,10 @@
             <translation>Hide other windows</translation>
         </message>
         <message>
+            <source>Hide the selection mask, area type hint, and shortcut hints when a silent action is known at the start</source>
+            <translation>Hide the selection mask, area type hint, and shortcut hints when a silent action is known at the start</translation>
+        </message>
+        <message>
             <source>Hide the toolbar near the left or right screen edge. Hover over the edge control to show it again</source>
             <translation>Hide the toolbar near the left or right screen edge. Hover over the edge control to show it again</translation>
         </message>
@@ -3315,6 +3398,10 @@
             <translation>High</translation>
         </message>
         <message>
+            <source>Highest</source>
+            <translation>Highest</translation>
+        </message>
+        <message>
             <source>Highlight</source>
             <translation>Highlight</translation>
         </message>
@@ -3329,6 +3416,10 @@
         <message>
             <source>Icon</source>
             <translation>Icon</translation>
+        </message>
+        <message>
+            <source>Ignore image processing on export</source>
+            <translation>Ignore image processing on export</translation>
         </message>
         <message>
             <source>Image and document files</source>
@@ -3363,6 +3454,10 @@
             <translation>Image format</translation>
         </message>
         <message>
+            <source>Image processing options</source>
+            <translation>Image processing options</translation>
+        </message>
+        <message>
             <source>Image quality</source>
             <translation>Image quality</translation>
         </message>
@@ -3371,8 +3466,20 @@
             <translation>Image recognition</translation>
         </message>
         <message>
+            <source>Image rendering</source>
+            <translation>Image rendering</translation>
+        </message>
+        <message>
+            <source>Image sampling for pinned content and scaled exports</source>
+            <translation>Image sampling for pinned content and scaled exports</translation>
+        </message>
+        <message>
             <source>Image save directory</source>
             <translation>Image save directory</translation>
+        </message>
+        <message>
+            <source>Image scaling effect</source>
+            <translation>Image scaling effect</translation>
         </message>
         <message>
             <source>Image size</source>
@@ -3499,10 +3606,6 @@
             <translation>Keep the Snow Shot save dialog open after saving to show the result</translation>
         </message>
         <message>
-            <source>Keep the first button of each toolbar group visible instead of the last used button</source>
-            <translation>Keep the first button of each toolbar group visible instead of the last used button</translation>
-        </message>
-        <message>
             <source>Keep the recognition process running to avoid startup delays. Uses memory while idle</source>
             <translation>Keep the recognition process running to avoid startup delays. Uses memory while idle</translation>
         </message>
@@ -3513,6 +3616,10 @@
         <message>
             <source>Keyboard shortcuts used within Spring ScreenShot tools</source>
             <translation>Keyboard shortcuts used within Spring ScreenShot tools</translation>
+        </message>
+        <message>
+            <source>Korean V5</source>
+            <translation>Korean V5</translation>
         </message>
         <message>
             <source>Landscape A4</source>
@@ -3695,12 +3802,20 @@
             <translation>Menu options</translation>
         </message>
         <message>
+            <source>Merge Windows context menu items</source>
+            <translation>Merge Windows context menu items</translation>
+        </message>
+        <message>
             <source>Microphone</source>
             <translation>Microphone</translation>
         </message>
         <message>
             <source>Middle mouse button action</source>
             <translation>Middle mouse button action</translation>
+        </message>
+        <message>
+            <source>Minimal mode</source>
+            <translation>Minimal mode</translation>
         </message>
         <message>
             <source>Minimum confidence required to switch to the secondary target language</source>
@@ -3723,12 +3838,20 @@
             <translation>Monitor center guide line color</translation>
         </message>
         <message>
+            <source>Mosaic</source>
+            <translation>Mosaic</translation>
+        </message>
+        <message>
             <source>Mouse actions for the current selection or smart selection preview</source>
             <translation>Mouse actions for the current selection or smart selection preview</translation>
         </message>
         <message>
             <source>Mouse combinations for screenshot actions</source>
             <translation>Mouse combinations for screenshot actions</translation>
+        </message>
+        <message>
+            <source>Mouse effects frame rate</source>
+            <translation>Mouse effects frame rate</translation>
         </message>
         <message>
             <source>Mouse gestures for screenshots and pinned windows</source>
@@ -3859,6 +3982,10 @@
             <translation>Only when displayed</translation>
         </message>
         <message>
+            <source>Opacity</source>
+            <translation>Opacity</translation>
+        </message>
+        <message>
             <source>Open a canvas on the current display or toggle click-through</source>
             <translation>Open a canvas on the current display or toggle click-through</translation>
         </message>
@@ -3907,8 +4034,16 @@
             <translation>Open the pin to screen management page in the main window</translation>
         </message>
         <message>
+            <source>Open the plain-text editor first when this setting is off</source>
+            <translation>Open the plain-text editor first when this setting is off</translation>
+        </message>
+        <message>
             <source>Open the screenshot history page in the main window</source>
             <translation>Open the screenshot history page in the main window</translation>
+        </message>
+        <message>
+            <source>Open the wheel menu at the pointer</source>
+            <translation>Open the wheel menu at the pointer</translation>
         </message>
         <message>
             <source>Optional. Record your microphone when microphone audio is enabled for recording</source>
@@ -3917,10 +4052,6 @@
         <message>
             <source>Original</source>
             <translation>Original</translation>
-        </message>
-        <message>
-            <source>Original image translation</source>
-            <translation>Original image translation</translation>
         </message>
         <message>
             <source>Other</source>
@@ -4027,6 +4158,10 @@
             <translation>Pin to screen (Scrolling screenshot)</translation>
         </message>
         <message>
+            <source>Pin to screen and annotate</source>
+            <translation>Pin to screen and annotate</translation>
+        </message>
+        <message>
             <source>Pin to screen management</source>
             <translation>Pin to screen management</translation>
         </message>
@@ -4101,6 +4236,10 @@
         <message>
             <source>Play saved GIF, APNG, and WebP recordings repeatedly</source>
             <translation>Play saved GIF, APNG, and WebP recordings repeatedly</translation>
+        </message>
+        <message>
+            <source>Play shutter sound on export</source>
+            <translation>Play shutter sound on export</translation>
         </message>
         <message>
             <source>Portrait A4</source>
@@ -4191,6 +4330,10 @@
             <translation>Rapidly drag a pinned window back and forth to show hidden pinned windows in the current group, or hide the other pinned windows when none are hidden</translation>
         </message>
         <message>
+            <source>Re-encode MP4 video to save space. For full SDR recordings, Maximum compression can try several bitrates to find a smaller file that preserves detail</source>
+            <translation>Re-encode MP4 video to save space. For full SDR recordings, Maximum compression can try several bitrates to find a smaller file that preserves detail</translation>
+        </message>
+        <message>
             <source>Real-time</source>
             <translation>Real-time</translation>
         </message>
@@ -4279,12 +4422,12 @@
             <translation>Recording toolbar</translation>
         </message>
         <message>
-            <source>Rectangle filter</source>
-            <translation>Rectangle filter</translation>
-        </message>
-        <message>
             <source>Rectangle highlight</source>
             <translation>Rectangle highlight</translation>
+        </message>
+        <message>
+            <source>Rectangle mosaic</source>
+            <translation>Rectangle mosaic</translation>
         </message>
         <message>
             <source>Redo</source>
@@ -4463,6 +4606,10 @@
             <translation>Run after uploading a screenshot</translation>
         </message>
         <message>
+            <source>Run screenshot actions in the background</source>
+            <translation>Run screenshot actions in the background</translation>
+        </message>
+        <message>
             <source>Runs after a successful manual cloud upload</source>
             <translation>Runs after a successful manual cloud upload</translation>
         </message>
@@ -4481,6 +4628,10 @@
         <message>
             <source>Runs when AirDrop confirms sharing</source>
             <translation>Runs when AirDrop confirms sharing</translation>
+        </message>
+        <message>
+            <source>Russian V5</source>
+            <translation>Russian V5</translation>
         </message>
         <message>
             <source>Save as file</source>
@@ -4503,8 +4654,8 @@
             <translation>Save locations, clipboard behavior, history and cleanup</translation>
         </message>
         <message>
-            <source>Save system audio and microphone audio as separate MP4 tracks for independent editing. Most players play one track at a time</source>
-            <translation>Save system audio and microphone audio as separate MP4 tracks for independent editing. Most players play one track at a time</translation>
+            <source>Save system audio and microphone audio as separate MP4 or M4A tracks for independent editing. Most players play one track at a time</source>
+            <translation>Save system audio and microphone audio as separate MP4 or M4A tracks for independent editing. Most players play one track at a time</translation>
         </message>
         <message>
             <source>Save the confirmed screenshot selection to a file</source>
@@ -4517,6 +4668,10 @@
         <message>
             <source>Saved screenshots</source>
             <translation>Saved screenshots</translation>
+        </message>
+        <message>
+            <source>Scale</source>
+            <translation>Scale</translation>
         </message>
         <message>
             <source>Scale down to 28.6% (350%)</source>
@@ -4691,6 +4846,10 @@
             <translation>Secondary target language</translation>
         </message>
         <message>
+            <source>Select actions</source>
+            <translation>Select actions</translation>
+        </message>
+        <message>
             <source>Select dark theme tray icon</source>
             <translation>Select dark theme tray icon</translation>
         </message>
@@ -4751,6 +4910,10 @@
             <translation>Selection center guide color</translation>
         </message>
         <message>
+            <source>Selection grid guide color</source>
+            <translation>Selection grid guide color</translation>
+        </message>
+        <message>
             <source>Selection mask color</source>
             <translation>Selection mask color</translation>
         </message>
@@ -4771,6 +4934,10 @@
             <translation>Set how much Ctrl+mouse wheel changes pinned window opacity</translation>
         </message>
         <message>
+            <source>Set how often mouse positions are sampled for effects such as trails. Sampling runs at least as fast as video</source>
+            <translation>Set how often mouse positions are sampled for effects such as trails. Sampling runs at least as fast as video</translation>
+        </message>
+        <message>
             <source>Set quality for image files saved outside the Spring ScreenShot dialog</source>
             <translation>Set quality for image files saved outside the Spring ScreenShot dialog</translation>
         </message>
@@ -4789,6 +4956,10 @@
         <message>
             <source>Set the border color of the screenshot selection</source>
             <translation>Set the border color of the screenshot selection</translation>
+        </message>
+        <message>
+            <source>Set the border width of pinned windows in logical pixels</source>
+            <translation>Set the border width of pinned windows in logical pixels</translation>
         </message>
         <message>
             <source>Set the color and opacity outside the screenshot selection</source>
@@ -4837,6 +5008,10 @@
         <message>
             <source>Set the shadow color of pinned screenshots while they have focus</source>
             <translation>Set the shadow color of pinned screenshots while they have focus</translation>
+        </message>
+        <message>
+            <source>Set the target bitrate for each MP4 or M4A audio track</source>
+            <translation>Set the target bitrate for each MP4 or M4A audio track</translation>
         </message>
         <message>
             <source>Set the zoom percentage levels used by the mouse wheel</source>
@@ -4889,6 +5064,14 @@
         <message>
             <source>Shared image export settings for screenshot and pin-to-screen windows</source>
             <translation>Shared image export settings for screenshot and pin-to-screen windows</translation>
+        </message>
+        <message>
+            <source>Sharp</source>
+            <translation>Sharp</translation>
+        </message>
+        <message>
+            <source>Sharp keeps pixel edges crisp when enlarging. Both modes smooth reductions</source>
+            <translation>Sharp keeps pixel edges crisp when enlarging. Both modes smooth reductions</translation>
         </message>
         <message>
             <source>Shortcut hint opacity</source>
@@ -5007,6 +5190,10 @@
             <translation>Show the floating toolbar on the desktop</translation>
         </message>
         <message>
+            <source>Show the recording format and audio source states in the recording region</source>
+            <translation>Show the recording format and audio source states in the recording region</translation>
+        </message>
+        <message>
             <source>Show the shadow on new pinned windows</source>
             <translation>Show the shadow on new pinned windows</translation>
         </message>
@@ -5015,12 +5202,12 @@
             <translation>Show the sub-toolbar for the edit selection tool</translation>
         </message>
         <message>
-            <source>Show the video format and microphone and system audio status in the center of the motion preview area</source>
-            <translation>Show the video format and microphone and system audio status in the center of the motion preview area</translation>
-        </message>
-        <message>
             <source>Show toolbar</source>
             <translation>Show toolbar</translation>
+        </message>
+        <message>
+            <source>Show translation on the original image by default</source>
+            <translation>Show translation on the original image by default</translation>
         </message>
         <message>
             <source>Show window buttons</source>
@@ -5029,6 +5216,10 @@
         <message>
             <source>Shutter sound notification</source>
             <translation>Shutter sound notification</translation>
+        </message>
+        <message>
+            <source>Silent execution</source>
+            <translation>Silent execution</translation>
         </message>
         <message>
             <source>Skin blur level</source>
@@ -5071,6 +5262,10 @@
             <translation>Smart selection</translation>
         </message>
         <message>
+            <source>Smooth</source>
+            <translation>Smooth</translation>
+        </message>
+        <message>
             <source>Soft</source>
             <translation>Soft</translation>
         </message>
@@ -5097,6 +5292,10 @@
         <message>
             <source>Speed first reduces computation on short text and may change recognition results</source>
             <translation>Speed first reduces computation on short text and may change recognition results</translation>
+        </message>
+        <message>
+            <source>Split images</source>
+            <translation>Split images</translation>
         </message>
         <message>
             <source>Split selected images</source>
@@ -5163,6 +5362,10 @@
             <translation>Startup &amp; updates</translation>
         </message>
         <message>
+            <source>Stitch images</source>
+            <translation>Stitch images</translation>
+        </message>
+        <message>
             <source>Stitch selected images</source>
             <translation>Stitch selected images</translation>
         </message>
@@ -5191,8 +5394,16 @@
             <translation>Stroke color presets</translation>
         </message>
         <message>
+            <source>Subtract screenshot region</source>
+            <translation>Subtract screenshot region</translation>
+        </message>
+        <message>
             <source>Switch window group</source>
             <translation>Switch window group</translation>
+        </message>
+        <message>
+            <source>Symbol annotation</source>
+            <translation>Symbol annotation</translation>
         </message>
         <message>
             <source>Sync tool colors</source>
@@ -5375,6 +5586,14 @@
             <translation>Top right</translation>
         </message>
         <message>
+            <source>Transform</source>
+            <translation>Transform</translation>
+        </message>
+        <message>
+            <source>Transform includes rotation and both flips</source>
+            <translation>Transform includes rotation and both flips</translation>
+        </message>
+        <message>
             <source>Translate selected text</source>
             <translation>Translate selected text</translation>
         </message>
@@ -5427,8 +5646,8 @@
             <translation>Tray</translation>
         </message>
         <message>
-            <source>Tray &amp; floating toolbar</source>
-            <translation>Tray &amp; floating toolbar</translation>
+            <source>Tray and Auxiliary Tools</source>
+            <translation>Tray and Auxiliary Tools</translation>
         </message>
         <message>
             <source>Tray appearance</source>
@@ -5599,6 +5818,18 @@
             <translation>WebP</translation>
         </message>
         <message>
+            <source>Wheel Menu</source>
+            <translation>Wheel Menu</translation>
+        </message>
+        <message>
+            <source>Wheel layout</source>
+            <translation>Wheel layout</translation>
+        </message>
+        <message>
+            <source>Wheel menu</source>
+            <translation>Wheel menu</translation>
+        </message>
+        <message>
             <source>When pinning duplicate content</source>
             <translation>When pinning duplicate content</translation>
         </message>
@@ -5639,8 +5870,20 @@
             <translation>Windows context menu</translation>
         </message>
         <message>
+            <source>Windows context menu options</source>
+            <translation>Windows context menu options</translation>
+        </message>
+        <message>
+            <source>Windows context menu scope</source>
+            <translation>Windows context menu scope</translation>
+        </message>
+        <message>
             <source>Zip archives (*.zip);;All files (*.*)</source>
             <translation>Zip archives (*.zip);;All files (*.*)</translation>
+        </message>
+        <message>
+            <source>fps</source>
+            <translation>fps</translation>
         </message>
         <message>
             <source>px</source>
@@ -5768,6 +6011,10 @@
     <context>
         <name>ShellContextMenuRegistration</name>
         <message>
+            <source>Compress images</source>
+            <translation>Compress images</translation>
+        </message>
+        <message>
             <source>Could not access the Windows context menu registry. Windows error %1</source>
             <translation>Could not access the Windows context menu registry. Windows error %1</translation>
         </message>
@@ -5784,12 +6031,24 @@
             <translation>Could not save the Windows context menu preference</translation>
         </message>
         <message>
-            <source>Edit with Snow Shot</source>
-            <translation>Edit with Snow Shot</translation>
+            <source>Edit images</source>
+            <translation>Edit images</translation>
         </message>
         <message>
-            <source>Edit with Snow Shot Mini</source>
-            <translation>Edit with Snow Shot Mini</translation>
+            <source>Pin to screen</source>
+            <translation>Pin to screen</translation>
+        </message>
+        <message>
+            <source>Pin to screen and annotate</source>
+            <translation>Pin to screen and annotate</translation>
+        </message>
+        <message>
+            <source>Split images</source>
+            <translation>Split images</translation>
+        </message>
+        <message>
+            <source>Stitch images</source>
+            <translation>Stitch images</translation>
         </message>
         <message>
             <source>The Windows context menu entry is owned by another application</source>
@@ -5798,10 +6057,6 @@
         <message>
             <source>The Windows context menu is only supported on Windows</source>
             <translation>The Windows context menu is only supported on Windows</translation>
-        </message>
-        <message>
-            <source>The context menu access key must be one letter (A–Z) or digit (0–9)</source>
-            <translation>The context menu access key must be one letter (A–Z) or digit (0–9)</translation>
         </message>
     </context>
     <context>
@@ -5817,6 +6072,10 @@
         <message>
             <source>Already used by another application or action</source>
             <translation>Already used by another application or action</translation>
+        </message>
+        <message>
+            <source>Assigned to %1</source>
+            <translation>Assigned to %1</translation>
         </message>
         <message>
             <source>Cancel</source>
@@ -6482,8 +6741,12 @@ Unavailable: %2</translation>
             <translation>Some custom API configurations are invalid and were ignored</translation>
         </message>
         <message>
-            <source>The mouse operation is already assigned.</source>
-            <translation>The mouse operation is already assigned.</translation>
+            <source>The mouse operation is already assigned</source>
+            <translation>The mouse operation is already assigned</translation>
+        </message>
+        <message>
+            <source>This context menu shortcut is already assigned</source>
+            <translation>This context menu shortcut is already assigned</translation>
         </message>
     </context>
 </TS>

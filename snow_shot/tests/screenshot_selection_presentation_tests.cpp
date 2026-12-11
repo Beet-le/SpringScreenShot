@@ -3,14 +3,20 @@
 #include "snow_shot/presentation/screenshotpresentationframescheduler.h"
 #include "snow_shot/presentation/screenshotoverlayinputhandler.h"
 #include "snow_shot/presentation/screenshotselectionlimits.h"
+#include "widgets/button.h"
+#include "widgets/color_picker.h"
+#include "widgets/popover.h"
+#include "widgets/select.h"
 
 #include <QPainter>
 #include <QClipboard>
 #include <QMouseEvent>
 #include <QLabel>
+#include <QListView>
 #include <QEventLoop>
 #include <QPointer>
 #include <QTimer>
+#include <QWindow>
 
 #include <cmath>
 #include <cstdlib>
@@ -236,6 +242,138 @@ void adaptiveGuidesUseTheActiveMonitorAtMixedDpi() {
     require(containsGuideColor(gapGuides, Qt::blue) && !containsGuideColor(gapGuides, Qt::yellow),
             "a selection centered in a monitor gap must keep the configured color");
     fixture.coordinator.clearGuideLines(fixture.displays);
+    fixture.displays.removeDisplayAt(1);
+}
+
+void requireGridAtSelectionEdges(ScreenshotOverlayWindow& overlay, const QRectF& bounds,
+                                 const QColor& color) {
+    const QImage image = overlayDecorationImage(overlay);
+    const QRectF view = overlay.canvas()->canvasToViewTransform().mapRect(bounds);
+    require(image.pixelColor(qFloor(view.left()), 0) == color &&
+                image.pixelColor(qFloor(view.right()), 0) == color &&
+                image.pixelColor(0, qFloor(view.top())) == color &&
+                image.pixelColor(0, qFloor(view.bottom())) == color,
+            "the grid must span the four edges of the displayed selection");
+}
+
+void selectionGridGuideFollowsPreviewAndConfirmedRegionBounds() {
+    Fixture fixture(QSize(400, 300));
+    const QColor gridColor(255, 0, 255, 127);
+    auto& display = fixture.displays.displayAt(0);
+    display.image.fill(Qt::magenta);
+    fixture.coordinator.applyDisplayModels(fixture.displays);
+    fixture.preferences.selectionMaskColor = Qt::transparent;
+    fixture.preferences.cursorGuideLineColor = Qt::transparent;
+    fixture.preferences.monitorCenterGuideLineColor = Qt::transparent;
+    fixture.preferences.selectionCenterGuideLineColor = Qt::cyan;
+    fixture.services->setUiPreferences(fixture.preferences);
+    fixture.enableGuides();
+    require(!containsGuideColor(decorationImage(fixture), gridColor),
+            "a transparent default must hide the grid even with session guides enabled");
+
+    fixture.preferences.selectionGridGuideLineColor = gridColor;
+    fixture.services->setUiPreferences(fixture.preferences);
+    fixture.flushFrame();
+    const QRectF initial = fixture.displayedSelection();
+    requireGridAtSelectionEdges(fixture.overlay, initial, gridColor);
+
+    const QRectF target = initial.translated(110.0, 75.0);
+    fixture.requestSelection(target);
+    fixture.flushFrame();
+    fixture.advanceClock(17);
+    fixture.flushFrame();
+    const QRectF preview = fixture.displayedSelection();
+    require(preview != initial && preview != target, "the grid test requires an animated preview");
+    requireGridAtSelectionEdges(fixture.overlay, preview, gridColor);
+    const QImage adaptive = decorationImage(fixture);
+    fixture.preferences.adaptiveGuideColors = false;
+    fixture.services->setUiPreferences(fixture.preferences);
+    fixture.flushFrame();
+    require(decorationImage(fixture) == adaptive,
+            "adaptive guide colors must preserve the grid color and opacity");
+
+    fixture.interaction.confirmSelection();
+    fixture.selection.setSelectionRect(QRect(48, 45, 31, 27));
+    fixture.selection.beginRegionOperation(ScreenshotSelectionModel::RegionOperation::Add);
+    fixture.selection.setSelectionRect(QRect(249, 174, 55, 41));
+    fixture.selection.commitRegionOperation();
+    fixture.services->updateOverlayState();
+    fixture.flushFrame();
+    requireGridAtSelectionEdges(fixture.overlay, QRectF(48, 45, 256, 170), gridColor);
+    const QImage compound = decorationImage(fixture);
+    require(compound.pixelColor(79, 0).alpha() == 0 && compound.pixelColor(249, 0).alpha() == 0,
+            "interior region edges must not add extra grid lines");
+
+    fixture.services->setGuideLinesVisible(false);
+    fixture.flushFrame();
+    require(!containsGuideColor(decorationImage(fixture), gridColor),
+            "turning off session guides must erase a stationary grid");
+    fixture.enableGuides();
+    requireGridAtSelectionEdges(fixture.overlay, QRectF(48, 45, 256, 170), gridColor);
+    fixture.requestSelection(QRectF());
+    fixture.flushFrame();
+    require(!containsGuideColor(decorationImage(fixture), gridColor),
+            "clearing the selection must erase the grid");
+}
+
+void selectionGridGuideBelongsToTheAssignedMonitor() {
+    Fixture fixture(QSize(400, 300), false);
+    fixture.displays.startup->resumeLiveInput();
+    const auto& firstDisplay = fixture.displays.displayAt(0);
+    ScreenshotOverlayWindow other(fixture.events, new SnowCanvasWidget(fixture.canvasRuntime));
+    CapturedDisplayModel otherDisplay;
+    otherDisplay.stableId = QStringLiteral("grid-monitor");
+    otherDisplay.logicalRect = QRect(firstDisplay.logicalRect.right() + 1, 0, 240, 200);
+    otherDisplay.physicalRect = QRect(firstDisplay.physicalRect.right() + 1, 0, 480, 400);
+    otherDisplay.logicalToPhysicalScale = 2.0;
+    otherDisplay.geometryResolved = true;
+    otherDisplay.active = true;
+    otherDisplay.image = QImage(480, 400, QImage::Format_RGBA8888);
+    otherDisplay.image.fill(Qt::black);
+    fixture.displays.appendDisplay(std::move(otherDisplay), &other);
+    fixture.geometry.rebuild(fixture.displays);
+    fixture.coordinator.applyDisplayModels(fixture.displays);
+    other.show();
+    Fixture::processEvents();
+
+    const QColor gridColor = Qt::magenta;
+    fixture.preferences.selectionGridGuideLineColor = gridColor;
+    fixture.preferences.selectionCenterGuideLineColor = Qt::transparent;
+    fixture.preferences.monitorCenterGuideLineColor = Qt::transparent;
+    fixture.preferences.cursorGuideLineColor = Qt::red;
+    fixture.preferences.adaptiveGuideColors = false;
+    fixture.services->setUiPreferences(fixture.preferences);
+    fixture.requestPointer(QPointF(10, 10));
+    fixture.enableGuides();
+    require(containsGuideColor(decorationImage(fixture), gridColor) &&
+                !containsGuideColor(overlayDecorationImage(other), gridColor),
+            "the first selection must paint its grid only on the first monitor");
+
+    fixture.services->updatePointerPresentation(&other, QPointF(20, 20));
+    fixture.flushFrame();
+    require(containsGuideColor(decorationImage(fixture), gridColor) &&
+                !containsGuideColor(overlayDecorationImage(other), gridColor),
+            "moving the pointer to another monitor must leave the selection grid in place");
+
+    fixture.requestPointer(QPointF(10, 10));
+    const auto& first = fixture.displays.displayAt(0).canvasRect;
+    const auto& second = fixture.displays.displayAt(1).canvasRect;
+    const QRectF spanning(QPointF(first.right() - 30, second.top() + 60),
+                          QPointF(second.left() + 140, second.top() + 156));
+    fixture.requestSelection(spanning);
+    fixture.flushFrame();
+    const QImage assigned = overlayDecorationImage(other);
+    const QRectF view = other.canvas()->canvasToViewTransform().mapRect(spanning);
+    require(!containsGuideColor(decorationImage(fixture), gridColor) &&
+                assigned.pixelColor(0, qFloor(view.top())) == gridColor &&
+                assigned.pixelColor(assigned.width() - 1, qFloor(view.bottom())) == gridColor &&
+                assigned.pixelColor(qFloor(view.right()), 0) == gridColor &&
+                assigned.pixelColor(0, 0) != gridColor,
+            "the assigned monitor must clip the spanning grid and clear the old owner's grid");
+
+    fixture.services->resetPresentation();
+    require(!containsGuideColor(overlayDecorationImage(other), gridColor),
+            "resetting capture presentation must clear the selection grid");
     fixture.displays.removeDisplayAt(1);
 }
 
@@ -1233,6 +1371,59 @@ void qtDeadlineFramesMergeAnimationGuidesAndMagnifierBursts() {
             "the merged Qt deadline scheduler must become idle when animation and input finish");
 }
 
+void minimalModeHidesMaskAndHintsForOneCapture() {
+    Fixture fixture(QSize(1200, 800), false);
+    fixture.displays.startup->resumeLiveInput();
+    // Keep the selection and pointer clear of the top-center and bottom-left hint widgets.
+    const QRectF selection(fixture.geometry.canvasBounds().center(), QSizeF(24, 24));
+    const QPointF pointer(fixture.overlay.width() - 12, fixture.overlay.height() / 2);
+    const auto presentSession = [&](bool minimalMode) {
+        fixture.displays.minimalMode = minimalMode;
+        fixture.displays.startup->sessionId = ++fixture.captureState.sessionId;
+        fixture.interaction.enterOverlayVisible(true);
+        fixture.requestSelection(selection);
+        fixture.requestPointer(pointer);
+        fixture.flushFrame();
+    };
+    presentSession(false);
+    auto* areaHint = fixture.overlay.findChild<QWidget*>(
+        QStringLiteral("screenshotRegionTypeControl"), Qt::FindDirectChildrenOnly);
+    auto* shortcuts =
+        fixture.overlay.findChild<QWidget*>(QStringLiteral("screenshotShortcutHints"));
+    auto* renderer = fixture.overlay.screenshotRendererForTesting();
+    require(renderer->maskVisible(), "ordinary preselection displays the mask");
+    require(areaHint && areaHint->isVisible(), "ordinary preselection displays the area type hint");
+    require(shortcuts && shortcuts->isVisible(), "ordinary preselection displays shortcut hints");
+
+    presentSession(true);
+    require(!renderer->maskVisible() && !areaHint->isVisible() && !shortcuts->isVisible() &&
+                fixture.displayedSelection() == selection,
+            "minimal preselection hides all three decorations and still presents the selection");
+    fixture.interaction.setMoveTool(true, true);
+    const QRectF moved = selection.translated(20, 60);
+    fixture.requestSelection(moved);
+    fixture.flushFrame();
+    fixture.requestPointer(pointer + QPointF(-30, 40));
+    fixture.flushFrame();
+    require(!renderer->maskVisible() && !areaHint->isVisible() && !shortcuts->isVisible() &&
+                fixture.displayedSelection() == moved,
+            "moving the selection or the pointer keeps minimal mode active");
+
+    fixture.interaction.enterOverlayVisible(true);
+    fixture.requestSelection(selection);
+    fixture.requestPointer(pointer);
+    fixture.flushFrame();
+    fixture.displays.minimalMode = false;
+    fixture.services->updateOverlayState();
+    fixture.flushFrame();
+    require(renderer->maskVisible() && areaHint->isVisible() && shortcuts->isVisible(),
+            "returning to regular presentation restores the same capture's decorations");
+
+    presentSession(false);
+    require(renderer->maskVisible() && areaHint->isVisible() && shortcuts->isVisible(),
+            "the next ordinary capture restores the mask and both hints on the reused overlay");
+}
+
 void pointerOnlyHintVisibilityUsesTheLatestPresentedSelection() {
     Fixture fixture(QSize(1200, 800), false);
     fixture.displays.startup->resumeLiveInput();
@@ -1509,6 +1700,35 @@ void externalSelectionInitializationCommitsTheCompleteHiddenStateOnce() {
                 fixture.paintObserver.canvasPaints == 0,
             "the committed hidden state must leave no duplicate presentation at the next frame");
     }
+}
+
+void externalMovementIsSampledAndPresentedAtOneDeadline() {
+    Fixture fixture(QSize(1200, 800), false);
+    fixture.displays.startup->resumeLiveInput();
+    fixture.interaction.returnToSelectionMode(false);
+    ScreenshotOverlayInputHandler input(
+        {fixture.captureState, fixture.interaction, fixture.selection, fixture.intelligentSelection,
+         fixture.geometry, fixture.displays, pickerInputActions(fixture)});
+    input.setExternalDragActive(true);
+    input.beginExternalSelectionDrag({10, 10}, {20, 20});
+    int samples = 0;
+    QPointF latest(30, 30);
+    fixture.onSampleExternalDrag = [&] {
+        ++samples;
+        input.updateExternalSelectionDrag(latest);
+    };
+    fixture.services->requestExternalDragFrame(fixture.overlay.screen());
+    latest = {80, 60};
+    require(samples == 0, "motion should stay buffered until the presentation frame");
+    fixture.flushFrame();
+    require(samples == 1 && fixture.displayedSelection() == QRectF(10, 10, 71, 51),
+            "one frame must both sample the newest endpoint and display its geometry");
+    fixture.flushFrame();
+    require(samples == 1, "a stationary external pointer must not resample");
+    fixture.services->requestExternalDragFrame(fixture.overlay.screen());
+    fixture.services->resetPresentation();
+    fixture.flushFrame();
+    require(samples == 1, "a retired capture must discard its pending sample");
 }
 
 void batchedExternalSelectionPreservesPointerGeometryAndEmptyGestures() {
@@ -2167,6 +2387,129 @@ void destroyedPickerOwnersAndPopupEntryCancelPendingInput() {
                 fixture.coordinator.colorPicker()->isHidden(),
             "screenshot UI entry must cancel queued samples even while the picker is hidden");
 }
+
+void terminalOverlayHideReusesMoveControls() {
+    Fixture fixture;
+    fixture.coordinator.showToolbar();
+    auto* toolbar = fixture.coordinator.toolbar();
+    toolbar->setActiveTool(ScreenshotToolPalette::Tool::Move);
+    const auto name = QStringLiteral("screenshotMoveActionControls");
+    const QPointer<QWidget> moveRow = toolbar->findChild<QWidget*>(name);
+    require(moveRow && moveRow->isVisible(), "the Move options must be visible before capture end");
+
+    fixture.coordinator.hideOverlayWindows(fixture.displays);
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    require(!toolbar->isVisible() && moveRow && toolbar->findChild<QWidget*>(name) == moveRow,
+            "resetting the hidden toolbar must reuse the existing Move row");
+}
+
+void terminalOverlayHideReleasesCapturePopupResources() {
+    Fixture fixture;
+    fixture.coordinator.showToolbar();
+    auto* toolbar = fixture.coordinator.toolbar();
+    auto* selectionToolbar = fixture.coordinator.selectionToolbar();
+    auto* palette = toolbar->palette();
+    toolbar->setToolbarLayout(
+        {{{QStringLiteral("arrow"), QStringLiteral("line")}, {QStringLiteral("watermark")}}, {}});
+    auto* trigger =
+        palette->findChild<adqt::widgets::AdButton*>(QStringLiteral("screenshotArrowLineButton"));
+    require(trigger != nullptr, "the session fixture must have a drawing group");
+    auto* group = trigger->findChild<adqt::widgets::AdPopover*>();
+    require(group && !group->contentWidget() && !group->surfaceWidget(),
+            "a fresh group must begin without popup resources");
+    group->show();
+    QPointer<QWidget> groupSurface = group->surfaceWidget();
+    QPointer<QWindow> groupNative = groupSurface ? groupSurface->windowHandle() : nullptr;
+    require(groupSurface && groupSurface->isVisible() && groupNative,
+            "the group must create a native popup");
+    group->hide();
+
+    auto* select = selectionToolbar->findChild<adqt::widgets::AdSelect*>(
+        QStringLiteral("screenshotSelectionAspectRatioSelect"));
+    fixture.coordinator.setSelectionToolbarHidden(false);
+    selectionToolbar->setSelectionEditCapabilities(true, true);
+    selectionToolbar->setSelectionState(fixture.selection.pixelSelection(), false, 0, 0);
+    fixture.coordinator.showSelectionToolbar();
+    QList<QPointer<QWidget>> effectPopupWidgets;
+    for (auto* label : selectionToolbar->findChildren<QLabel*>()) {
+        if (label->accessibleName() != QStringLiteral("Corner radius") &&
+            label->accessibleName() != QStringLiteral("Shadow width"))
+            continue;
+        const QPoint center = label->rect().center();
+        QMouseEvent press(QEvent::MouseButtonPress, center, label->mapToGlobal(center),
+                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(label, &press);
+        auto* popup = label->findChild<adqt::widgets::AdPopover*>();
+        require(popup && popup->isVisible() && popup->contentWidget() && popup->surfaceWidget(),
+                "the selection effect must open its slider");
+        effectPopupWidgets << popup->contentWidget() << popup->surfaceWidget();
+    }
+    require(effectPopupWidgets.size() == 4, "both selection effect sliders must be exercised");
+    select->showPopup();
+    QPointer<QListView> ratioView = select->view();
+    require(select->popupVisible() && ratioView->isVisible(),
+            "the selection toolbar must open its aspect-ratio popup");
+
+    toolbar->setActiveTool(ScreenshotToolPalette::Tool::Watermark);
+    auto* picker = palette->findChild<adqt::widgets::AdColorPicker*>(
+        QStringLiteral("screenshotWatermarkColorPicker"));
+    require(picker != nullptr, "the session fixture must expose the watermark picker");
+    QPointer<adqt::widgets::AdColorPicker> retiredPicker(picker);
+    const auto originalColor = picker->value();
+    int completions = 0;
+    int effectPreviews = 0;
+    auto* canvas = fixture.overlay.canvas();
+    QObject::connect(palette, &ScreenshotToolPalette::watermarkPreviewChanged, canvas,
+                     &SnowCanvasWidget::previewCanvasWatermarkConfig);
+    QObject::connect(canvas, &SnowCanvasWidget::watermarkPreviewApplied, &fixture.overlay,
+                     [&effectPreviews] { ++effectPreviews; });
+    QObject::connect(picker, &adqt::widgets::AdColorPicker::editingFinished, &fixture.overlay,
+                     [&](const adqt::widgets::AdColorValue&) { ++completions; });
+    picker->setPopupVisible(true);
+    picker->commitValue(adqt::widgets::AdColorValue::solid(Qt::magenta));
+    picker->commitValue(adqt::widgets::AdColorValue::solid(Qt::cyan));
+    auto* colorPopup = picker->findChild<adqt::widgets::AdPopover*>();
+    QPointer<QWidget> colorSurface = colorPopup ? colorPopup->surfaceWidget() : nullptr;
+    require(picker->popupVisible() && colorSurface && colorSurface->isVisible() &&
+                picker->value() != originalColor && completions == 0,
+            "the open picker must be holding a preview pending popup completion");
+
+    require(effectPreviews == 1, "the second effect preview must be waiting for the next frame");
+
+    fixture.coordinator.hideOverlayWindowsImmediately(fixture.displays);
+    require(!toolbar->isVisible() && !select->popupVisible() && !picker->popupVisible() &&
+                !group->surfaceWidget() && completions == 0 && picker->value() == originalColor,
+            "terminal hide must retire popup surfaces and restore the committed watermark color");
+    for (int pass = 0; pass < 3; ++pass) {
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    }
+    require(!ratioView && !groupSurface && !groupNative && !colorSurface && !retiredPicker &&
+                completions == 0,
+            "popup content, containers, and native handles must be released before export ends");
+    for (const auto& widget : effectPopupWidgets) {
+        require(!widget, "ending the capture must destroy each selection slider and its window");
+    }
+    QEventLoop frameLoop;
+    QTimer::singleShot(40, &frameLoop, &QEventLoop::quit);
+    frameLoop.exec();
+    require(effectPreviews == 1 &&
+                canvas->canvasWatermarkConfig().color == originalColor.solidColor,
+            "capture teardown must discard queued effect previews without changing settings");
+
+    fixture.coordinator.showOverlayWindows(fixture.displays,
+                                           ScreenshotOverlayShowMode::CapturedImage);
+    fixture.coordinator.showToolbar();
+    toolbar->setActiveTool(ScreenshotToolPalette::Tool::Watermark);
+    auto* freshPicker = palette->findChild<adqt::widgets::AdColorPicker*>(
+        QStringLiteral("screenshotWatermarkColorPicker"));
+    require(fixture.coordinator.toolbar() == toolbar && group->sourceWidget() == trigger &&
+                !group->surfaceWidget() && freshPicker && freshPicker->value() == originalColor,
+            "reusing the toolbar must restore lazy popups and the committed picker value");
+    group->show();
+    require(group->isVisible() && group->surfaceWidget() && group->contentWidget(),
+            "the group must recreate its surface and content when it first opens again");
+}
+
 void deferredToolbarRaiseEndsWithItsPresenter() {
     Fixture fixture;
     fixture.coordinator.showToolbar();
@@ -2233,6 +2576,11 @@ int main(int argc, char* argv[]) {
     QApplication application(argc, argv);
     application.setQuitOnLastWindowClosed(false);
     selection_presentation_test::IsolatedStorage storage;
+    if (application.arguments().contains(QStringLiteral("--capture-popup-cleanup-only"))) {
+        terminalOverlayHideReusesMoveControls();
+        terminalOverlayHideReleasesCapturePopupResources();
+        return 0;
+    }
     if (application.arguments().contains(QStringLiteral("--picker-drag-only"))) {
         selectionDragsKeepTheColorPickerOpaque();
         return 0;
@@ -2241,6 +2589,8 @@ int main(int argc, char* argv[]) {
         adaptiveGuideColorsUseTheirOwnCapturePixels();
         cursorGuideUsesTheMagnifierResizeAnchor();
         adaptiveGuidesUseTheActiveMonitorAtMixedDpi();
+        selectionGridGuideFollowsPreviewAndConfirmedRegionBounds();
+        selectionGridGuideBelongsToTheAssignedMonitor();
         return 0;
     }
     if (application.arguments().contains(QStringLiteral("--toolbar-presenter-lifetime-only"))) {
@@ -2278,6 +2628,7 @@ int main(int argc, char* argv[]) {
     pointerBurstsDoNotPublishSemanticChanges();
     pointerUpdatesWithHiddenGuidesRemainAvailableForLaterPresentation();
     qtDeadlineFramesMergeAnimationGuidesAndMagnifierBursts();
+    minimalModeHidesMaskAndHintsForOneCapture();
     pointerOnlyHintVisibilityUsesTheLatestPresentedSelection();
     displayMovementRecomputesTheAnchoredPointerLocalPosition();
     layoutGenerationChangesRefreshTheAnchoredPointer();
@@ -2288,6 +2639,7 @@ int main(int argc, char* argv[]) {
     queuedPickerInputSurvivesSelectionConfirmation();
     queuedPickerHoverYieldsToSelectionDrag();
     externalSelectionInitializationCommitsTheCompleteHiddenStateOnce();
+    externalMovementIsSampledAndPresentedAtOneDeadline();
     batchedExternalSelectionPreservesPointerGeometryAndEmptyGestures();
     batchedExternalSelectionPreservesContinuedDraggingAndHeldShortcuts();
     batchedExternalSelectionConsumesSpaceHeldBeforeInitialization();

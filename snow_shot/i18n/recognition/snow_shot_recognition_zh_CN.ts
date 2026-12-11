@@ -128,6 +128,10 @@
             <source>Unable to read the selected screenshot</source>
             <translation>无法读取所选屏幕截图</translation>
         </message>
+        <message>
+            <source>Update Snow Shot to use this text recognition model</source>
+            <translation>请更新 Snow Shot 以使用此文字识别模型</translation>
+        </message>
     </context>
     <context>
         <name>ScreenshotRecognitionSessionController</name>
@@ -150,6 +154,10 @@
         <message>
             <source>Converting to Markdown</source>
             <translation>正在转换为 Markdown</translation>
+        </message>
+        <message>
+            <source>Could not save the text recognition model</source>
+            <translation>无法保存文字识别模型</translation>
         </message>
         <message>
             <source>Document recognition service is unavailable</source>
@@ -194,6 +202,10 @@
         <message>
             <source>Preparing text recognition components (%1%)</source>
             <translation>正在准备文本识别组件（%1%）</translation>
+        </message>
+        <message>
+            <source>Preparing text to copy…</source>
+            <translation>正在准备要复制的文本…</translation>
         </message>
         <message>
             <source>Recognition service changed. Retry to use the updated settings</source>
@@ -395,6 +407,10 @@
         <message>
             <source>Copy</source>
             <translation>复制</translation>
+        </message>
+        <message>
+            <source>Copy selected cells</source>
+            <translation>复制选中的单元格</translation>
         </message>
         <message>
             <source>Cut</source>

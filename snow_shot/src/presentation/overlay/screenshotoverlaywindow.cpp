@@ -47,6 +47,34 @@ constexpr qsizetype kBackingStorePreparationSliceBytes = 1024 * 1024;
 // A conservative stride also covers platforms with larger (for example, 16 KiB) pages.
 constexpr qsizetype kBackingStorePreparationPageBytes = 4096;
 
+int scrollingThumbnailMaximumExtent(ScreenshotScrollingRecognitionMode mode, const QRect& bounds,
+                                    const QRect& anchor) {
+    if (mode == ScreenshotScrollingRecognitionMode::Horizontal)
+        return std::max(1, bounds.width() - 2 * kScrollingThumbnailMargin);
+    return std::max(1, std::min(anchor.height(), bounds.height() - 2 * kScrollingThumbnailMargin));
+}
+
+QPoint scrollingThumbnailPosition(ScreenshotScrollingRecognitionMode mode, const QRect& bounds,
+                                  const QRect& anchor, QSize size) {
+    const int maximumX = std::max(kScrollingThumbnailMargin,
+                                  bounds.width() - size.width() - kScrollingThumbnailMargin);
+    const int maximumY = std::max(kScrollingThumbnailMargin,
+                                  bounds.height() - size.height() - kScrollingThumbnailMargin);
+    if (mode == ScreenshotScrollingRecognitionMode::Horizontal) {
+        const int above = anchor.top() - kScrollingThumbnailGap - size.height();
+        const int below = anchor.bottom() + 1 + kScrollingThumbnailGap;
+        const int y = above >= kScrollingThumbnailMargin ? above : below;
+        return {std::clamp(anchor.x(), kScrollingThumbnailMargin, maximumX),
+                std::clamp(y, kScrollingThumbnailMargin, maximumY)};
+    }
+
+    const int right = anchor.x() + anchor.width() + kScrollingThumbnailGap;
+    const int left = anchor.x() - kScrollingThumbnailGap - size.width();
+    const int x = right <= maximumX ? right : left;
+    return {std::clamp(x, kScrollingThumbnailMargin, maximumX),
+            std::clamp(anchor.y(), bounds.top(), maximumY)};
+}
+
 QEvent::Type backingStorePreparationEventType() {
     static const auto type = static_cast<QEvent::Type>(QEvent::registerEventType());
     return type;
@@ -206,6 +234,12 @@ void ScreenshotOverlayWindow::setScreenshotGuideLines(const QPointF& cursorPosit
 void ScreenshotOverlayWindow::setSelectionCenterGuideLineColor(const QColor& color) {
     if (m_screenshotRenderer != nullptr) {
         m_screenshotRenderer->setSelectionCenterGuideLineColor(color);
+    }
+}
+
+void ScreenshotOverlayWindow::setSelectionGridGuide(const QRectF& bounds, const QColor& color) {
+    if (m_screenshotRenderer != nullptr) {
+        m_screenshotRenderer->setSelectionGridGuide(bounds, color);
     }
 }
 
@@ -432,6 +466,18 @@ void ScreenshotOverlayWindow::setScrollingCaptureMode(bool enabled) {
     }
 }
 
+QRect ScreenshotOverlayWindow::initialScrollingThumbnailGeometry(
+    const QRect& localSelection, ScreenshotScrollingRecognitionMode mode,
+    const QSize& viewportSize) const {
+    const QRect display = captureGeometry();
+    const QRect bounds(QPoint(), display.size());
+    const QRect anchor = localSelection.normalized();
+    const int maximumExtent = scrollingThumbnailMaximumExtent(mode, bounds, anchor);
+    const QSize size =
+        ScreenshotScrollingThumbnailWidget::initialSize(mode, viewportSize, maximumExtent);
+    return {scrollingThumbnailPosition(mode, bounds, anchor, size) + display.topLeft(), size};
+}
+
 void ScreenshotOverlayWindow::beginScrollingThumbnail(const QRect& localSelection,
                                                       ScreenshotScrollingRecognitionMode mode,
                                                       const QSize& captureViewportSize) {
@@ -448,6 +494,8 @@ void ScreenshotOverlayWindow::beginScrollingThumbnail(const QRect& localSelectio
         m_scrollingThumbnail->hide();
         connect(m_scrollingThumbnail, &ScreenshotScrollingThumbnailWidget::hoverSourceRectChanged,
                 this, &ScreenshotOverlayWindow::scrollingThumbnailHoverChanged);
+        connect(m_scrollingThumbnail, &ScreenshotScrollingThumbnailWidget::trimBoundaryMoved, this,
+                &ScreenshotOverlayWindow::scrollingThumbnailTrimBoundaryMoved);
     }
 
     m_scrollingThumbnailAnchor = localSelection.normalized();
@@ -459,17 +507,15 @@ void ScreenshotOverlayWindow::beginScrollingThumbnail(const QRect& localSelectio
     layoutScrollingThumbnail();
 }
 
-void ScreenshotOverlayWindow::updateScrollingThumbnail(const QImage& previewImage,
-                                                       const QSize& sourceSize,
-                                                       ScreenshotScrollingStitchChange change,
-                                                       int addedRows, bool replacePreview,
-                                                       int replacedPreviewRows) {
+void ScreenshotOverlayWindow::updateScrollingThumbnail(
+    const QImage& previewImage, const QSize& sourceSize, ScreenshotScrollingStitchChange change,
+    ScreenshotScrollingTrimRange trim, bool replacePreview, int replacedPreviewRows) {
     if (m_scrollingThumbnail == nullptr) {
         return;
     }
 
-    m_scrollingThumbnail->setStitchedImage(previewImage, sourceSize, change, addedRows,
-                                           replacePreview, replacedPreviewRows);
+    m_scrollingThumbnail->setStitchedImage(previewImage, sourceSize, change, trim, replacePreview,
+                                           replacedPreviewRows);
     layoutScrollingThumbnail();
     if (isVisible() && !m_scrollingThumbnail->isVisible()) {
 #ifdef Q_OS_MACOS
@@ -497,14 +543,14 @@ void ScreenshotOverlayWindow::clearScrollingThumbnail() {
     m_scrollingThumbnailMode = ScreenshotScrollingRecognitionMode::Vertical;
 }
 
-void ScreenshotOverlayWindow::setScrollingResultPreview(const QImage& image,
-                                                        const QRectF& canvasRect, bool showStatus,
-                                                        std::optional<Qt::Orientation> cropGuide) {
+void ScreenshotOverlayWindow::setScrollingResultPreview(
+    const QImage& image, const QRectF& canvasRect, bool showStatus,
+    const ScreenshotScrollingCropGuides& cropGuides) {
     if (!m_scrollingCaptureMode || m_screenshotRenderer == nullptr) {
         clearScrollingResultPreview();
         return;
     }
-    m_screenshotRenderer->setScrollingResultPreview(image, canvasRect, cropGuide);
+    m_screenshotRenderer->setScrollingResultPreview(image, canvasRect, cropGuides);
     if (!m_screenshotRenderer->hasScrollingResultPreview()) {
         clearScrollingResultPreview();
         return;
@@ -1062,50 +1108,14 @@ void ScreenshotOverlayWindow::layoutScrollingThumbnail() {
         return;
     }
 
-    const QRect bounds(QPoint(), captureGeometry().size());
-    const QPoint displayOrigin = captureGeometry().topLeft();
-    if (m_scrollingThumbnailMode == ScreenshotScrollingRecognitionMode::Horizontal) {
-        const int availableWidth = std::max(1, bounds.width() - kScrollingThumbnailMargin * 2);
-        m_scrollingThumbnail->setMaximumPreviewExtent(availableWidth);
-        const int thumbnailWidth = m_scrollingThumbnail->width();
-        const int thumbnailHeight = m_scrollingThumbnail->height();
-        const int aboveY =
-            m_scrollingThumbnailAnchor.top() - kScrollingThumbnailGap - thumbnailHeight;
-        const bool fitsAbove = aboveY >= kScrollingThumbnailMargin;
-        const int belowY = m_scrollingThumbnailAnchor.bottom() + 1 + kScrollingThumbnailGap;
-        const int maximumY = std::max(kScrollingThumbnailMargin, bounds.height() - thumbnailHeight -
-                                                                     kScrollingThumbnailMargin);
-        const int preferredY = fitsAbove ? aboveY : belowY;
-        const int y = std::clamp(preferredY, kScrollingThumbnailMargin, maximumY);
-        const int maximumX = std::max(kScrollingThumbnailMargin,
-                                      bounds.width() - thumbnailWidth - kScrollingThumbnailMargin);
-        const int x =
-            std::clamp(m_scrollingThumbnailAnchor.x(), kScrollingThumbnailMargin, maximumX);
-        m_scrollingThumbnail->move(QPoint(x, y) + displayOrigin);
-        return;
-    }
-
-    const int availableHeight = std::max(1, bounds.height() - kScrollingThumbnailMargin * 2);
-    m_scrollingThumbnail->setMaximumPreviewHeight(
-        std::min(std::max(1, m_scrollingThumbnailAnchor.height()), availableHeight));
-
-    const int thumbnailWidth = m_scrollingThumbnail->width();
-    const int thumbnailHeight = m_scrollingThumbnail->height();
-    const int rightX = m_scrollingThumbnailAnchor.x() + m_scrollingThumbnailAnchor.width() +
-                       kScrollingThumbnailGap;
-    const bool fitsRight =
-        rightX + thumbnailWidth <= bounds.right() - kScrollingThumbnailMargin + 1;
-    const int leftX = m_scrollingThumbnailAnchor.x() - kScrollingThumbnailGap - thumbnailWidth;
-    const int preferredX = fitsRight ? rightX : leftX;
-    const int maximumX = std::max(kScrollingThumbnailMargin,
-                                  bounds.width() - thumbnailWidth - kScrollingThumbnailMargin);
-    // The overlay is scoped to the display that owns the capture selection.
-    // Keep the thumbnail inside that display even when neither side has room.
-    const int x = std::clamp(preferredX, kScrollingThumbnailMargin, maximumX);
-    const int maximumY = std::max(kScrollingThumbnailMargin,
-                                  bounds.height() - thumbnailHeight - kScrollingThumbnailMargin);
-    const int y = std::clamp(m_scrollingThumbnailAnchor.y(), bounds.top(), maximumY);
-    m_scrollingThumbnail->move(QPoint(x, y) + displayOrigin);
+    const QRect display = captureGeometry();
+    const QRect bounds(QPoint(), display.size());
+    m_scrollingThumbnail->setMaximumPreviewExtent(scrollingThumbnailMaximumExtent(
+        m_scrollingThumbnailMode, bounds, m_scrollingThumbnailAnchor));
+    m_scrollingThumbnail->move(scrollingThumbnailPosition(m_scrollingThumbnailMode, bounds,
+                                                          m_scrollingThumbnailAnchor,
+                                                          m_scrollingThumbnail->size()) +
+                               display.topLeft());
 }
 
 bool ScreenshotOverlayWindow::forwardCanvasInputEvent(QEvent* event) {
@@ -1320,8 +1330,12 @@ bool ScreenshotOverlayWindow::handleCompletionPointer(QMouseEvent* event, bool d
     const auto action = *gesture.click;
     m_completionPress.reset();
     if (action == Action::Back) {
-        if (m_eventSink.handleOverlayRightClick(this, event->position()) ==
-            ScreenshotOverlayRightClickResult::CancelCapture) {
+        const auto result = m_eventSink.handleOverlayRightClick(this, event->position());
+        if (result == ScreenshotOverlayRightClickResult::ReselectingHistory) {
+            // The next right press acts on the empty selection, even within the double-click
+            // interval.
+            m_clickSequence.reset();
+        } else if (result == ScreenshotOverlayRightClickResult::CancelCapture) {
             QMetaObject::invokeMethod(
                 this,
                 [this, generation = presentationGeneration()] {
@@ -1470,8 +1484,7 @@ void ScreenshotOverlayWindow::setSelectionDraft(const QPainterPath& path,
     m_screenshotRenderer->setSelectionDraft(path, vertices);
 }
 
-void ScreenshotOverlayWindow::setScrollingTrimModel(
-    std::shared_ptr<ScreenshotScrollingTrimRange> trim) {
+void ScreenshotOverlayWindow::setScrollingTrimRange(ScreenshotScrollingTrimRange trim) {
     if (m_scrollingThumbnail)
-        m_scrollingThumbnail->setTrimModel(std::move(trim));
+        m_scrollingThumbnail->setTrimRange(trim);
 }

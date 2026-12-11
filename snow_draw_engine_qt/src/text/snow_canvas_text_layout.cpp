@@ -119,37 +119,19 @@ double documentInkWidth(const QTextDocument& document);
 
 QSizeF automaticTextLayoutSize(const QString& text, const QFont& font,
                                const SnowSceneDisplayItem& item, std::optional<double> maximumWidth,
-                               double* outInkWidth) {
+                               double* outInkWidth, RetainedDocument& retained) {
     const QString measuredText = text.isEmpty() ? QStringLiteral(" ") : text;
-    const QStringList lines = measuredText.split(QLatin1Char('\n'), Qt::KeepEmptyParts);
-    QTextOption option;
-    option.setWrapMode(QTextOption::NoWrap);
-    option.setUseDesignMetrics(true);
-
-    double maxWidth = 1.0;
-    for (const QString& rawLine : lines) {
-        const QString lineText = rawLine.isEmpty() ? QStringLiteral(" ") : rawLine;
-        QTextLayout layout(lineText, font);
-        layout.setTextOption(option);
-        layout.beginLayout();
-        QTextLine line = layout.createLine();
-        if (line.isValid()) {
-            line.setLineWidth(std::numeric_limits<qreal>::max() / 4.0);
-            maxWidth = qMax(maxWidth, static_cast<double>(line.naturalTextWidth()));
-        }
-        layout.endLayout();
-    }
+    const double maxWidth = retained.unwrappedWidth(measuredText, font);
     const double naturalWidth = qMax(1.0, maxWidth + autoResizeTextWidthSafety(font));
     const double measuredWidth =
         maximumWidth.has_value() ? qMin(naturalWidth, qMax(1.0, *maximumWidth)) : naturalWidth;
     // QTextLine::height() can differ substantially from QTextDocument's line
     // height for variable font faces. Painting uses QTextDocument, so it must
     // also be the height authority for the stored element rectangle.
-    QTextDocument document;
-    configureTextDocument(document, item, font, measuredWidth, text, true);
-    const QSizeF documentSize = document.size();
+    const auto document = retained.prepare(item, font, measuredWidth, measuredText);
+    const QSizeF documentSize = document->size();
     if (outInkWidth != nullptr) {
-        *outInkWidth = measuredWidth < naturalWidth ? documentInkWidth(document) : maxWidth;
+        *outInkWidth = measuredWidth < naturalWidth ? documentInkWidth(*document) : maxWidth;
     }
     return QSizeF(measuredWidth, qMax(1.0, static_cast<double>(documentSize.height())));
 }
@@ -280,71 +262,65 @@ void applyFontPixelSize(QFont& font, double pixelSize) {
 }
 
 QSizeF measureNaturalText(const QString& text, const QFont& baseFont,
-                          const SnowSceneDisplayItem& item, double zoom) {
-    return measureNaturalTextLayout(text, baseFont, item, zoom).layout;
+                          const SnowSceneDisplayItem& item) {
+    return measureNaturalTextLayout(text, baseFont, item).layout;
 }
 
 TextMeasuredLayout measureNaturalTextLayout(const QString& text, const QFont& baseFont,
-                                            const SnowSceneDisplayItem& item, double zoom) {
-    return measureAutomaticTextLayout(text, baseFont, item, std::nullopt, zoom);
+                                            const SnowSceneDisplayItem& item) {
+    return measureAutomaticTextLayout(text, baseFont, item);
 }
 
 TextMeasuredLayout measureAutomaticTextLayout(const QString& text, const QFont& baseFont,
                                               const SnowSceneDisplayItem& item,
-                                              std::optional<double> maximumWidth, double zoom) {
-    const double safeZoom = qMax(0.0001, zoom);
-    const FontResolution resolution = resolveFont(baseFont, item, safeZoom);
+                                              std::optional<double> maximumWidth,
+                                              RetainedDocument* retained) {
+    RetainedDocument transient;
+    const FontResolution resolution = resolveFont(baseFont, item, 1.0);
     double inkWidth = 1.0;
-    const double toDocument = resolution.scale / safeZoom;
+    const double toCanvas = resolution.scale;
     const auto documentMaximum =
-        maximumWidth.has_value() ? std::optional<double>(*maximumWidth / toDocument) : std::nullopt;
-    const QSizeF documentSize =
-        automaticTextLayoutSize(text, resolution.font, item, documentMaximum, &inkWidth);
+        maximumWidth.has_value() ? std::optional<double>(*maximumWidth / toCanvas) : std::nullopt;
+    const QSizeF documentSize = automaticTextLayoutSize(
+        text, resolution.font, item, documentMaximum, &inkWidth, retained ? *retained : transient);
     TextMeasuredLayout measured;
-    measured.layout = QSizeF(qMax(1.0, documentSize.width() * toDocument),
-                             qMax(1.0, documentSize.height() * toDocument));
+    measured.layout = QSizeF(qMax(1.0, documentSize.width() * toCanvas),
+                             qMax(1.0, documentSize.height() * toCanvas));
     if (maximumWidth.has_value()) {
         measured.layout.setWidth(qMin(measured.layout.width(), qMax(1.0, *maximumWidth)));
     }
-    measured.content =
-        QSizeF(qMax(1.0, inkWidth * toDocument), qMax(1.0, documentSize.height() * toDocument));
+    measured.content = QSizeF(qMax(1.0, inkWidth * toCanvas), measured.layout.height());
     return measured;
 }
 
 QSizeF measureWrappedText(const QString& text, const QFont& baseFont,
-                          const SnowSceneDisplayItem& item, double width, double zoom) {
-    return measureWrappedTextLayout(text, baseFont, item, width, zoom).layout;
+                          const SnowSceneDisplayItem& item, double width) {
+    return measureWrappedTextLayout(text, baseFont, item, width).layout;
 }
 
 TextMeasuredLayout measureWrappedTextLayout(const QString& text, const QFont& baseFont,
                                             const SnowSceneDisplayItem& item, double width,
-                                            double zoom) {
-    const double safeZoom = qMax(0.0001, zoom);
-    SnowSceneDisplayItem measured = item;
-    measured.width = qMax(1.0, width);
-    const FontResolution resolution = resolveFont(baseFont, measured, safeZoom);
-    QTextDocument document;
-    configureTextDocument(document, measured, resolution.font,
-                          measured.width * safeZoom / resolution.scale, text, true);
-    const QSizeF size = document.size();
-    const double inkWidth = documentInkWidth(document);
-    const double toDocument = resolution.scale / safeZoom;
+                                            RetainedDocument* retained) {
+    RetainedDocument transient;
+    const FontResolution resolution = resolveFont(baseFont, item, 1.0);
+    const auto document = (retained ? retained : &transient)
+                              ->prepare(item, resolution.font, qMax(1.0, width) / resolution.scale,
+                                        text.isEmpty() ? QStringLiteral(" ") : text);
+    const QSizeF size = document->size();
+    const double inkWidth = documentInkWidth(*document);
+    const double toCanvas = resolution.scale;
     TextMeasuredLayout result;
-    result.layout =
-        QSizeF(qMax(1.0, size.width() * toDocument), qMax(1.0, size.height() * toDocument));
-    result.content =
-        QSizeF(qMax(1.0, inkWidth * toDocument), qMax(1.0, size.height() * toDocument));
+    result.layout = QSizeF(qMax(1.0, size.width() * toCanvas), qMax(1.0, size.height() * toCanvas));
+    result.content = QSizeF(qMax(1.0, inkWidth * toCanvas), result.layout.height());
     return result;
 }
 
-double measureMinimumWrappedWidth(const QFont& baseFont, const SnowSceneDisplayItem& item,
-                                  double zoom) {
-    const double safeZoom = qMax(0.0001, zoom);
-    const FontResolution resolution = resolveFont(baseFont, item, safeZoom);
-    const double viewWidth =
+double measureMinimumWrappedWidth(const QFont& baseFont, const SnowSceneDisplayItem& item) {
+    const FontResolution resolution = resolveFont(baseFont, item, 1.0);
+    const double canvasWidth =
         QFontMetricsF(resolution.font).horizontalAdvance(QStringLiteral(" ")) * resolution.scale +
-        kExcalidrawBoundTextPadding * 2.0 * safeZoom;
-    return qMax(1.0, viewWidth / safeZoom);
+        kExcalidrawBoundTextPadding * 2.0;
+    return qMax(1.0, canvasWidth);
 }
 
 GraphemeMetrics measureGraphemeMetrics(const QString& text, const QFont& baseFont,
@@ -390,19 +366,116 @@ GraphemeMetrics measureGraphemeMetrics(const QString& text, const QFont& baseFon
     return result;
 }
 
+double RetainedDocument::unwrappedWidth(const QString& text, const QFont& font) {
+    if (m_widthFont != font) {
+        m_paragraphWidths.clear();
+        m_widthFont = font;
+    }
+    // Discard widths of removed paragraphs, including each superseded typing draft.
+    QHash<QString, double> current;
+    double widest = 1;
+    for (auto paragraph : QStringView(text).tokenize(QLatin1Char('\n'))) {
+        const auto lineText = paragraph.isEmpty() ? QStringLiteral(" ") : paragraph.toString();
+        auto cached = m_paragraphWidths.constFind(lineText);
+        double width = 0;
+        if (cached != m_paragraphWidths.cend()) {
+            width = cached.value();
+        } else {
+            QTextLayout layout(lineText, font);
+            layout.setTextOption(singleLineTextOption());
+            layout.beginLayout();
+            auto line = layout.createLine();
+            if (line.isValid()) {
+                line.setLineWidth(std::numeric_limits<qreal>::max() / 4);
+                width = line.naturalTextWidth();
+            }
+            layout.endLayout();
+        }
+        widest = qMax(widest, width);
+        current.insert(lineText, width);
+    }
+    m_paragraphWidths = std::move(current);
+    return widest;
+}
+
+void RetainedDocument::clear() {
+    m_paragraphWidths.clear();
+    m_document.reset();
+    m_text.clear();
+}
+
+std::shared_ptr<QTextDocument> RetainedDocument::prepare(const SnowSceneDisplayItem& item,
+                                                         const QFont& font, double width,
+                                                         const QString& text) {
+    if (!m_document) {
+        m_document = std::make_shared<QTextDocument>();
+        m_document->setUndoRedoEnabled(false);
+        configureTextDocument(*m_document, item, font, width, text, false);
+        m_text = text;
+        return m_document;
+    }
+    if (m_document->defaultFont() != font)
+        m_document->setDefaultFont(font);
+    if (m_document->defaultTextOption().alignment() != horizontalAlignmentForItem(item))
+        m_document->setDefaultTextOption(wrappedTextOptionForItem(item));
+    if (m_text != text) {
+        // CRLF is one Qt document position. Preserve Qt's normalization on those edits.
+        if (m_text.contains(QLatin1Char('\r')) || text.contains(QLatin1Char('\r'))) {
+            m_document->setPlainText(text);
+        } else {
+            qsizetype start = 0;
+            const qsizetype common = qMin(text.size(), m_text.size());
+            while (start < common && text[start] == m_text[start])
+                ++start;
+            qsizetype end = text.size();
+            qsizetype oldEnd = m_text.size();
+            while (end > start && oldEnd > start && text[end - 1] == m_text[oldEnd - 1]) {
+                --end;
+                --oldEnd;
+            }
+            if (start > 0 && start < text.size() && text[start].isLowSurrogate())
+                --start;
+            if (end < text.size() && text[end].isLowSurrogate()) {
+                ++end;
+                ++oldEnd;
+            }
+            QTextCursor cursor(m_document.get());
+            cursor.setPosition(static_cast<int>(start));
+            cursor.setPosition(static_cast<int>(oldEnd), QTextCursor::KeepAnchor);
+            cursor.insertText(text.mid(start, end - start));
+        }
+        m_text = text;
+    }
+    if (m_document->textWidth() != width)
+        m_document->setTextWidth(width);
+    return m_document;
+}
+
 DocumentLayout createDocumentLayout(const SnowSceneDisplayItem& item, const QFont& baseFont,
-                                    double zoom, const QString& text, bool substituteEmptyText) {
+                                    double zoom, const QString& text, bool substituteEmptyText,
+                                    RetainedDocument* retained) {
     DocumentLayout layout;
     layout.safeZoom = qMax(0.0001, zoom);
-    layout.itemWidth = qMax(1.0, item.width * layout.safeZoom);
-    layout.itemHeight = qMax(1.0, item.height * layout.safeZoom);
-    layout.resolution = resolveFont(baseFont, item, layout.safeZoom);
-    layout.document = std::make_unique<QTextDocument>();
-    configureTextDocument(*layout.document, item, layout.resolution.font,
-                          layout.itemWidth / layout.resolution.scale, text, substituteEmptyText);
-    const QSizeF textSize = layout.document->size();
-    layout.topOffset = verticalTextOffsetForItem(item, layout.itemHeight,
-                                                 textSize.height() * layout.resolution.scale);
+    const double canvasWidth = qMax(1.0, item.width);
+    const double canvasHeight = qMax(1.0, item.height);
+    layout.itemWidth = canvasWidth * layout.safeZoom;
+    layout.itemHeight = canvasHeight * layout.safeZoom;
+    // Font advances can change nonlinearly with pixel size, especially for variable fonts.
+    // Use the same font and wrap width as measurement, and apply zoom only to the result.
+    const FontResolution resolution = resolveFont(baseFont, item, 1.0);
+    layout.documentToCanvasScale = resolution.scale;
+    const double width = qMax(1.0, canvasWidth / resolution.scale);
+    if (retained != nullptr) {
+        layout.document =
+            retained->prepare(item, resolution.font, width,
+                              substituteEmptyText && text.isEmpty() ? QStringLiteral(" ") : text);
+    } else {
+        layout.document = std::make_shared<QTextDocument>();
+        configureTextDocument(*layout.document, item, resolution.font, width, text,
+                              substituteEmptyText);
+    }
+    const double textHeight = layout.document->size().height() * resolution.scale;
+    layout.topOffset = verticalTextOffsetForItem(item, canvasHeight, textHeight) * layout.safeZoom;
     return layout;
 }
 
@@ -411,8 +484,10 @@ QTransform documentToViewTransform(const SnowSceneDisplayItem& item, const QPoin
     QTransform transform;
     transform.translate(centerView.x(), centerView.y());
     transform.rotate(item.rotation * kRadiansToDegrees);
+    if (item.text_mirrored)
+        transform.scale(-1, 1);
     transform.translate(-layout.itemWidth / 2.0, -layout.itemHeight / 2.0 + layout.topOffset);
-    transform.scale(layout.resolution.scale, layout.resolution.scale);
+    transform.scale(layout.documentToViewScale(), layout.documentToViewScale());
     return transform;
 }
 
@@ -431,11 +506,10 @@ void drawDocument(QPainter& painter, const DocumentLayout& layout, const QColor&
 }
 
 QRectF documentRectToLocalItemRect(const QRectF& documentRect, const DocumentLayout& layout) {
-    return QRectF(-layout.itemWidth / 2.0 + documentRect.left() * layout.resolution.scale,
-                  -layout.itemHeight / 2.0 + layout.topOffset +
-                      documentRect.top() * layout.resolution.scale,
-                  documentRect.width() * layout.resolution.scale,
-                  documentRect.height() * layout.resolution.scale);
+    const double scale = layout.documentToViewScale();
+    return QRectF(-layout.itemWidth / 2.0 + documentRect.left() * scale,
+                  -layout.itemHeight / 2.0 + layout.topOffset + documentRect.top() * scale,
+                  documentRect.width() * scale, documentRect.height() * scale);
 }
 
 QVector<QRectF> rangeRectsInDocument(const QTextDocument& document, int rangeStart, int rangeEnd) {
@@ -540,11 +614,12 @@ QRectF cursorRectInDocument(const QTextDocument& document, int cursorPosition) {
 QRectF caretPaintRectInDocument(const DocumentLayout& layout, int cursorPosition) {
     QRectF rect = cursorRectInDocument(layout.textDocument(), cursorPosition);
     if (rect.isEmpty()) {
-        rect.setHeight(qMax(1.0, QFontMetricsF(layout.resolution.font).height()));
+        rect.setHeight(qMax(1.0, QFontMetricsF(layout.textDocument().defaultFont()).height()));
     }
     // A flat-cap caret stroke is centered on the insertion position. Painting
     // and invalidation must use the same zoom-scaled width on both sides of it.
-    const double width = qMax(1.0, kTextCursorWidth * layout.safeZoom) / layout.resolution.scale;
+    const double width =
+        qMax(1.0, kTextCursorWidth * layout.safeZoom) / layout.documentToViewScale();
     return QRectF(rect.left() - width / 2.0, rect.top(), width, rect.height());
 }
 

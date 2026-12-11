@@ -1,7 +1,6 @@
 //! Validated automation transactions, separate from internal document recovery JSON.
 use super::*;
 use serde::Deserialize;
-use snow_draw_engine_core::arrow::{ArrowType, StrokeStyle};
 use snow_draw_engine_core::{ColorRgba8, CornerRadii};
 use snow_draw_engine_document::{
     ArrowData, ElementMeta, FillStyle, FilterData, FreeDrawData, FreeDrawStyle, HighlightShape,
@@ -60,6 +59,8 @@ enum Annotation {
         #[serde(default)]
         style: Style,
     },
+    CheckMark(SymbolMarkAnnotation),
+    Cross(SymbolMarkAnnotation),
     Bracket {
         points: [[f64; 2]; 3],
         #[serde(default)]
@@ -140,6 +141,32 @@ enum Annotation {
 fn default_distance_pixel_scale() -> [f64; 2] {
     [1.0, 1.0]
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SymbolMarkAnnotation {
+    center: [f64; 2],
+    width: f64,
+    #[serde(default)]
+    style: BracketAnnotationStyle,
+}
+
+impl SymbolMarkAnnotation {
+    fn into_arrow(self, kind: crate::SymbolType) -> Result<ArrowData, ErrorCode> {
+        let [x, y] = self.center;
+        let arrow = snow_draw_engine_document::new_symbol_mark(
+            kind,
+            Point::new(x, y),
+            self.width,
+            0.0,
+            rgba(self.style.stroke),
+            self.style.stroke_width,
+        )
+        .ok_or(ErrorCode::InvalidArgument)?;
+        snow_draw_engine_document::validate_arrow(&arrow)?;
+        Ok(arrow)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct BracketAnnotationStyle {
@@ -392,6 +419,19 @@ impl Engine {
             || !watermark.text.is_empty()
             || !watermark.template_value.is_empty()
     }
+    pub fn uses_image_sampling(&self) -> bool {
+        self.model.paint_order().iter().any(|&id| {
+            self.model.document().element(id).is_ok_and(|e| {
+                e.meta.visible
+                    && matches!(
+                        e.data,
+                        snow_draw_engine_document::ElementData::Filter(_)
+                            | snow_draw_engine_document::ElementData::PenFilter(_)
+                            | snow_draw_engine_document::ElementData::Magnifier(_)
+                    )
+            })
+        })
+    }
     /// Validates a complete batch before committing one normal history transaction.
     pub fn apply_annotation_json(
         &mut self,
@@ -583,23 +623,19 @@ impl Engine {
                     .ok_or(ErrorCode::InvalidArgument)?;
                     tx.insert_free_draw(id, meta, data);
                 }
+                Annotation::CheckMark(mark) => {
+                    tx.insert_arrow(id, meta, mark.into_arrow(crate::SymbolType::CheckMark)?);
+                }
+                Annotation::Cross(mark) => {
+                    tx.insert_arrow(id, meta, mark.into_arrow(crate::SymbolType::Cross)?);
+                }
                 Annotation::Bracket { points, style } => {
-                    let mut data = ArrowData::from_global_points(
-                        &points.map(|p| Point::new(p[0], p[1])),
+                    let data = snow_draw_engine_document::new_symbol_bracket(
+                        points.map(|p| Point::new(p[0], p[1])),
                         rgba(style.stroke),
                         style.stroke_width,
-                        StrokeStyle::Solid,
-                        ArrowType::Straight,
-                        None,
-                        None,
                     )
                     .ok_or(ErrorCode::InvalidArgument)?;
-                    snow_draw_engine_editor::BracketStyle {
-                        stroke: rgba(style.stroke),
-                        stroke_width: style.stroke_width,
-                    }
-                    .apply_to_arrow(&mut data);
-                    snow_draw_engine_document::validate_arrow(&data)?;
                     tx.insert_arrow(id, meta, data);
                 }
                 Annotation::Angle {
@@ -712,7 +748,9 @@ impl Engine {
                         LinearElementKind::Arrow
                         | LinearElementKind::Distance
                         | LinearElementKind::Angle
-                        | LinearElementKind::Bracket => data,
+                        | LinearElementKind::Bracket
+                        | LinearElementKind::CheckMark
+                        | LinearElementKind::Cross => data,
                     };
                     tx.insert_arrow(id, meta, data);
                 }
@@ -870,6 +908,130 @@ mod tests {
             engine.redo().unwrap();
             assert!(engine.model.paint_order().is_empty());
         }
+    }
+
+    #[test]
+    fn reorient_document_preserves_undo_and_redo_in_the_new_axes() {
+        let mut engine = Engine::new(EngineConfig::default());
+        apply(
+            &mut engine,
+            json!([{"type":"rectangle","bounds":[92,22,18,16]}]),
+        )
+        .unwrap();
+        let id = engine.model.paint_order()[0];
+        apply(
+            &mut engine,
+            json!([{"type":"freehand","points":[[15,3],[20,8],[41,13]]}]),
+        )
+        .unwrap();
+        engine.undo().unwrap();
+        let viewport = engine
+            .create_viewport(crate::ViewportConfig::default())
+            .unwrap();
+        engine
+            .set_viewport_active_tool(viewport, crate::ActiveTool::FreeDraw)
+            .unwrap();
+        let transform = crate::CanvasOrientation::new(1, false, Point::new(80.0, 0.0)).unwrap();
+        let mut rotated = engine.reoriented_document_session(transform).unwrap();
+        let viewport = rotated
+            .create_viewport(crate::ViewportConfig::default())
+            .unwrap();
+        assert_eq!(
+            rotated.viewport_active_tool(viewport).unwrap(),
+            crate::ActiveTool::FreeDraw
+        );
+        assert_eq!(
+            rotated.model.rectangle(id).unwrap().center,
+            Point::new(50.0, 101.0)
+        );
+        rotated.redo().unwrap();
+        let id2 = rotated.model.paint_order()[1];
+        assert_eq!(
+            rotated.model.free_draw(id2).unwrap().global_vertices()[0],
+            Point::new(77.0, 15.0)
+        );
+        rotated.undo().unwrap();
+        rotated.undo().unwrap();
+        rotated.redo().unwrap();
+        assert_eq!(
+            rotated.model.rectangle(id).unwrap().center,
+            Point::new(50.0, 101.0)
+        );
+    }
+
+    #[test]
+    fn reorient_measurement_labels_preserves_values_and_anchors() {
+        use snow_draw_engine_document::{angle_label, distance_label};
+        let mut engine = Engine::new(EngineConfig::default());
+        apply(
+            &mut engine,
+            json!([
+                {"type":"distance","points":[[5,8],[25,12]],"pixel_scale":[1,3]},
+                {"type":"angle","points":[[30,20],[40,20],[45,30]]}
+            ]),
+        )
+        .unwrap();
+        let ids = engine.model.paint_order();
+        let distance = ids[0];
+        let angle = ids[2];
+        let labels = |e: &Engine| {
+            [
+                distance_label(e.model.arrow(distance).unwrap(), None).unwrap(),
+                angle_label(e.model.arrow(angle).unwrap(), None).unwrap(),
+            ]
+        };
+        // A horizontal reflection followed by a clockwise quarter turn maps (x,y) to (-y,-x).
+        let axes = crate::CanvasOrientation::new(1, true, Point::new(80.0, 120.0)).unwrap();
+        let rotated = engine.reoriented_document_session(axes).unwrap();
+        for (before, after) in labels(&engine).into_iter().zip(labels(&rotated)) {
+            assert_eq!(before.text, after.text);
+            assert!((after.center.x - (80.0 - before.center.y)).abs() < 1e-8);
+            assert!((after.center.y - (120.0 - before.center.x)).abs() < 1e-8);
+            assert_eq!(after.rotation, std::f64::consts::FRAC_PI_2);
+            assert!(after.mirrored);
+        }
+    }
+
+    #[test]
+    fn reorient_reflected_text_badges_and_watermark_round_trip_with_history() {
+        let mut engine = Engine::new(EngineConfig::default());
+        apply(
+            &mut engine,
+            json!([
+                {"type":"text","bounds":[12,20,50,22],"text":"Left"},
+                {"type":"serial_number","center":[85,28],"number":7},
+                {"type":"watermark","text":"mark","style":{"rotation":30}}
+            ]),
+        )
+        .unwrap();
+        let text = engine.model.paint_order()[0];
+        let badge = engine.model.paint_order()[1];
+        let mirror = crate::CanvasOrientation::new(0, true, Point::new(120.0, 0.0)).unwrap();
+        let reflected = engine.reoriented_document_session(mirror).unwrap();
+        assert!(reflected.model.text(text).unwrap().mirrored);
+        assert!(reflected.model.serial_number(badge).unwrap().mirrored);
+        assert!(reflected.watermark_config().rendered_mirrored());
+        assert_eq!(reflected.watermark_config().angle, 30.0);
+        assert_eq!(reflected.watermark_config().rendered_angle(), -30.0);
+        let mut restored = Engine::from_serialized_document_session_with_config(
+            &reflected.serialize_document_session().unwrap(),
+            EngineConfig::default(),
+        )
+        .unwrap();
+        restored.undo().unwrap();
+        restored.redo().unwrap();
+        assert!(restored.model.text(text).unwrap().mirrored);
+        assert_eq!(restored.watermark_config(), reflected.watermark_config());
+        let twice = restored.reoriented_document_session(mirror).unwrap();
+        assert_eq!(
+            twice.model.text(text).unwrap(),
+            engine.model.text(text).unwrap()
+        );
+        assert_eq!(
+            twice.model.serial_number(badge).unwrap(),
+            engine.model.serial_number(badge).unwrap()
+        );
+        assert_eq!(twice.watermark_config(), engine.watermark_config());
     }
 
     #[test]

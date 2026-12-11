@@ -1,5 +1,6 @@
 #include "snow_shot/platform/windowcaptureexclusion.h"
 #include "snow_shot/presentation/screenshotoverlaycoordinator.h"
+#include "snow_shot/presentation/canvasstatusreadout.h"
 
 #include "snow_shot/presentation/screenshotdisplaysession.h"
 #include "snow_shot/presentation/screenshotcolorpickerwindow.h"
@@ -142,7 +143,7 @@ bool ScreenshotOverlayCoordinator::preparePreCaptureOverlayWindows(
         }
         overlay->setCaptureGeometry(display.logicalRect);
         overlay->setCanvasClearBackgroundEnabled(false);
-        overlay->setScreenshotMaskVisible(true);
+        overlay->setScreenshotMaskVisible(!displaySession.minimalMode);
     }
 
     return true;
@@ -159,12 +160,16 @@ void ScreenshotOverlayCoordinator::hideOverlayWindowsImmediately(
     // Detach the compositor frame before the first hide. Renderer/backing-store
     // destruction can wait for export, but a hidden native window can retain its
     // last presented frame even after the deferred maintenance pass destroys it.
+    m_uiHost.releaseCapturePopups();
     m_uiHost.hideToolbar();
     m_uiHost.hideShortcutHints();
     SNOW_SHOT_PIN_PERF_MILESTONE("overlay.toolbar_hidden");
     displaySession.forEachOverlay([](qsizetype, ScreenshotOverlayWindow* overlay) {
         if (overlay == nullptr) {
             return;
+        }
+        if (auto* canvas = overlay->canvas()) {
+            canvas->discardEffectPreviews();
         }
         overlay->hideForNativeSurfaceRelease();
     });
@@ -177,24 +182,10 @@ void ScreenshotOverlayCoordinator::hideOverlayWindows(
     // The full hide is used once an active export has settled. Clear each
     // overlay's render state, then synchronously retire its native surface and
     // desktop-sized backing store. The pooled QWidget graph remains reusable.
-    if (m_overlayMaintenancePending) {
-        flushDeferredOverlayMaintenance(displaySession);
-        return;
+    if (!m_overlayMaintenancePending) {
+        hideOverlayWindowsImmediately(displaySession);
     }
-
-    m_uiHost.resetToolbarForNewCapture();
-    m_uiHost.hideToolbar();
-    m_uiHost.hideShortcutHints();
-    displaySession.forEachOverlay([this](qsizetype, ScreenshotOverlayWindow* overlay) {
-        if (overlay == nullptr) {
-            return;
-        }
-        overlay->setCanvasClearBackgroundEnabled(false);
-        m_canvasPresenter.clearOverlayCanvas(overlay);
-        overlay->releaseNativeSurface();
-    });
-    m_uiHost.releaseToolbarNativeSurface();
-    m_overlayMaintenancePending = false;
+    flushDeferredOverlayMaintenance(displaySession);
 }
 
 void ScreenshotOverlayCoordinator::flushDeferredOverlayMaintenance(
@@ -203,6 +194,7 @@ void ScreenshotOverlayCoordinator::flushDeferredOverlayMaintenance(
         return;
     }
     displaySession.forEachOverlay([this](qsizetype, ScreenshotOverlayWindow* overlay) {
+        overlay->setCanvasClearBackgroundEnabled(false);
         m_canvasPresenter.clearOverlayCanvas(overlay);
         overlay->releaseNativeSurface();
     });
@@ -239,14 +231,9 @@ void ScreenshotOverlayCoordinator::setScrollingCaptureMode(
         });
 }
 
-void ScreenshotOverlayCoordinator::setScrollingResultPreview(
-    const ScreenshotDisplaySession& displaySession, const QImage& image, const QRectF& canvasRect,
-    std::optional<Qt::Orientation> cropGuide) {
-    const QRectF selection = canvasRect.normalized();
-    if (image.isNull() || !selection.isValid() || selection.isEmpty()) {
-        clearScrollingResultPreview(displaySession);
-        return;
-    }
+namespace {
+ScreenshotOverlayWindow* scrollingStatusOwner(const ScreenshotDisplaySession& displaySession,
+                                              const QRectF& selection) {
     ScreenshotOverlayWindow* statusOwner = nullptr;
     bool foundBottomLeftOwner = false;
     const QPointF bottomLeft(selection.left() + std::min(qreal(0.5), selection.width() / 2),
@@ -265,13 +252,55 @@ void ScreenshotOverlayCoordinator::setScrollingResultPreview(
                 foundBottomLeftOwner = true;
             }
         });
+    return statusOwner;
+}
+} // namespace
+
+void ScreenshotOverlayCoordinator::setScrollingSelectionMoveHint(
+    const ScreenshotDisplaySession& displaySession, const QRectF& canvasSelection) {
+    auto* owner =
+        canvasSelection.isEmpty() ? nullptr : scrollingStatusOwner(displaySession, canvasSelection);
+    if (m_scrollingMoveHint && m_scrollingMoveHint->parentWidget() != owner) {
+        auto* previous = m_scrollingMoveHint->parentWidget();
+        const QRect damage = m_scrollingMoveHint->geometry();
+        m_scrollingMoveHint->dismiss();
+        previous->repaint(damage);
+    }
+    if (!owner || !owner->canvas())
+        return;
+    if (!m_scrollingMoveHint) {
+        m_scrollingMoveHint = new CanvasStatusReadout(owner);
+        m_scrollingMoveHint->setObjectName(QStringLiteral("scrollingSelectionMoveHint"));
+        m_scrollingMoveHint->setMessage(CanvasStatusReadout::Message::ScrollingSelectionMove);
+    } else if (m_scrollingMoveHint->parentWidget() != owner) {
+        m_scrollingMoveHint->setParent(owner);
+    }
+    const auto* canvas = owner->canvas();
+    m_scrollingMoveHint->layoutIn(canvas->canvasToViewTransform()
+                                      .mapRect(canvasSelection)
+                                      .intersected(QRectF(canvas->rect()))
+                                      .translated(canvas->pos()));
+    if (m_scrollingMoveHint->isHidden())
+        m_scrollingMoveHint->showPersistent();
+}
+
+void ScreenshotOverlayCoordinator::setScrollingResultPreview(
+    const ScreenshotDisplaySession& displaySession, const QImage& image, const QRectF& canvasRect,
+    const ScreenshotScrollingCropGuides& cropGuides) {
+    const QRectF selection = canvasRect.normalized();
+    if (image.isNull() || !selection.isValid() || selection.isEmpty()) {
+        clearScrollingResultPreview(displaySession);
+        return;
+    }
+    const auto* statusOwner = scrollingStatusOwner(displaySession, selection);
     displaySession.forEachActiveOverlay([&](qsizetype, const CapturedDisplayModel& display,
                                             ScreenshotOverlayWindow* overlay) {
         if (overlay == nullptr) {
             return;
         }
         if (selection.intersects(ScreenshotGeometryMapper::displayCanvasRect(display))) {
-            overlay->setScrollingResultPreview(image, selection, overlay == statusOwner, cropGuide);
+            overlay->setScrollingResultPreview(image, selection, overlay == statusOwner,
+                                               cropGuides);
         } else {
             overlay->clearScrollingResultPreview();
         }
@@ -330,6 +359,12 @@ void ScreenshotOverlayCoordinator::clearGuideLines(
     m_canvasPresenter.clearGuideLines(displaySession);
 }
 
+void ScreenshotOverlayCoordinator::updateSelectionGridGuide(ScreenshotOverlayWindow* owner,
+                                                            const QRectF& bounds,
+                                                            const QColor& color) const {
+    m_canvasPresenter.updateSelectionGridGuide(owner, bounds, color);
+}
+
 void ScreenshotOverlayCoordinator::setOverlayCursor(ScreenshotOverlayWindow* overlay,
                                                     ScreenshotSelectionDragMode dragMode) const {
     m_canvasPresenter.setOverlayCursor(overlay, dragMode);
@@ -355,9 +390,9 @@ void ScreenshotOverlayCoordinator::refreshCanvasCreationStyles(
     }
 }
 
-bool ScreenshotOverlayCoordinator::resetEditingState(
-    const ScreenshotDisplaySession& displaySession) const {
-    return m_canvasPresenter.resetEditingState(displaySession);
+bool ScreenshotOverlayCoordinator::resetEditingState(const ScreenshotDisplaySession& displaySession,
+                                                     bool preserveTool) const {
+    return m_canvasPresenter.resetEditingState(displaySession, preserveTool);
 }
 
 bool ScreenshotOverlayCoordinator::tryCurrentRectangleStyle(

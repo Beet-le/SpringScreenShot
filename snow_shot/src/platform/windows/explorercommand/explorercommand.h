@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <shobjidl.h>
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -14,7 +15,7 @@ namespace snow_shot::platform::windows::explorer {
 
 // Package registration must use this CLSID and bin/SnowShotExplorerCommand.dll.
 inline constexpr CLSID kEditCommandClsid = {
-    0x3f1e90a2, 0x7d4b, 0x4f21, {0x9d, 0x8a, 0x6b, 0x0c, 0x5e, 0x2f, 0x70, 0x93}};
+    0x3f1e90a2, 0x7d4b, 0x4f21, {0x9d, 0x8a, 0x6b, 0x0c, 0x5e, 0x2f, 0x70, 0xa0}};
 
 using ProcessLauncher = HRESULT (*)(const std::wstring& executable,
                                     const std::wstring& commandLine);
@@ -23,12 +24,10 @@ using PreferenceReader = packaged_context_menu::Preference (*)();
 [[nodiscard]] bool
 isSupportedPath(std::wstring_view path,
                 ShellContextMenuMode mode = ShellContextMenuMode::ImageAndDocumentFiles) noexcept;
-[[nodiscard]] HRESULT buildCommandLine(const std::wstring& executable,
-                                       const std::vector<std::wstring>& paths,
-                                       std::wstring* commandLine);
-[[nodiscard]] HRESULT createEditCommand(HMODULE module, ProcessLauncher launcher,
-                                        IExplorerCommand** command,
-                                        PreferenceReader preferenceReader = nullptr) noexcept;
+[[nodiscard]] HRESULT
+createEditCommand(HMODULE module, ProcessLauncher launcher, IExplorerCommand** command,
+                  PreferenceReader preferenceReader = nullptr,
+                  std::optional<ShellAction> action = ShellAction::Pin) noexcept;
 
 } // namespace snow_shot::platform::windows::explorer
 

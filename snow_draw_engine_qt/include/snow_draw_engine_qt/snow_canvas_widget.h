@@ -37,6 +37,10 @@ struct SnowCanvasDecorationRenderAreas {
     std::optional<QRectF> spotlight;
 };
 
+namespace snow_canvas_text_render {
+class PaintCache;
+}
+
 class SnowCanvasWidget : public QWidget {
     Q_OBJECT
 
@@ -74,8 +78,15 @@ class SnowCanvasWidget : public QWidget {
     bool applyStyleEdit(const SnowCanvasStyleEdit& edit);
     // Apply explicit user intent and publish it only on success.
     bool commitStyleEdit(const SnowCanvasStyleEdit& edit);
+    // Present an absolute style sample from the current gesture.
+    bool previewStyleEdit(const SnowCanvasStyleEdit& edit);
+    // Clear the presentation and report whether the gesture still owns its target.
+    bool clearStylePreview();
+    // Applies preferences to future creations and reapplies them on document replacement.
+    bool setTextAndArrowCreationStyles(const SnowCanvasStyleDefaults& defaults);
     bool setSharedCreationColor(const std::optional<QColor>& color);
     bool stepFontSize(int direction);
+    bool stepSymbolWidth(int direction);
     SnowCanvasStyleToolbarState canvasStyleToolbarState() const;
     SnowCanvasSerialNumberToolbarState serialNumberToolbarState() const;
     SnowCanvasWatermarkConfig canvasWatermarkConfig() const;
@@ -84,6 +95,7 @@ class SnowCanvasWidget : public QWidget {
     SnowCanvasSpotlightConfig canvasSpotlightConfig() const;
     bool setCanvasSpotlightConfig(const SnowCanvasSpotlightConfig& config);
     void previewCanvasSpotlightConfig(const SnowCanvasSpotlightConfig& config);
+    void discardEffectPreviews();
     SnowCanvasDistanceStyle canvasDistanceStyle() const;
     SnowCanvasAngleStyle canvasAngleStyle() const;
     SnowCanvasMagnifierStyle canvasMagnifierStyle() const;
@@ -138,8 +150,8 @@ class SnowCanvasWidget : public QWidget {
     SnowCanvasGridConfig canvasGridConfig() const;
     bool setCanvasGridConfig(const SnowCanvasGridConfig& config);
 
-    bool undo();
-    bool redo();
+    virtual bool undo();
+    virtual bool redo();
     bool deleteSelected();
     // Deletes every document element as one undoable history entry, preserving viewports,
     // creation styles, history, and document-wide configuration.
@@ -199,6 +211,8 @@ class SnowCanvasWidget : public QWidget {
     bool showDirtyRects() const;
     std::uint64_t viewportId() const;
 
+    // Hosts handling camera gestures can request an immediate full-resolution repaint on release.
+    void finishViewportGesture();
     bool setViewportCamera(double centerX, double centerY, double zoom);
     // Clips document pixels and limits new pointer gestures to the host image bounds.
     // Existing selection controls and inline editing remain usable outside the image.
@@ -224,6 +238,8 @@ class SnowCanvasWidget : public QWidget {
                              const QRegion& damage);
     // Repaint changed original pixels and magnifier destinations that sample them.
     void updateBaseImageContent(const QRegion& damage);
+    // Expand widget-coordinate backdrop damage through the scene's filters.
+    [[nodiscard]] QRegion repaintRegionForBackdropChange(const QRegion& damage);
     [[nodiscard]] QTransform canvasToViewTransform() const;
     // Paint the current viewport at physicalSize without editor overlays. Hosts receive
     // ContentSnapshot so they can omit presentation-only selection masks and borders.
@@ -234,6 +250,8 @@ class SnowCanvasWidget : public QWidget {
     void setShowDirtyRects(bool show);
 
   signals:
+    // Image export ended the active text style preview.
+    void textStylePreviewFinishedForExport();
     void autoFilterRegionsChanged();
     void autoFilterInteractionStarting();
     void activeToolChanged();
@@ -264,6 +282,8 @@ class SnowCanvasWidget : public QWidget {
     void enterEvent(QEnterEvent* event) override;
     void leaveEvent(QEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
+    // Let hosts that own zoom reuse the canvas font-size wheel binding.
+    bool handleFontSizeWheel(const QWheelEvent& event);
     void keyPressEvent(QKeyEvent* event) override;
     void keyReleaseEvent(QKeyEvent* event) override;
     void inputMethodEvent(QInputMethodEvent* event) override;
@@ -272,6 +292,7 @@ class SnowCanvasWidget : public QWidget {
     void resizeEvent(QResizeEvent* event) override;
 
   private:
+    friend class snow_canvas_text_render::PaintCache;
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 };

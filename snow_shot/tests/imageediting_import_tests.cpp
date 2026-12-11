@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "saturated_export_queue.h"
 #include "snow_shot/presentation/imageeditingwindow.h"
 #include "snow_shot/presentation/collagedocument.h"
 #include "snow_shot/presentation/imageeditingcanvas.h"
@@ -109,6 +110,57 @@ class SelectedFiles final : public snow_shot::platform::SelectedFileBackend {
         return result;
     }
 };
+
+void stripRastersRetainTheirBudget(const QString& path) {
+    const auto usage = [] { return imageStitchingResourceUsage().reservedBytes; };
+    const auto baseline = usage();
+    QImage retained;
+    {
+        ImageEditingWindow window;
+        window.presentFile(path);
+        loaded(window);
+        auto* document = window.document();
+        const auto originalBytes = document->image().sizeInBytes();
+        require(usage() == baseline + originalBytes, "charge the imported native raster");
+        const auto initialWidth = document->image().width();
+        for (int i = 0; i < 3; ++i) {
+            const int width = document->image().width();
+            window.canvas()->stripRequested({ImageStripAxis::Columns, 0, width}, {});
+            awaitCondition([&] { return document->image().width() == width * 2; },
+                           "asynchronous expansion completes");
+        }
+        retained = document->snapshot().image;
+        const auto expandedBytes = retained.sizeInBytes();
+        require(usage() == baseline + expandedBytes,
+                "replace the import charge with the expanded raster charge");
+        require(document->undo() &&
+                    usage() == baseline + expandedBytes + document->image().sizeInBytes(),
+                "an export snapshot retains its raster charge across undo");
+        require(document->redo() && usage() == baseline + 2 * expandedBytes,
+                "redo reserves a new destination before replacing the current raster");
+        require(document->crop(ImageStripAxis::Columns, 0, initialWidth) &&
+                    usage() == baseline + 2 * expandedBytes,
+                "crop accounts for its removed band as well as the remaining raster");
+        int checks = 0;
+        auto cancelled = ImageEditingDocument::prepareStrip(
+            document->stripRequest({ImageStripAxis::Rows, 0, 1}), [&] { return ++checks == 3; });
+        require(cancelled.result.isNull() && usage() == baseline + 2 * expandedBytes,
+                "cancellation during raster preparation releases its reservation");
+        window.shutdown();
+    }
+    awaitCondition([&] { return usage() == baseline + retained.sizeInBytes(); },
+                   "closing releases the document and crop history while a snapshot is held");
+    retained = {};
+    require(usage() == baseline, "the final snapshot releases its raster charge");
+    bool rendered = false;
+    const auto denied =
+        retainImageStitchingRaster(QSize(1, 1), imageStitchingResourceUsage().limitBytes + 1, [&] {
+            rendered = true;
+            return QImage(1, 1, QImage::Format_ARGB32);
+        });
+    require(denied.isNull() && !rendered && usage() == baseline,
+            "budget denial precedes allocation");
+}
 
 void previewBackgroundFollowsImageAvailability() {
     auto& theme = styles::ThemeManager::instance();
@@ -356,13 +408,21 @@ void failedSelectionsAndClose(const QString& first) {
 }
 void importedWindowsParticipateInUpdateHandoff(const QString& first, const QString& second) {
     ImageEditingWindowCoordinator coordinator({});
-    coordinator.presentFiles({first, second});
+    SaturatedExportQueue occupied(coordinator);
+    coordinator.presentFiles(
+        {first, QFileInfo(first).dir().filePath(QStringLiteral("missing.png")), second}, true);
+    require(coordinator.windows().isEmpty() && !coordinator.prepareForUpdateHandoff(),
+            "queued Explorer images wait for capacity and block update handoff");
+    occupied.release();
     awaitCondition([&] { return coordinator.windows().size() == 2; },
                    "multi-file import registers both windows with the coordinator");
     const auto windows = coordinator.windows();
     loaded(*windows[0]);
     loaded(*windows[1]);
     require(coordinator.prepareForUpdateHandoff(), "clean imported windows allow update handoff");
+    require(windows[0]->document()->image().size() == QSize(100, 80) &&
+                windows[1]->document()->image().size() == QSize(60, 50),
+            "queued Explorer imports preserve selection order");
     require(windows[1]->document()->crop(ImageEditingDocument::CropAxis::Rows, 2, 5) &&
                 !coordinator.prepareForUpdateHandoff(),
             "unsaved changes in an additional imported window block update handoff");
@@ -644,6 +704,7 @@ void runImageEditingImportTests() {
     require(corrupt.open(QIODevice::WriteOnly) && corrupt.write("not an image") > 0,
             "write corrupt image");
     corrupt.close();
+    stripRastersRetainTheirBudget(first);
     previewBackgroundFollowsImageAvailability();
     emptyAndChooser(first, second);
     selectionAndDrop(first, second, broken, folder);

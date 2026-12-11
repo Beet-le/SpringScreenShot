@@ -238,8 +238,9 @@ class McpMediaService::Impl {
                 ++recordingArtifactRevision;
                 if (fileArtifactWriter) {
                     const auto format = state.value(QStringLiteral("format")).toString();
-                    const auto mime = format == QStringLiteral("mp4")
-                                          ? QStringLiteral("video/mp4")
+                    const auto mime = format == QStringLiteral("mp4") ? QStringLiteral("video/mp4")
+                                      : format == QStringLiteral("m4a")
+                                          ? QStringLiteral("audio/mp4")
                                           : QStringLiteral("image/") + format;
                     const QPointer<McpMediaService> guard(&q);
                     fileArtifactWriter(artifactOwner, path, mime,
@@ -545,12 +546,12 @@ void McpMediaService::request(const ScreenshotMcpRequest& r,
         reply({}, QStringLiteral("unavailable"));
         return;
     }
-    const auto current = [&](const QJsonObject& state) {
-        if (!r.expectedRevision) {
+    const auto current = [expected = r.expectedRevision, reply](const QJsonObject& state) {
+        if (!expected) {
             reply(state, QStringLiteral("revision_required"));
             return false;
         }
-        if (*r.expectedRevision !=
+        if (*expected !=
             static_cast<quint64>(state.value(QStringLiteral("revision")).toInteger())) {
             reply(state, QStringLiteral("stale_revision"));
             return false;
@@ -564,7 +565,8 @@ void McpMediaService::request(const ScreenshotMcpRequest& r,
     }
     if (r.method == QStringLiteral("snow_shot_recording_start")) {
         QRect region;
-        if (!parseRect(p.value(QStringLiteral("region")), &region)) {
+        if (p.contains(QStringLiteral("region")) &&
+            !parseRect(p.value(QStringLiteral("region")), &region)) {
             reply({}, QStringLiteral("invalid_region"));
             return;
         }
@@ -710,10 +712,27 @@ void McpMediaService::request(const ScreenshotMcpRequest& r,
         return;
     }
     if (r.method == QStringLiteral("snow_shot_pinned_update")) {
-        QString error;
-        const bool ok =
-            window->automationUpdate(p.value(QStringLiteral("properties")).toObject(), &error);
-        reply(s.pinState(id), ok ? QString() : error);
+        const auto properties = p.value(QStringLiteral("properties")).toObject();
+        const QString key = QString::number(r.connectionId) + u':' + r.requestId;
+        s.cancellations.insert(key, [reply] { reply({}, QStringLiteral("cancelled")); });
+        const auto finishUpdate = [guard, window = QPointer(window), currentRequest, current, reply,
+                                   id, properties](QImage frame, QString error) {
+            if (!guard || !currentRequest())
+                return;
+            auto& service = *guard->m_impl;
+            const auto state = service.pinState(id);
+            if (!window || service.groups.liveWindow(id) != window) {
+                reply(state, QStringLiteral("window_closed"));
+                return;
+            }
+            if (!current(state))
+                return;
+            if (error.isEmpty())
+                static_cast<void>(window->automationUpdate(properties, &error, frame));
+            if (guard && currentRequest())
+                reply(guard->m_impl->pinState(id), error);
+        };
+        window->prepareAutomationUpdate(properties, finishUpdate);
         return;
     }
     if (r.method == QStringLiteral("snow_shot_pinned_action")) {
@@ -759,94 +778,48 @@ void McpMediaService::request(const ScreenshotMcpRequest& r,
             return;
         }
         const bool original = p.value(QStringLiteral("original")).toBool();
-        if (output == QStringLiteral("copy")) {
-#if SNOW_SHOT_ENABLE_DOCUMENT_RECOGNITION
-            if (!original) {
-                const auto request = window->automationDocumentCopyRequest();
-                if (request.document) {
-                    const auto publication = ScreenshotClipboardService::reservePublication();
-                    auto publicationHandle = std::make_shared<ScreenshotClipboardCommitHandle>();
-                    auto job =
-                        request.start(this, [this, owner = r.connectionId, publication,
-                                             publicationHandle, reply](auto mime, const QString&) {
-                            if (!mime) {
-                                reply({}, QStringLiteral("clipboard_failed"));
-                                return;
-                            }
-                            *publicationHandle = m_impl->clipboardScope(owner).commitMimeData(
-                                QApplication::clipboard(), this, mime.release(),
-                                [reply](const auto& result) {
-                                    reply({{QStringLiteral("copied"), result.succeeded()}},
-                                          result.succeeded() ? QString()
-                                                             : QStringLiteral("clipboard_failed"));
-                                },
-                                publication);
-                            if (!publicationHandle->isValid())
-                                reply({}, QStringLiteral("clipboard_failed"));
-                        });
-                    if (!job.isValid()) {
-                        reply({}, QStringLiteral("queue_full"));
-                        return;
-                    }
-                    s.cancellations.insert(QString::number(r.connectionId) + u':' + r.requestId,
-                                           [job, publicationHandle, reply] {
-                                               job.cancel();
-                                               publicationHandle->cancel();
-                                               reply({}, QStringLiteral("cancelled"));
-                                           });
+        const auto publication =
+            output == QStringLiteral("copy")
+                ? ScreenshotClipboardService::reservePublication(QApplication::clipboard())
+                : 0;
+        if (publication) {
+            const QPointer<QObject> request(new QObject(this));
+            const QString key = QString::number(r.connectionId) + u':' + r.requestId;
+            const auto finishCopy = [request, reply](bool published) {
+                if (request)
+                    request->deleteLater();
+                reply({{QStringLiteral("copied"), published}},
+                      published ? QString{} : QStringLiteral("clipboard_failed"));
+            };
+            s.cancellations.insert(key, [request, publication, reply] {
+                ScreenshotClipboardService::cancelPublication(publication);
+                if (request)
+                    request->deleteLater();
+                reply({}, QStringLiteral("cancelled"));
+            });
+            const auto publish = [guard, request, currentRequest, finishCopy, publication,
+                                  connection = r.connectionId](auto mime) {
+                if (!request || !currentRequest())
+                    return;
+                if (!mime || !ScreenshotClipboardService::publicationCurrent(publication)) {
+                    finishCopy(false);
                     return;
                 }
-            }
-#endif
-            const auto publication = ScreenshotClipboardService::reservePublication();
-            const auto cancelled = std::make_shared<bool>(false);
-            const auto publicationHandle = std::make_shared<ScreenshotClipboardCommitHandle>();
-            const QPointer<McpMediaService> lifetime(this);
-            if (window->prepareAutomationSmartClipboard(
-                    original, [lifetime, owner = r.connectionId, publication, cancelled,
-                               publicationHandle, reply](auto mime) {
-                        if (!lifetime || *cancelled)
-                            return;
-                        *publicationHandle = lifetime->m_impl->clipboardScope(owner).commitMimeData(
-                            QApplication::clipboard(), lifetime, mime.release(),
-                            [reply](const auto& result) {
-                                reply({{QStringLiteral("copied"), result.succeeded()}},
-                                      result.succeeded() ? QString()
-                                                         : QStringLiteral("clipboard_failed"));
-                            },
+                auto handle =
+                    guard->m_impl->clipboardScope(connection)
+                        .commitMimeData(
+                            QApplication::clipboard(), request, mime.release(),
+                            [finishCopy](const auto& result) { finishCopy(result.published()); },
                             publication);
-                        if (!publicationHandle->isValid())
-                            reply({}, QStringLiteral("clipboard_failed"));
-                    })) {
-                s.cancellations.insert(QString::number(r.connectionId) + u':' + r.requestId,
-                                       [cancelled, publicationHandle, reply] {
-                                           *cancelled = true;
-                                           publicationHandle->cancel();
-                                           reply({}, QStringLiteral("cancelled"));
-                                       });
+                if (!handle.isValid())
+                    finishCopy(false);
+            };
+            if (window->prepareAutomationClipboard(original, publication, request, publish))
                 return;
-            }
-            if (auto mime = window->automationClipboardMimeData(original)) {
-                auto commit =
-                    s.clipboardScope(r.connectionId)
-                        .commitMimeData(QApplication::clipboard(), this, mime.release(),
-                                        [reply](ScreenshotClipboardCommitResult result) {
-                                            reply({{QStringLiteral("copied"), result.succeeded()}},
-                                                  result.succeeded()
-                                                      ? QString()
-                                                      : QStringLiteral("clipboard_failed"));
-                                        });
-                if (!commit.isValid()) {
-                    reply({}, QStringLiteral("clipboard_failed"));
-                    return;
-                }
-                s.cancellations.insert(QString::number(r.connectionId) + u':' + r.requestId,
-                                       [commit, reply] {
-                                           commit.cancel();
-                                           reply({}, QStringLiteral("cancelled"));
-                                       });
+            delete request.data();
+            if (!currentRequest())
                 return;
-            }
+            s.cancellations.remove(key);
         }
 #if SNOW_SHOT_ENABLE_IMAGE_CONVERSION || SNOW_SHOT_ENABLE_LATEX_RECOGNITION ||                     \
     SNOW_SHOT_ENABLE_QR_RECOGNITION || SNOW_SHOT_ENABLE_TABLE_RECOGNITION
@@ -919,9 +892,9 @@ void McpMediaService::request(const ScreenshotMcpRequest& r,
         };
         if (output == QStringLiteral("copy")) {
             if (!artifact->requestClipboard(
-                    this,
-                    [guard, currentRequest, complete, artifact, reply, requestId = r.requestId,
-                     connection = r.connectionId](ScreenshotExportClipboardResult result) {
+                    this, [guard, currentRequest, complete, artifact, reply,
+                           requestId = r.requestId, connection = r.connectionId,
+                           publication](ScreenshotExportClipboardResult result) {
                         if (!currentRequest())
                             return;
                         if (!result.succeeded()) {
@@ -930,14 +903,15 @@ void McpMediaService::request(const ScreenshotMcpRequest& r,
                         }
                         auto commit =
                             guard->m_impl->clipboardScope(connection)
-                                .commit(QApplication::clipboard(), guard, std::move(result.payload),
-                                        [complete](ScreenshotClipboardCommitResult committed) {
-                                            complete(
-                                                {{QStringLiteral("copied"), committed.succeeded()}},
-                                                committed.succeeded()
-                                                    ? QString()
-                                                    : QStringLiteral("clipboard_failed"));
-                                        });
+                                .commit(
+                                    QApplication::clipboard(), guard, std::move(result.payload),
+                                    [complete](ScreenshotClipboardCommitResult committed) {
+                                        const bool copied = committed.published();
+                                        complete({{QStringLiteral("copied"), copied}},
+                                                 copied ? QString{}
+                                                        : QStringLiteral("clipboard_failed"));
+                                    },
+                                    publication);
                         if (!commit.isValid())
                             complete({}, QStringLiteral("clipboard_failed"));
                         else {

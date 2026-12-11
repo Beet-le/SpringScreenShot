@@ -674,25 +674,21 @@ class StyleToolbarCommands final : public ScreenshotToolbarCommandSink,
     void setMoveTool() override {
         ++moveToolCount;
     }
-    void setSelectTool() override {
-        ++selectToolCount;
+    void setCanvasTool(SnowCanvasTool tool) override {
+        switch (tool) {
+        case SnowCanvasTool::Select:
+            ++selectToolCount;
+            break;
+        case SnowCanvasTool::Shape:
+            ++shapeToolCount;
+            break;
+        default:
+            break;
+        }
     }
-    void setShapeTool() override {
-        ++shapeToolCount;
-    }
-    void setArrowTool() override {}
-    void setLineTool() override {}
-    void setBrushTool() override {}
-    void setHighlightTool() override {}
-    void setBrushHighlightTool() override {}
-    void setEraserTool() override {}
-    void setFilterTool() override {}
-    void setWatermarkTool() override {}
     void setWatermarkConfigFromToolbar(const SnowCanvasWatermarkConfig&) override {}
     void previewWatermarkFromToolbar(const SnowCanvasWatermarkConfig&) override {}
     void setFilterStyleFromToolbar(const SnowCanvasFilterStyle&, quint32) override {}
-    void setTextTool() override {}
-    void setSequenceNumberTool() override {}
     void setOcrTool() override {}
     void startScrollingScreenshot() override {}
     void pinSelectionToScreen() override {}
@@ -2138,6 +2134,12 @@ void exitConfirmationStacksAbovePicker() {
                 QStringLiteral("screenshotShortcutExitConfirmation"));
             require(modal && modal->isOpen(), "exit confirmation must open");
             QWidget* surface = modal->acceptButton()->window();
+            auto* title = surface->findChild<QLabel*>(QStringLiteral("ad-modal-confirm-title"));
+            auto* header = surface->findChild<QWidget*>(QStringLiteral("ad-modal-header"));
+            require(
+                title && title->isVisible() && title->text() == modal->windowTitle() && header &&
+                    header->isHidden(),
+                "exit confirmation shows its title beside the message icon with no caption row");
             require(surface != &owner && surface->isWindow() && surface->isVisible() &&
                         surface->windowFlags().testFlag(Qt::WindowStaysOnTopHint) &&
                         surface->windowHandle()->transientParent() == owner.windowHandle(),

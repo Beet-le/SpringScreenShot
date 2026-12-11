@@ -1,3 +1,4 @@
+use crate::snapshot_diagnostics::{self as diagnostics, Stage};
 use anyhow::Context;
 use std::cell::{Cell, RefCell};
 use windows::Win32::Graphics::Direct3D11::{
@@ -14,10 +15,16 @@ use windows::core::Interface;
 use crate::backend::CaptureBlitRegion;
 use crate::convert::{self, SurfaceConversionOptions, SurfaceLayout, SurfacePixelFormat};
 use crate::error::{CaptureError, CaptureResult};
-use crate::frame::{ColorSpace, DirtyRect, Frame};
+use crate::frame::{CapturePixelFormat, ColorSpace, DirtyRect, Frame};
 
 pub(crate) enum StagingSampleDesc {
     SingleSample,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadbackConversion {
+    Standard,
+    ParallelOpaqueRgba,
 }
 
 fn mark_frame_srgb(frame: &mut Frame) {
@@ -190,6 +197,7 @@ fn update_adaptive_map_spin_polls(max_polls: usize, success_attempt: Option<usiz
 
 #[inline(always)]
 fn map_resource_read_with_spin(
+    acquisition: &crate::first_frame::Acquisition,
     context: &ID3D11DeviceContext,
     resource: &ID3D11Resource,
     map_context: &'static str,
@@ -231,25 +239,29 @@ fn map_resource_read_with_spin(
         update_adaptive_map_spin_polls(max_polls, None);
     }
 
-    mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    unsafe { context.Map(resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
-        .context(map_context)
-        .map_err(CaptureError::platform)?;
-    #[cfg(feature = "stage-timing")]
-    crate::pixel_counters::readback();
-    Ok(mapped)
+    map_resource_read_blocking(acquisition, context, resource, map_context)
 }
 
 #[inline(always)]
 fn map_resource_read_blocking(
+    acquisition: &crate::first_frame::Acquisition,
     context: &ID3D11DeviceContext,
     resource: &ID3D11Resource,
     map_context: &'static str,
 ) -> CaptureResult<D3D11_MAPPED_SUBRESOURCE> {
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    unsafe { context.Map(resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
-        .context(map_context)
-        .map_err(CaptureError::platform)?;
+    let mut needs_unmap = false;
+    let result = acquisition.blocking_call(|| {
+        let result = unsafe { context.Map(resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) };
+        needs_unmap = result.is_ok();
+        result.context(map_context).map_err(CaptureError::platform)
+    });
+    if let Err(error) = result {
+        if needs_unmap {
+            unsafe { context.Unmap(resource, 0) };
+        }
+        return Err(error);
+    }
     #[cfg(feature = "stage-timing")]
     crate::pixel_counters::readback();
     Ok(mapped)
@@ -523,8 +535,6 @@ unsafe fn convert_dirty_rects_trusted_direct_unchecked(
     let can_parallel = converted >= DIRTY_RECT_PARALLEL_MIN_RECTS && should_parallelize;
 
     if can_parallel {
-        use rayon::prelude::*;
-
         let src_addr = src_base as usize;
         let dst_addr = dst_base as usize;
         let bgra_kernel = if use_bgra_batch_kernel {
@@ -541,41 +551,39 @@ unsafe fn convert_dirty_rects_trusted_direct_unchecked(
         } else {
             None
         };
-        convert::with_conversion_pool(DIRTY_RECT_PARALLEL_MAX_WORKERS, || {
-            dirty_rects.par_iter().for_each(|rect| {
-                let width = rect.width as usize;
-                let height = rect.height as usize;
-                if width == 0 || height == 0 {
-                    return;
-                }
+        convert::for_each_conversion_job(DIRTY_RECT_PARALLEL_MAX_WORKERS, dirty_rects, |rect| {
+            let width = rect.width as usize;
+            let height = rect.height as usize;
+            if width == 0 || height == 0 {
+                return;
+            }
 
-                let x = rect.x as usize;
-                let y = rect.y as usize;
-                let src_offset = y * src_pitch + x * src_bytes_per_pixel;
-                let dst_offset = (dst_origin_y + y) * dst_pitch + (dst_origin_x + x) * 4;
-                unsafe {
-                    if let Some(kernel) = bgra_kernel {
-                        convert::convert_bgra_rows_with_kernel_unchecked(
-                            kernel,
-                            (src_addr + src_offset) as *const u8,
-                            src_pitch,
-                            (dst_addr + dst_offset) as *mut u8,
-                            dst_pitch,
-                            width,
-                            height,
-                        );
-                    } else {
-                        converter.convert_rows_unchecked(
-                            (src_addr + src_offset) as *const u8,
-                            src_pitch,
-                            (dst_addr + dst_offset) as *mut u8,
-                            dst_pitch,
-                            width,
-                            height,
-                        );
-                    }
+            let x = rect.x as usize;
+            let y = rect.y as usize;
+            let src_offset = y * src_pitch + x * src_bytes_per_pixel;
+            let dst_offset = (dst_origin_y + y) * dst_pitch + (dst_origin_x + x) * 4;
+            unsafe {
+                if let Some(kernel) = bgra_kernel {
+                    convert::convert_bgra_rows_with_kernel_unchecked(
+                        kernel,
+                        (src_addr + src_offset) as *const u8,
+                        src_pitch,
+                        (dst_addr + dst_offset) as *mut u8,
+                        dst_pitch,
+                        width,
+                        height,
+                    );
+                } else {
+                    converter.convert_rows_unchecked(
+                        (src_addr + src_offset) as *const u8,
+                        src_pitch,
+                        (dst_addr + dst_offset) as *mut u8,
+                        dst_pitch,
+                        width,
+                        height,
+                    );
                 }
-            });
+            }
         });
         return Ok(converted);
     }
@@ -713,6 +721,7 @@ pub(crate) fn copy_mapped_surface_to_frame(
     desc: &D3D11_TEXTURE2D_DESC,
     mapped: &D3D11_MAPPED_SUBRESOURCE,
     options: SurfaceConversionOptions,
+    conversion: ReadbackConversion,
 ) -> CaptureResult<()> {
     let width_u32 = desc.Width;
     let height_u32 = desc.Height;
@@ -736,19 +745,27 @@ pub(crate) fn copy_mapped_surface_to_frame(
     frame.prepare_for_overwrite(width_u32, height_u32, options.output_pixel_format)?;
     crate::timing::stage_record_since("readback.frame_alloc", frame_alloc_begin);
     mark_frame_srgb(frame);
+    let layout = SurfaceLayout::new(
+        src_base,
+        src_pitch,
+        frame.as_mut_rgba_ptr(),
+        dst_pitch,
+        width,
+        height,
+    );
+    if conversion == ReadbackConversion::ParallelOpaqueRgba
+        && format == SurfacePixelFormat::Rgba8
+        && options.output_pixel_format == CapturePixelFormat::Rgba8
+        && options.force_opaque_alpha
+        && options.screen_color_transform.is_none()
+    {
+        // SAFETY: the staging map and the writable Frame own disjoint pixels.
+        // All row jobs finish before the caller unmaps the source.
+        unsafe { convert::copy_mapped_opaque_rgba(layout) };
+        return Ok(());
+    }
     unsafe {
-        convert::convert_surface_to_rgba_unchecked(
-            format,
-            SurfaceLayout::new(
-                src_base,
-                src_pitch,
-                frame.as_mut_rgba_ptr(),
-                dst_pitch,
-                width,
-                height,
-            ),
-            options,
-        );
+        convert::convert_surface_to_rgba_unchecked(format, layout, options);
     }
     if options.force_opaque_alpha && !convert::conversion_fuses_opaque_alpha(format, options) {
         force_frame_alpha_opaque(frame);
@@ -763,15 +780,18 @@ pub(crate) fn copy_mapped_surface_to_frame(
 /// When `staging_resource` is `Some`, the pre-cached `ID3D11Resource` is
 /// used directly, avoiding a COM `QueryInterface` (`cast()`) on every call.
 fn map_staging_to_frame_internal(
+    acquisition: &crate::first_frame::Acquisition,
     context: &ID3D11DeviceContext,
     staging: &ID3D11Texture2D,
     staging_resource: Option<&ID3D11Resource>,
     desc: &D3D11_TEXTURE2D_DESC,
     frame: &mut Frame,
     options: SurfaceConversionOptions,
+    conversion: ReadbackConversion,
     map_context: &'static str,
     use_spin_map: bool,
 ) -> CaptureResult<()> {
+    diagnostics::set_stage(Stage::Readback);
     let owned_resource;
     let resource = match staging_resource {
         Some(r) => r,
@@ -786,14 +806,15 @@ fn map_staging_to_frame_internal(
 
     let map_begin = crate::timing::stage_checkpoint();
     let mapped = if use_spin_map {
-        map_resource_read_with_spin(context, resource, map_context)?
+        map_resource_read_with_spin(acquisition, context, resource, map_context)?
     } else {
-        map_resource_read_blocking(context, resource, map_context)?
+        map_resource_read_blocking(acquisition, context, resource, map_context)?
     };
     crate::timing::stage_record_since("readback.map", map_begin);
 
+    diagnostics::set_stage(Stage::Conversion);
     let convert_begin = crate::timing::stage_checkpoint();
-    let result = copy_mapped_surface_to_frame(frame, desc, &mapped, options);
+    let result = copy_mapped_surface_to_frame(frame, desc, &mapped, options, conversion);
     unsafe {
         context.Unmap(resource, 0);
     }
@@ -802,21 +823,25 @@ fn map_staging_to_frame_internal(
 }
 
 pub(crate) fn map_staging_to_frame(
+    acquisition: &crate::first_frame::Acquisition,
     context: &ID3D11DeviceContext,
     staging: &ID3D11Texture2D,
     staging_resource: Option<&ID3D11Resource>,
     desc: &D3D11_TEXTURE2D_DESC,
     frame: &mut Frame,
     options: SurfaceConversionOptions,
+    conversion: ReadbackConversion,
     map_context: &'static str,
 ) -> CaptureResult<()> {
     map_staging_to_frame_internal(
+        acquisition,
         context,
         staging,
         staging_resource,
         desc,
         frame,
         options,
+        conversion,
         map_context,
         true,
     )
@@ -830,6 +855,7 @@ pub(crate) fn try_map_staging_to_frame(
     frame: &mut Frame,
     options: SurfaceConversionOptions,
 ) -> CaptureResult<bool> {
+    diagnostics::set_stage(Stage::Readback);
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     match unsafe {
         context.Map(
@@ -844,7 +870,9 @@ pub(crate) fn try_map_staging_to_frame(
         Err(error) if error.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(false),
         Err(error) => return Err(CaptureError::platform(error)),
     }
-    let result = copy_mapped_surface_to_frame(frame, desc, &mapped, options);
+    diagnostics::set_stage(Stage::Conversion);
+    let result =
+        copy_mapped_surface_to_frame(frame, desc, &mapped, options, ReadbackConversion::Standard);
     unsafe {
         context.Unmap(staging, 0);
     }
@@ -859,6 +887,7 @@ pub(crate) fn try_map_staging_to_frame(
 /// completes within a handful of polls; falling back to blocking `Map()` keeps
 /// worst-case behavior unchanged.
 pub(crate) fn map_staging_to_frame_blocking(
+    acquisition: &crate::first_frame::Acquisition,
     context: &ID3D11DeviceContext,
     staging: &ID3D11Texture2D,
     staging_resource: Option<&ID3D11Resource>,
@@ -868,12 +897,14 @@ pub(crate) fn map_staging_to_frame_blocking(
     map_context: &'static str,
 ) -> CaptureResult<()> {
     map_staging_to_frame_internal(
+        acquisition,
         context,
         staging,
         staging_resource,
         desc,
         frame,
         options,
+        ReadbackConversion::Standard,
         map_context,
         true,
     )
@@ -882,6 +913,7 @@ pub(crate) fn map_staging_to_frame_blocking(
 /// Map a populated staging texture and convert a source sub-rectangle into
 /// the destination frame at `blit.dst_x`/`blit.dst_y`.
 fn map_staging_rect_to_frame_internal(
+    acquisition: &crate::first_frame::Acquisition,
     context: &ID3D11DeviceContext,
     staging: &ID3D11Texture2D,
     staging_resource: Option<&ID3D11Resource>,
@@ -892,6 +924,7 @@ fn map_staging_rect_to_frame_internal(
     map_context: &'static str,
     use_spin_map: bool,
 ) -> CaptureResult<()> {
+    diagnostics::set_stage(Stage::Readback);
     if blit.width == 0 || blit.height == 0 {
         return Ok(());
     }
@@ -943,13 +976,14 @@ fn map_staging_rect_to_frame_internal(
 
     let map_begin = crate::timing::stage_checkpoint();
     let mapped = if use_spin_map {
-        map_resource_read_with_spin(context, resource, map_context)?
+        map_resource_read_with_spin(acquisition, context, resource, map_context)?
     } else {
-        map_resource_read_blocking(context, resource, map_context)?
+        map_resource_read_blocking(acquisition, context, resource, map_context)?
     };
     crate::timing::stage_record_since("readback.map", map_begin);
 
     let convert_begin = crate::timing::stage_checkpoint();
+    diagnostics::set_stage(Stage::Conversion);
     let convert_result = (|| -> CaptureResult<()> {
         let src_pitch = mapped.RowPitch as usize;
         let src_base = mapped.pData as *const u8;
@@ -1038,6 +1072,7 @@ fn map_staging_rect_to_frame_internal(
 }
 
 pub(crate) fn map_staging_rect_to_frame(
+    acquisition: &crate::first_frame::Acquisition,
     context: &ID3D11DeviceContext,
     staging: &ID3D11Texture2D,
     staging_resource: Option<&ID3D11Resource>,
@@ -1048,6 +1083,7 @@ pub(crate) fn map_staging_rect_to_frame(
     map_context: &'static str,
 ) -> CaptureResult<()> {
     map_staging_rect_to_frame_internal(
+        acquisition,
         context,
         staging,
         staging_resource,
@@ -1061,6 +1097,7 @@ pub(crate) fn map_staging_rect_to_frame(
 }
 
 pub(crate) fn map_staging_rect_to_frame_blocking(
+    acquisition: &crate::first_frame::Acquisition,
     context: &ID3D11DeviceContext,
     staging: &ID3D11Texture2D,
     staging_resource: Option<&ID3D11Resource>,
@@ -1071,6 +1108,7 @@ pub(crate) fn map_staging_rect_to_frame_blocking(
     map_context: &'static str,
 ) -> CaptureResult<()> {
     map_staging_rect_to_frame_internal(
+        acquisition,
         context,
         staging,
         staging_resource,
@@ -1088,6 +1126,7 @@ pub(crate) fn map_staging_rect_to_frame_blocking(
 ///
 /// Returns the number of dirty rectangles that were actually converted.
 pub(crate) fn map_staging_dirty_rects_to_frame(
+    acquisition: &crate::first_frame::Acquisition,
     context: &ID3D11DeviceContext,
     staging: &ID3D11Texture2D,
     staging_resource: Option<&ID3D11Resource>,
@@ -1102,6 +1141,7 @@ pub(crate) fn map_staging_dirty_rects_to_frame(
     frame.ensure_capacity(desc.Width, desc.Height, options.output_pixel_format)?;
     mark_frame_srgb(frame);
     map_staging_dirty_rects_to_frame_with_offset(
+        acquisition,
         context,
         staging,
         staging_resource,
@@ -1123,6 +1163,7 @@ pub(crate) fn map_staging_dirty_rects_to_frame(
 /// Dirty rectangles are in source texture coordinates. They are written to
 /// `frame` at `(dst_origin_x + rect.x, dst_origin_y + rect.y)`.
 pub(crate) fn map_staging_dirty_rects_to_frame_with_offset(
+    acquisition: &crate::first_frame::Acquisition,
     context: &ID3D11DeviceContext,
     staging: &ID3D11Texture2D,
     staging_resource: Option<&ID3D11Resource>,
@@ -1136,6 +1177,7 @@ pub(crate) fn map_staging_dirty_rects_to_frame_with_offset(
     options: SurfaceConversionOptions,
     map_context: &'static str,
 ) -> CaptureResult<usize> {
+    diagnostics::set_stage(Stage::Readback);
     if dirty_rects.is_empty() {
         return Ok(0);
     }
@@ -1166,10 +1208,11 @@ pub(crate) fn map_staging_dirty_rects_to_frame_with_offset(
     };
 
     let map_begin = crate::timing::stage_checkpoint();
-    let mapped = map_resource_read_with_spin(context, resource, map_context)?;
+    let mapped = map_resource_read_with_spin(acquisition, context, resource, map_context)?;
     crate::timing::stage_record_since("readback.map", map_begin);
 
     let convert_begin = crate::timing::stage_checkpoint();
+    diagnostics::set_stage(Stage::Conversion);
     let convert_result = (|| -> CaptureResult<usize> {
         let src_pitch = mapped.RowPitch as usize;
         let src_base = mapped.pData as *const u8;
@@ -1365,12 +1408,12 @@ pub(crate) fn map_staging_dirty_rects_to_frame_with_offset(
                 && non_overlapping;
 
             if can_parallel {
-                use rayon::prelude::*;
-
                 let src_addr = src_base as usize;
                 let dst_addr = dst_base as usize;
-                convert::with_conversion_pool(DIRTY_RECT_PARALLEL_MAX_WORKERS, || {
-                    work_items_slice.par_iter().for_each(|item| unsafe {
+                convert::for_each_conversion_job(
+                    DIRTY_RECT_PARALLEL_MAX_WORKERS,
+                    work_items_slice,
+                    |item| unsafe {
                         converter.convert_rows_unchecked(
                             (src_addr + item.src_offset) as *const u8,
                             src_pitch,
@@ -1379,8 +1422,8 @@ pub(crate) fn map_staging_dirty_rects_to_frame_with_offset(
                             item.width,
                             item.height,
                         );
-                    });
-                });
+                    },
+                );
             } else {
                 let allow_inner_parallel = work_items_slice.len() == 1;
                 for item in work_items_slice {
@@ -1457,6 +1500,7 @@ mod tests {
                 &invalid,
                 &D3D11_MAPPED_SUBRESOURCE::default(),
                 SurfaceConversionOptions::default(),
+                ReadbackConversion::Standard,
             ),
             Err(CaptureError::UnsupportedFormat(_))
         ));
@@ -1484,11 +1528,61 @@ mod tests {
                 force_opaque_alpha: false,
                 ..SurfaceConversionOptions::default()
             },
+            ReadbackConversion::Standard,
         )
         .unwrap();
         assert_ne!(frame.as_bytes().as_ptr(), pointer);
         assert_eq!(frame.as_bytes(), &[0x7f; 16]);
         assert_eq!(previous.as_bytes(), &[0x5a; 16]);
+    }
+
+    #[test]
+    fn parallel_opaque_readback_preserves_rgb_and_ignores_staging_padding() {
+        let (width, height) = (2049usize, 513usize);
+        let pitch = width * 4 + 32;
+        let mut source = vec![0x77_u8; pitch * height];
+        for (y, row) in source.chunks_exact_mut(pitch).enumerate() {
+            for (x, pixel) in row[..width * 4].chunks_exact_mut(4).enumerate() {
+                pixel.copy_from_slice(&[(x * 3) as u8, (y * 7) as u8, (x + y) as u8, 17]);
+            }
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width as u32,
+            Height: height as u32,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ..Default::default()
+        };
+        let mapped = D3D11_MAPPED_SUBRESOURCE {
+            pData: source.as_mut_ptr().cast(),
+            RowPitch: pitch as u32,
+            DepthPitch: source.len() as u32,
+        };
+        let options = SurfaceConversionOptions {
+            force_opaque_alpha: true,
+            ..Default::default()
+        };
+        let mut standard = Frame::empty();
+        let mut fused = Frame::empty();
+        copy_mapped_surface_to_frame(
+            &mut standard,
+            &desc,
+            &mapped,
+            options,
+            ReadbackConversion::Standard,
+        )
+        .unwrap();
+        copy_mapped_surface_to_frame(
+            &mut fused,
+            &desc,
+            &mapped,
+            options,
+            ReadbackConversion::ParallelOpaqueRgba,
+        )
+        .unwrap();
+        assert_eq!(fused.dimensions(), standard.dimensions());
+        assert_eq!(fused.pixel_format(), standard.pixel_format());
+        assert_eq!(fused.as_bytes(), standard.as_bytes());
+        assert!(fused.as_bytes().chunks_exact(4).all(|p| p[3] == 255));
     }
 
     fn item(x: usize, y: usize, width: usize, height: usize) -> DirtyRectWorkItem {
@@ -1922,12 +2016,12 @@ mod tests {
         let can_parallel = converted >= DIRTY_RECT_PARALLEL_MIN_RECTS && should_parallelize;
 
         if can_parallel {
-            use rayon::prelude::*;
-
             let src_addr = src_base as usize;
             let dst_addr = dst_base as usize;
-            convert::with_conversion_pool(DIRTY_RECT_PARALLEL_MAX_WORKERS, || {
-                dirty_rects.par_iter().for_each(|rect| {
+            convert::for_each_conversion_job(
+                DIRTY_RECT_PARALLEL_MAX_WORKERS,
+                dirty_rects,
+                |rect| {
                     let width = rect.width as usize;
                     let height = rect.height as usize;
                     if width == 0 || height == 0 {
@@ -1948,8 +2042,8 @@ mod tests {
                             height,
                         );
                     }
-                });
-            });
+                },
+            );
             return Ok(converted);
         }
 

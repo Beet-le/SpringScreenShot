@@ -20,6 +20,13 @@ struct SnowCanvasRuntime::Impl {
     bool isOwnerThread() const;
     bool isValid() const;
     bool reset();
+    bool prepareForImageExport() {
+        return hasThreadAccess("prepareForImageExport") && session.prepareForImageExport();
+    }
+    bool reorientDocument(const QTransform& transform,
+                          const std::function<bool()>& commitGeometry) {
+        return session.reorientDocument(transform, commitGeometry);
+    }
     bool cloneDocumentSessionFrom(const Impl& source);
     QByteArray serializeDocumentSession() const;
     QByteArray serializeDocumentSnapshot() const;
@@ -34,6 +41,7 @@ struct SnowCanvasRuntime::Impl {
     bool setAutomaticallySelectNewlyCreatedElements(bool enabled);
     bool setAutomaticSelectionExcludedTools(const QSet<SnowCanvasTool>& tools);
     bool setQuickSelectionDisabledTools(const QSet<SnowCanvasTool>& tools);
+    bool setTextAndArrowCreationStyles(const SnowCanvasStyleDefaults& defaults);
     bool setSharedCreationColor(const std::optional<QColor>& color);
     void destroyAsync();
     QImage renderToImage(const QRectF& virtualSelectionRect, const QSize& outputSize,
@@ -55,6 +63,9 @@ struct SnowCanvasRuntime::Impl {
     void unregisterClient(snow_canvas_runtime::Client* client);
     void syncChangedViewports(SnowChangedViewportList changedViewports);
     void syncChangedViewportIds(const std::vector<std::uint64_t>& changedViewportIds);
+    void publishHostStrip(SnowChangedViewportList changed,
+                          const QList<SnowCanvasBaseImageSource>& sources,
+                          const std::function<void()>& installRaster);
     std::function<void()> documentChanged;
     quint64 observedRevision = 0;
     void observeDocument() {
@@ -180,6 +191,12 @@ bool SnowCanvasRuntime::Impl::setAutomaticSelectionExcludedTools(
 bool SnowCanvasRuntime::Impl::setQuickSelectionDisabledTools(const QSet<SnowCanvasTool>& tools) {
     return hasThreadAccess("setQuickSelectionDisabledTools") &&
            session.setQuickSelectionDisabledTools(tools);
+}
+
+bool SnowCanvasRuntime::Impl::setTextAndArrowCreationStyles(
+    const SnowCanvasStyleDefaults& defaults) {
+    return hasThreadAccess("setTextAndArrowCreationStyles") &&
+           session.setTextAndArrowCreationStyles(defaults);
 }
 
 bool SnowCanvasRuntime::Impl::setSharedCreationColor(const std::optional<QColor>& color) {
@@ -368,6 +385,10 @@ bool SnowCanvasRuntime::setQuickSelectionDisabledTools(const QSet<SnowCanvasTool
     return m_impl->setQuickSelectionDisabledTools(tools);
 }
 
+bool SnowCanvasRuntime::setTextAndArrowCreationStyles(const SnowCanvasStyleDefaults& defaults) {
+    return m_impl->setTextAndArrowCreationStyles(defaults);
+}
+
 bool SnowCanvasRuntime::setSharedCreationColor(const std::optional<QColor>& color) {
     return m_impl->setSharedCreationColor(color);
 }
@@ -433,6 +454,58 @@ bool SnowCanvasRuntime::commitHostHistoryState(quint64 state) {
     snow_changed_viewports_destroy(changed);
     return ok;
 }
+
+void SnowCanvasRuntime::Impl::publishHostStrip(SnowChangedViewportList changed,
+                                               const QList<SnowCanvasBaseImageSource>& sources,
+                                               const std::function<void()>& installRaster) {
+    const auto publicationLifetime = observeLifetime();
+    installRaster();
+    if (publicationLifetime.expired())
+        return;
+    smartErase().setSources(&owner, sources);
+    if (!publicationLifetime.expired())
+        syncChangedViewports(changed);
+}
+
+SnowCanvasStripResult
+SnowCanvasRuntime::commitHostStripEdit(quint64 state, const SnowCanvasImageStripEdit& edit,
+                                       const QList<SnowCanvasBaseImageSource>& sources,
+                                       const std::function<void()>& installRaster) {
+    if (!isOwnerThread() || !installRaster)
+        return SnowCanvasStripResult::Failed;
+    const auto& bounds = edit.imageBoundsAfter;
+    const auto axis = edit.axis == SnowCanvasImageStripEdit::Axis::Rows ? SNOW_IMAGE_STRIP_ROWS
+                                                                        : SNOW_IMAGE_STRIP_COLUMNS;
+    const SnowImageStripEdit input{static_cast<uint32_t>(axis),
+                                   edit.dividingLine,
+                                   edit.offset,
+                                   bounds.left(),
+                                   bounds.top(),
+                                   bounds.right(),
+                                   bounds.bottom()};
+    ScopedChangedViewportList changed;
+    const auto result =
+        snow_runtime_commit_host_strip_edit(m_impl->handle(), state, &input, changed.outParam());
+    if (result == SNOW_ERROR_UNSUPPORTED)
+        return SnowCanvasStripResult::IntersectsFilter;
+    if (result != SNOW_OK)
+        return SnowCanvasStripResult::Failed;
+    m_impl->publishHostStrip(changed.get(), sources, installRaster);
+    return SnowCanvasStripResult::Applied;
+}
+
+bool SnowCanvasRuntime::travelHostStripHistory(bool redo, quint64 destination,
+                                               const QList<SnowCanvasBaseImageSource>& sources,
+                                               const std::function<void()>& installRaster) {
+    if (!isOwnerThread() || !installRaster)
+        return false;
+    ScopedChangedViewportList changed;
+    if (snow_runtime_travel_host_strip_history(m_impl->handle(), redo ? 1 : -1, destination,
+                                               changed.outParam()) != SNOW_OK)
+        return false;
+    m_impl->publishHostStrip(changed.get(), sources, installRaster);
+    return true;
+}
 bool SnowCanvasRuntime::canRedo() const {
     SnowHistoryState state{};
     return isOwnerThread() && snow_runtime_get_history_state(m_impl->handle(), &state) == SNOW_OK &&
@@ -440,6 +513,17 @@ bool SnowCanvasRuntime::canRedo() const {
 }
 quint64 SnowCanvasRuntime::documentRevision() const {
     return isOwnerThread() ? snow_runtime_document_revision(m_impl->handle()) : 0;
+}
+bool SnowCanvasRuntime::reorientDocument(const QTransform& transform,
+                                         const std::function<bool()>& commitGeometry) {
+    if (!isOwnerThread() || !commitGeometry)
+        return false;
+    if (transform.isIdentity() || (!hasDocumentContent() && !canUndo() && !canRedo()))
+        return commitGeometry();
+    return m_impl->reorientDocument(transform, commitGeometry);
+}
+bool SnowCanvasRuntime::usesImageSampling() const {
+    return !isOwnerThread() || snow_runtime_uses_image_sampling(m_impl->handle()) != 0;
 }
 bool SnowCanvasRuntime::hasDocumentContent() const {
     return !isOwnerThread() || snow_runtime_has_document_content(m_impl->handle()) != 0;
@@ -460,6 +544,10 @@ void SnowCanvasRuntime::Impl::clearRenderState() {
     if (hasThreadAccess("clearRenderState")) {
         session.clearRenderState();
     }
+}
+
+bool SnowCanvasRuntime::prepareForImageExport() {
+    return m_impl->prepareForImageExport();
 }
 
 void SnowCanvasRuntime::clearRenderState() {
@@ -615,10 +703,12 @@ bool SnowCanvasRuntimeEditor::succeeded() const {
 }
 SnowCanvasStyleToolbarState SnowCanvasRuntimeEditor::canvasStyleToolbarState() const {
     SnowStyleToolbarState state{};
+    SnowSymbolType symbolType = SNOW_SYMBOL_BRACKET;
+    double symbolWidth = 24.0;
     if (isValid())
-        static_cast<void>(snow_viewport_get_style_toolbar_state(m_impl->viewport.runtime(),
-                                                                m_impl->viewport.get(), &state));
-    return snow_canvas_types::toCanvasStyleToolbarState(state);
+        static_cast<void>(snow_viewport_get_style_toolbar_state_v3(
+            m_impl->viewport.runtime(), m_impl->viewport.get(), &state, &symbolType, &symbolWidth));
+    return snow_canvas_types::toCanvasStyleToolbarState(state, symbolType, symbolWidth);
 }
 SnowCanvasWatermarkConfig SnowCanvasRuntimeEditor::canvasWatermarkConfig() const {
     SnowWatermarkConfig state{};
@@ -659,7 +749,9 @@ bool SnowCanvasRuntimeEditor::setBracketStyleFromToolbar(const SnowCanvasBracket
         return false;
     const auto value = snow_canvas_types::toEngineBracketStyle(style);
     return m_impl->mutate([&](auto r, auto v, auto changed) {
-        return snow_viewport_set_bracket_style_patch_ex(r, v, &value, properties, changed);
+        return snow_viewport_set_symbol_style_patch_v2_ex(
+            r, v, &value, static_cast<SnowSymbolType>(style.symbolType), style.symbolWidth,
+            properties, changed);
     });
 }
 

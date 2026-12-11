@@ -1,5 +1,4 @@
 #include "snow_shot/presentation/screenshotexportcoordinator.h"
-#include "snow_shot/presentation/screenshotexportcache.h"
 #include "snow_shot/runtime/runtimeactivitytracker.h"
 
 #include <QCoreApplication>
@@ -43,32 +42,6 @@ bool processUntil(const std::function<bool()>& predicate, int timeoutMs = 5000) 
         QThread::msleep(1);
     }
     return predicate();
-}
-
-void exportCacheBoundsAggregateRetention() {
-    ScreenshotExportCache cache(8);
-    auto held = std::make_shared<int>(11);
-    std::weak_ptr<int> oldest;
-    std::weak_ptr<int> newest;
-    for (int index = 0; index < 100; ++index) {
-        auto value = std::make_shared<int>(index);
-        oldest = newest;
-        newest = value;
-        cache.retain(held, 4);
-        cache.retain(value, 4);
-        cache.touch(held.get());
-        require(oldest.expired() && cache.retainedBytes() == 8,
-                "aggregate export cache evicts LRU entries across many owners");
-    }
-    cache.retain(held, 9);
-    require(cache.retainedBytes() == 4 && *held == 11,
-            "oversized output is not retained and consumers survive eviction");
-    cache.clear();
-    require(newest.expired() && cache.retainedBytes() == 0 && *held == 11,
-            "pressure trimming releases optional storage without invalidating consumers");
-    cache.retain(held, 4);
-    cache.remove(held.get());
-    require(cache.retainedBytes() == 0, "owner invalidation releases retained output immediately");
 }
 
 void workingBytesGateJobsWithoutOccupyingWorkers() {
@@ -141,6 +114,54 @@ void workingBytesGateJobsWithoutOccupyingWorkers() {
     gate->release();
     require(processUntil([&] { return completions == 5; }) && coordinator.activeWorkingBytes() == 0,
             "an oversized job releases admission for its follower");
+}
+
+void discoveredWorkingBytesRetryAfterContention() {
+    const bool concurrent = QThread::idealThreadCount() > 1;
+    ScreenshotExportCoordinator coordinator(5000, qint64{8});
+    QObject receiver;
+    auto gate = std::make_shared<QSemaphore>();
+    const auto release = qScopeGuard([&] { gate->release(); });
+
+    const auto blocker = coordinator.submit(
+        &receiver, ScreenshotExportCoordinator::Priority::Foreground,
+        [gate](const auto&) {
+            gate->acquire();
+            return ScreenshotExportTaskResult{};
+        },
+        [](auto) {}, 6);
+    require(blocker.isValid(), "admit the first job");
+
+    auto attempts = std::make_shared<std::atomic_int>(0);
+    int completions = 0;
+    const auto measured = coordinator.submit(
+        &receiver, ScreenshotExportCoordinator::Priority::Foreground,
+        [attempts, &coordinator](const auto& cancel) {
+            ++*attempts;
+            if (!cancel.reserveWorkingBytes(9))
+                return ScreenshotExportTaskResult::failure(ScreenshotExportFailureStage::Source,
+                                                           {});
+            require(coordinator.activeWorkingBytes() == 9,
+                    "account for the discovered peak before allocating");
+            return ScreenshotExportTaskResult{};
+        },
+        [&](auto result) {
+            require(result.succeeded(), "a discovered peak can still run by itself");
+            ++completions;
+        },
+        1);
+    require(measured.isValid(), "admit the initially small job");
+    if (concurrent) {
+        require(processUntil([&] {
+                    return attempts->load() == 1 && coordinator.activeWorkingBytes() == 6;
+                }) &&
+                    completions == 0 && coordinator.pendingJobCount() == 2,
+                "a blocked reservation releases its worker without reporting a failure");
+    }
+    gate->release();
+    require(processUntil([&] { return completions == 1; }) &&
+                attempts->load() == (concurrent ? 2 : 1) && coordinator.activeWorkingBytes() == 0,
+            "the work retries once when needed and delivers a single result");
 }
 
 void completionRunsOnceOnGuiThread() {
@@ -862,8 +883,8 @@ int main(int argc, char** argv) {
         }
         completionRunsOnceOnGuiThread();
         receiverAffinityDoesNotMoveCoordinatorCompletion();
-        exportCacheBoundsAggregateRetention();
         workingBytesGateJobsWithoutOccupyingWorkers();
+        discoveredWorkingBytesRetryAfterContention();
         cancellationPropagates();
         destroyedReceiverSuppressesCompletion();
         queueAndWorkerBoundsAreEnforced();

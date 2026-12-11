@@ -13,6 +13,41 @@
         </message>
     </context>
     <context>
+        <name>HistoryBatchExport</name>
+        <message>
+            <source>Batch export finished</source>
+            <translation>批次匯出完成</translation>
+        </message>
+        <message>
+            <source>Copy files to clipboard</source>
+            <translation>複製檔案到剪貼簿</translation>
+        </message>
+        <message>
+            <source>Exporting selected images…</source>
+            <translation>正在匯出選取的影像…</translation>
+        </message>
+        <message>
+            <source>Save as file</source>
+            <translation>儲存為檔案</translation>
+        </message>
+        <message>
+            <source>Save selected images</source>
+            <translation>儲存選取的影像</translation>
+        </message>
+        <message>
+            <source>Succeeded %1. Failed %2.</source>
+            <translation>成功 %1 項，失敗 %2 項。</translation>
+        </message>
+        <message>
+            <source>The clipboard changed before the files could be copied</source>
+            <translation>檔案複製完成前，剪貼簿內容已變更</translation>
+        </message>
+        <message>
+            <source>The image could not be loaded</source>
+            <translation>無法載入影像</translation>
+        </message>
+    </context>
+    <context>
         <name>HistoryEntryWidget</name>
         <message>
             <source>%1 x %2 px</source>
@@ -155,6 +190,29 @@
         </message>
     </context>
     <context>
+        <name>HistoryView</name>
+        <message>
+            <source>Grid</source>
+            <translation>網格</translation>
+        </message>
+        <message>
+            <source>List</source>
+            <translation>清單</translation>
+        </message>
+        <message>
+            <source>Preview</source>
+            <translation>預覽</translation>
+        </message>
+        <message>
+            <source>Select entry from %1</source>
+            <translation>選取時間為 %1 的項目</translation>
+        </message>
+        <message>
+            <source>View mode</source>
+            <translation>檢視模式</translation>
+        </message>
+    </context>
+    <context>
         <name>ImageEditingWindow</name>
         <message>
             <source>%1 px</source>
@@ -163,6 +221,10 @@
         <message>
             <source>Allow Snow Shot to access Finder in System Settings &gt; Privacy &amp; Security &gt; Automation, then try again</source>
             <translation>請在「系統設定 &gt; 隱私權與安全性 &gt; 自動化」中允許 Snow Shot 存取 Finder，然後再試一次</translation>
+        </message>
+        <message>
+            <source>Choose a strip that does not cross a brush mosaic or a rotated mosaic</source>
+            <translation>請選擇與畫筆馬賽克或旋轉後的馬賽克不相交的區帶</translation>
         </message>
         <message>
             <source>Could not read the selected image files. Please try again</source>
@@ -187,6 +249,10 @@
         <message>
             <source>The image is too large or there is not enough memory to load it</source>
             <translation>影像過大，或記憶體不足，無法載入</translation>
+        </message>
+        <message>
+            <source>The strip edit could not be applied</source>
+            <translation>無法套用條帶編輯</translation>
         </message>
     </context>
     <context>
@@ -1867,6 +1933,10 @@ Files:
             <translation>焦點視窗</translation>
         </message>
         <message>
+            <source>Image editing</source>
+            <translation>影像編輯</translation>
+        </message>
+        <message>
             <source>No matching screenshots</source>
             <translation>沒有符合條件的截圖</translation>
         </message>
@@ -1889,6 +1959,10 @@ Files:
         <message>
             <source>Screenshot history</source>
             <translation>截圖歷史</translation>
+        </message>
+        <message>
+            <source>Screenshot preview</source>
+            <translation>螢幕擷取預覽</translation>
         </message>
         <message>
             <source>Select all</source>
@@ -1981,6 +2055,12 @@ Files:
             <source>Close</source>
             <translation>關閉</translation>
         </message>
+        <message numerus="yes">
+            <source>Close %n pinned window(s)?</source>
+            <translation>
+            <numerusform>關閉 %n 個固定到螢幕的視窗？</numerusform>
+        </translation>
+        </message>
         <message>
             <source>Close all windows</source>
             <translation>關閉所有視窗</translation>
@@ -1992,6 +2072,10 @@ Files:
         <message>
             <source>Close pinned window</source>
             <translation>關閉固定到螢幕視窗</translation>
+        </message>
+        <message>
+            <source>Close pinned windows</source>
+            <translation>關閉固定到螢幕的視窗</translation>
         </message>
         <message>
             <source>Close this pinned window?</source>
@@ -2063,9 +2147,23 @@ Files:
             <source>Destroy</source>
             <translation>銷毀</translation>
         </message>
+        <message numerus="yes">
+            <source>Destroy %n pinned window(s)? This action cannot be undone</source>
+            <translation>
+            <numerusform>銷毀 %n 個固定到螢幕的視窗？此操作無法復原</numerusform>
+        </translation>
+        </message>
+        <message>
+            <source>Destroy displayed windows</source>
+            <translation>銷毀已顯示的視窗</translation>
+        </message>
         <message>
             <source>Destroy pinned window</source>
             <translation>銷毀固定到螢幕視窗</translation>
+        </message>
+        <message>
+            <source>Destroy selected windows</source>
+            <translation>銷毀所選視窗</translation>
         </message>
         <message>
             <source>Destroy this pinned window? This action cannot be undone</source>
@@ -2330,10 +2428,6 @@ Files:
             <translation>無法載入新內容</translation>
         </message>
         <message>
-            <source>The output directory could not be created</source>
-            <translation>無法建立輸出目錄</translation>
-        </message>
-        <message>
             <source>The pinned image copy could not be started</source>
             <translation>無法開始複製已固定到螢幕的影像</translation>
         </message>
@@ -2348,6 +2442,14 @@ Files:
         <message>
             <source>The pinned image save could not be started</source>
             <translation>無法開始儲存已固定到螢幕的影像</translation>
+        </message>
+        <message>
+            <source>The pinned window could not be saved to history</source>
+            <translation>無法將固定到螢幕視窗儲存至歷史記錄</translation>
+        </message>
+        <message>
+            <source>The pinned windows could not be destroyed</source>
+            <translation>無法銷毀固定到螢幕的視窗</translation>
         </message>
         <message>
             <source>The window changed while preparing the image. Please try again</source>
@@ -2616,10 +2718,6 @@ Files:
             <translation>靠上對齊</translation>
         </message>
         <message>
-            <source>Cancel</source>
-            <translation>取消</translation>
-        </message>
-        <message>
             <source>Center horizontally</source>
             <translation>水平置中</translation>
         </message>
@@ -2655,26 +2753,6 @@ Files:
             <source>Destroy</source>
             <translation>銷毀</translation>
         </message>
-        <message numerus="yes">
-            <source>Destroy %n displayed window(s)? This action cannot be undone</source>
-            <translation>
-            <numerusform>要銷毀已顯示的 %n 個視窗嗎？此操作無法復原</numerusform>
-        </translation>
-        </message>
-        <message numerus="yes">
-            <source>Destroy %n selected window(s)? This action cannot be undone</source>
-            <translation>
-            <numerusform>銷毀所選的 %n 個視窗？此操作無法復原</numerusform>
-        </translation>
-        </message>
-        <message>
-            <source>Destroy displayed windows</source>
-            <translation>銷毀已顯示的視窗</translation>
-        </message>
-        <message>
-            <source>Destroy selected windows</source>
-            <translation>銷毀所選視窗</translation>
-        </message>
         <message>
             <source>Distribute horizontally</source>
             <translation>水平分佈</translation>
@@ -2692,8 +2770,8 @@ Files:
             <translation>影像拼接</translation>
         </message>
         <message>
-            <source>Lock</source>
-            <translation>鎖定</translation>
+            <source>Lock mode</source>
+            <translation>鎖定模式</translation>
         </message>
         <message>
             <source>New group</source>
@@ -2702,14 +2780,6 @@ Files:
         <message>
             <source>Save as file</source>
             <translation>儲存為檔案</translation>
-        </message>
-        <message>
-            <source>The displayed windows could not be destroyed</source>
-            <translation>無法銷毀已顯示的視窗</translation>
-        </message>
-        <message>
-            <source>The selected windows could not be destroyed</source>
-            <translation>無法銷毀所選視窗</translation>
         </message>
         <message>
             <source>The selected windows could not be moved to the group</source>

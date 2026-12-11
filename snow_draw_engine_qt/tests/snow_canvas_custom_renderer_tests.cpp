@@ -14,12 +14,14 @@
 #include "snow_canvas_viewport.h"
 #include "icons/draw_engine_icons.h"
 #include "icon_renderer.h"
+#include "theme/theme_manager.h"
 
 #include <QApplication>
 #include <QByteArray>
 #include <QColor>
 #include <QCursor>
 #include <QFontDatabase>
+#include <QGraphicsEffect>
 #include <QImage>
 #include <QEvent>
 #include <QEventLoop>
@@ -30,6 +32,8 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
+#include <QToolButton>
+#include <QWindow>
 
 #include <algorithm>
 #include <atomic>
@@ -1426,10 +1430,12 @@ void freeDrawContinuationRendersOneStrokeAndActivatedEndpoint() {
                                SnowCanvasShapeStylePropertyOpacity;
     require(canvas.setCanvasShapeStylePatch(style, properties, SnowCanvasShapeKind::FreeDraw),
             "free draw fixture style must apply");
-    auto pointer = [&](QEvent::Type type, QPointF position, bool pressed) {
+    auto pointer = [&](QEvent::Type type, QPointF position, bool pressed, bool snap = false) {
         const auto button = type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton;
+        Qt::KeyboardModifiers modifiers = Qt::ShiftModifier;
+        modifiers.setFlag(Qt::ControlModifier, snap);
         QMouseEvent event(type, position, position, button, pressed ? Qt::LeftButton : Qt::NoButton,
-                          Qt::ShiftModifier);
+                          modifiers);
         QEventLoop loop;
         bool batchProcessed = false;
         QObject::connect(&canvas, &SnowCanvasWidget::freeDrawMoveBatchProcessed, &loop, [&]() {
@@ -1448,17 +1454,17 @@ void freeDrawContinuationRendersOneStrokeAndActivatedEndpoint() {
     pointer(QEvent::MouseMove, QPointF(120, 80), true);
     pointer(QEvent::MouseButtonRelease, QPointF(120, 80), false);
     const QImage original = renderCanvas(canvas);
-    pointer(QEvent::MouseMove, QPointF(124, 82), false);
+    pointer(QEvent::MouseMove, QPointF(124, 82), false, true);
     const QImage snapped = renderCanvas(canvas);
     require(snapped.pixelColor(120, 80) == QColor(106, 189, 252),
             "hover must render the activated blue marker at the exact endpoint");
-    pointer(QEvent::MouseMove, QPointF(145, 105), false);
+    pointer(QEvent::MouseMove, QPointF(145, 105), false, true);
     require(renderCanvas(canvas) == original, "moving away must clear endpoint feedback");
     style.stroke = QColor(30, 220, 50);
     style.opacity = 1.0;
     require(canvas.setCanvasShapeStylePatch(style, properties, SnowCanvasShapeKind::FreeDraw),
             "different creation defaults must apply");
-    pointer(QEvent::MouseButtonPress, QPointF(124, 82), true);
+    pointer(QEvent::MouseButtonPress, QPointF(124, 82), true, true);
     pointer(QEvent::MouseMove, QPointF(190, 80), true);
     const QImage preview = renderCanvas(canvas);
     require(preview.pixelColor(70, 80) == original.pixelColor(70, 80),
@@ -1471,7 +1477,7 @@ void freeDrawContinuationRendersOneStrokeAndActivatedEndpoint() {
     require(renderCanvas(canvas) == original, "undo must restore the original rendered stroke");
     require(canvas.redo(), "continuation must redo");
     require(renderCanvas(canvas) == preview, "redo must restore the extended rendered stroke");
-    pointer(QEvent::MouseButtonPress, QPointF(40, 80), true);
+    pointer(QEvent::MouseButtonPress, QPointF(40, 80), true, true);
     pointer(QEvent::MouseMove, QPointF(20, 130), true);
     const QImage prepended = renderCanvas(canvas);
     pointer(QEvent::MouseButtonRelease, QPointF(20, 130), false);
@@ -1567,16 +1573,172 @@ void serialToolbarGlyphsMatchTheirApprovedGeometry() {
     require(!increase.isNull() && increase.pixelColor(4, 7).rgb() == color.rgb() &&
                 increase.pixelColor(7, 4).rgb() == color.rgb(),
             "serial increase should retain the approved plus geometry");
-    require(!textFields.isNull() && textFields.pixelColor(2, 3).rgb() == color.rgb() &&
-                textFields.pixelColor(5, 10).rgb() == color.rgb() &&
-                textFields.pixelColor(11, 7).rgb() == color.rgb() &&
-                textFields.pixelColor(11, 10).rgb() == color.rgb(),
-            "serial text-fields should retain the approved paired-letter geometry");
+    require(!textFields.isNull() && textFields.pixelColor(2, 3).alpha() > 100 &&
+                textFields.pixelColor(5, 10).alpha() > 100 &&
+                textFields.pixelColor(11, 6).alpha() > 100 &&
+                textFields.pixelColor(10, 10).alpha() > 100 &&
+                textFields.pixelColor(8, 10).alpha() == 0,
+            "the two letters should retain separate caps and stems at 14 pixels");
 
     const adqt::icons::IconPack* staticPack = snow::draw_engine::icons::pack().staticPack();
     require(staticPack != nullptr && staticPack->packName == "snow-draw-engine-qt" &&
                 staticPack->entryCount == 4,
             "draw-engine pack should contain its cursor and three toolbar glyphs");
+
+    SnowCanvasWidget canvas;
+    auto* button =
+        canvas.findChild<QToolButton*>(QStringLiteral("snowSerialNumberToolbarIncreaseButton"));
+    require(button && button->iconSize() == QSize(14, 14), "sequence controls use a 14 pixel icon");
+    const auto glyph = snow::draw_engine::icons::toolbar::SerialIncrease();
+    for (const auto& ink : {QColor("#262626"), QColor("#f0f0f0")}) {
+        QColor disabled = ink;
+        disabled.setAlpha(64);
+        QPalette palette = canvas.palette();
+        palette.setColor(QPalette::Active, QPalette::ButtonText, ink);
+        palette.setColor(QPalette::Disabled, QPalette::ButtonText, disabled);
+        canvas.setPalette(palette);
+        canvas.ensurePolished();
+        button->ensurePolished();
+        QApplication::processEvents();
+        for (const auto mode : {QIcon::Normal, QIcon::Active, QIcon::Disabled}) {
+            const auto image = button->icon().pixmap(button->iconSize(), 1.0, mode).toImage();
+            require(image ==
+                        renderSerialToolbarIcon(glyph, mode == QIcon::Disabled ? disabled : ink),
+                    "the sequence toolbar should pick up its host palette whenever it changes");
+        }
+    }
+}
+
+void serialToolbarRoundsItsSurfaceAndShowsPointerFeedback() {
+    SnowCanvasWidget canvas;
+    canvas.resize(240, 180);
+    canvas.show();
+    QApplication::processEvents();
+    const QPoint badge(120, 70);
+    for (auto tool : {SnowCanvasTool::SerialNumber, SnowCanvasTool::Select}) {
+        require(canvas.setCanvasTool(tool), "activate sequence creation or selection");
+        sendMouseEvent(canvas, QEvent::MouseButtonPress, badge, Qt::LeftButton, Qt::LeftButton);
+        sendMouseEvent(canvas, QEvent::MouseButtonRelease, badge, Qt::LeftButton, Qt::NoButton);
+    }
+    auto* toolbar = canvas.findChild<QWidget*>(QStringLiteral("snowSerialNumberToolbar"));
+    require(toolbar && toolbar->isVisible(), "selecting a badge shows the sequence toolbar");
+    const auto buttons = toolbar->findChildren<QToolButton*>();
+    require(buttons.size() == 3, "the sequence toolbar has three actions");
+
+    // Deliver events to the window so Qt picks the child and dispatches enter/leave.
+    const auto pointer = [&](QEvent::Type type, QPoint pos, Qt::MouseButton button = Qt::NoButton,
+                             Qt::MouseButtons held = Qt::NoButton) {
+        QMouseEvent event(type, pos, pos, canvas.mapToGlobal(pos), button, held, Qt::NoModifier);
+        QApplication::sendEvent(canvas.windowHandle(), &event);
+    };
+    const QPoint outside(5, 5);
+    // Inspect the body's actual coverage without counting the shadow's translucent pixels.
+    toolbar->graphicsEffect()->setEnabled(false);
+    const auto surfaceAlpha = [&](qreal scale) {
+        QImage image(toolbar->size() * scale, QImage::Format_ARGB32_Premultiplied);
+        image.setDevicePixelRatio(scale);
+        image.fill(Qt::transparent);
+        toolbar->render(&image, QPoint(), QRegion(), QWidget::DrawChildren);
+        return image.convertToFormat(QImage::Format_Alpha8);
+    };
+    for (qreal scale : {1.0, 1.5, 2.0}) {
+        pointer(QEvent::MouseMove, outside);
+        const QImage idle = surfaceAlpha(scale);
+        int partialPixels = 0;
+        for (int y = 0; y < qRound(10 * scale); ++y) {
+            for (int x = 0; x < qRound(10 * scale); ++x) {
+                const int alpha = idle.constScanLine(y)[x];
+                partialPixels += alpha > 0 && alpha < 255;
+            }
+        }
+        require(idle.constScanLine(0)[0] == 0 && partialPixels >= qRound(4 * scale),
+                "the rounded corner has transparent and partially covered pixels");
+        for (const auto* button : {buttons.first(), buttons.last()}) {
+            const QPoint center = button->mapTo(&canvas, button->rect().center());
+            pointer(QEvent::MouseMove, center);
+            require(surfaceAlpha(scale) == idle, "hover preserves the antialiased silhouette");
+            pointer(QEvent::MouseButtonPress, center, Qt::LeftButton, Qt::LeftButton);
+            require(surfaceAlpha(scale) == idle, "press preserves the antialiased silhouette");
+            pointer(QEvent::MouseButtonRelease, outside, Qt::LeftButton);
+        }
+    }
+    toolbar->graphicsEffect()->setEnabled(true);
+    const auto checkFeedback = [&](const QColor& face, const adqt::theme::ThemeMapToken& theme) {
+        QImage expected(2, 1, QImage::Format_ARGB32_Premultiplied);
+        expected.fill(face);
+        {
+            QPainter painter(&expected);
+            painter.fillRect(0, 0, 1, 1, theme.colorFillTertiary);
+            painter.fillRect(1, 0, 1, 1, theme.colorFill);
+        }
+        pointer(QEvent::MouseMove, outside);
+        const QImage idle = renderCanvas(canvas);
+        for (auto* button : buttons) {
+            const QPoint sample = button->mapTo(&canvas, QPoint(12, 4));
+            const QPoint center = button->mapTo(&canvas, button->rect().center());
+            require(canvas.childAt(center) == button && button->isEnabled(),
+                    "the visible button receives input");
+            const auto checkSegment = [&](const QColor& fill) {
+                const auto image = renderCanvas(canvas);
+                for (const auto* segment : buttons) {
+                    const QRect bounds(segment->mapTo(&canvas, QPoint()), segment->size());
+                    const QColor color = segment == button ? fill : face;
+                    // The flat top and bottom span every internal seam between buttons.
+                    const int first = std::max(bounds.left(), toolbar->x() + 10);
+                    const int last = std::min(bounds.right(), toolbar->geometry().right() - 10);
+                    for (int x = first; x <= last; ++x) {
+                        require(image.pixelColor(x, bounds.top()) == color &&
+                                    image.pixelColor(x, bounds.bottom()) == color,
+                                "feedback reaches the top and bottom with square internal seams");
+                    }
+                    require(image.pixelColor(bounds.left(), bounds.center().y()) == color &&
+                                image.pixelColor(bounds.right(), bounds.center().y()) == color,
+                            "feedback reaches the sides and stops at the neighboring segment");
+                }
+            };
+            pointer(QEvent::MouseMove, center);
+            require(idle.pixelColor(sample) == face && expected.pixelColor(0, 0) != face &&
+                        expected.pixel(1, 0) != expected.pixel(0, 0),
+                    "the resting surface and the two feedback colors are distinct");
+            checkSegment(expected.pixelColor(0, 0));
+            pointer(QEvent::MouseButtonPress, center, Qt::LeftButton, Qt::LeftButton);
+            checkSegment(expected.pixelColor(1, 0));
+            pointer(QEvent::MouseButtonRelease, outside, Qt::LeftButton);
+            pointer(QEvent::MouseMove, outside);
+            require(renderCanvas(canvas).pixelColor(sample) == face,
+                    "leaving the button restores its resting surface");
+        }
+
+        auto* button = buttons.first();
+        const QPoint sample = button->mapTo(&canvas, QPoint(12, 4));
+        const QPoint center = button->mapTo(&canvas, button->rect().center());
+        button->setEnabled(false);
+        pointer(QEvent::MouseMove, center);
+        require(renderCanvas(canvas).pixelColor(sample) == face,
+                "disabled actions have no hover feedback");
+        button->setEnabled(true);
+    };
+    auto& themes = adqt::theme::ThemeManager::instance();
+    for (auto scheme : {adqt::theme::ThemeScheme::Light, adqt::theme::ThemeScheme::Dark}) {
+        adqt::theme::ThemeOverride scope;
+        scope.scheme = scheme;
+        themes.setScopeOverride(&canvas, scope);
+        const auto tokens = themes.resolveTheme(&canvas);
+        checkFeedback(tokens.colorBgContainer, tokens);
+    }
+    themes.clearScopeOverride(&canvas);
+    const QColor customFace(35, 45, 60);
+    QPalette customPalette;
+    customPalette.setColor(QPalette::Button, customFace);
+    customPalette.setColor(QPalette::ButtonText, QColor(234, 212, 178));
+    canvas.setPalette(customPalette);
+    const auto darkConfig = adqt::theme::defaultThemeConfig(adqt::theme::ThemeScheme::Dark);
+    checkFeedback(customFace, adqt::theme::resolveThemeValues(darkConfig));
+    const QPoint corner = toolbar->pos();
+    pointer(QEvent::MouseButtonPress, corner, Qt::LeftButton, Qt::LeftButton);
+    pointer(QEvent::MouseButtonRelease, corner, Qt::LeftButton);
+    require(!canvas.serialNumberToolbarState().visible,
+            "clicking the transparent corner reaches the canvas and deselects the badge");
 }
 
 void rotationHandleCursorMatchesTheReferencePlatformBehavior() {
@@ -1600,6 +1762,14 @@ void rotationHandleCursorMatchesTheReferencePlatformBehavior() {
 
 int main(int argc, char** argv) {
     QApplication application(argc, argv);
+    if (application.arguments().contains(QStringLiteral("--serial-toolbar-interaction-only"))) {
+        serialToolbarRoundsItsSurfaceAndShowsPointerFeedback();
+        return 0;
+    }
+    if (application.arguments().contains(QStringLiteral("--serial-toolbar-icons-only"))) {
+        serialToolbarGlyphsMatchTheirApprovedGeometry();
+        return 0;
+    }
     if (application.arguments().contains(QStringLiteral("--crosshair-factory-only"))) {
         customCrosshairFactoryPreservesLayersAndLifecycle();
         customCrosshairFactoryRefreshesHostDisplayScaleWithoutCursorChurn();
@@ -1644,6 +1814,10 @@ int main(int argc, char** argv) {
         renderStateCleanupPreservesDocument();
         return 0;
     }
+    if (application.arguments().contains(QStringLiteral("--free-draw-continuation-only"))) {
+        freeDrawContinuationRendersOneStrokeAndActivatedEndpoint();
+        return 0;
+    }
     freeDrawContinuationRendersOneStrokeAndActivatedEndpoint();
     brushEraserCreationStylesPreserveInteractionAndPeers();
     backgroundEraserGesturesRestorePixelsAndHistory();
@@ -1670,5 +1844,6 @@ int main(int argc, char** argv) {
     cornerRadiusCursorMatchesTheApprovedSvg();
     cornerRadiusCursorUsesItsTargetDevicePixelRatio();
     serialToolbarGlyphsMatchTheirApprovedGeometry();
+    serialToolbarRoundsItsSurfaceAndShowsPointerFeedback();
     return 0;
 }

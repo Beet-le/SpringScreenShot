@@ -26,6 +26,10 @@
 #include <QPainter>
 #include <QTransform>
 
+#ifdef Q_OS_WIN
+#include "snow_shot/platform/windows/extendedfilepath.h"
+#endif
+
 namespace snow_shot::image_codec {
 namespace {
 
@@ -219,6 +223,22 @@ uint8_t bridgeAlphaContent(snow::image::AlphaContent value) noexcept {
         return SNOW_SHOT_IMAGE_CODEC_ALPHA_NON_OPAQUE;
     }
     return SNOW_SHOT_IMAGE_CODEC_ALPHA_OPAQUE;
+}
+
+bool encoderUsesVerifiedAlpha(snow::image::Format format) noexcept {
+    using snow::image::Format;
+    switch (format) {
+    case Format::png:
+    case Format::ico: // ICO and CUR encode their entries as PNG.
+    case Format::cur:
+    case Format::jpeg:
+    case Format::heif:
+    case Format::avif:
+    case Format::jxl:
+        return true;
+    default:
+        return false;
+    }
 }
 
 SnowShotImageCodecEncodeOptions bridgeOptions(snow::image::Format format,
@@ -427,6 +447,8 @@ std::optional<snow::image::EncoderInfo> encoderInfo(snow::image::Format format) 
     result.effort = encoderOptionRange(bridge.effort);
     result.lossless_effort = encoderOptionRange(bridge.lossless_effort);
     result.compression_level = encoderOptionRange(bridge.compression_level);
+    result.limits = {bridge.maximum_width, bridge.maximum_height, bridge.maximum_frames,
+                     bridge.maximum_pixels};
     return result;
 }
 
@@ -485,7 +507,7 @@ bool encodeToDevice(const ScreenshotImageRowSource& source, QIODevice* device,
     bridgeSink.seekable = device->isSequential() ? 0 : 1;
 
     auto verifiedOptions = options;
-    if (!verifiedOptions.verified_alpha_content) {
+    if (!verifiedOptions.verified_alpha_content && encoderUsesVerifiedAlpha(format)) {
         switch (source.verifiedAlphaContent()) {
         case ScreenshotImageAlphaContent::Opaque:
             verifiedOptions.verified_alpha_content = snow::image::AlphaContent::opaque;
@@ -789,8 +811,9 @@ ScreenshotImageRowSource resizedRowSource(ScreenshotImageRowSource source, QSize
     if (source.classifyAlpha) {
         // Resampling can discard transparent samples or round their alpha to 255. Only a
         // proof of opacity survives without examining the resized pixels themselves.
-        result.classifyAlpha = [classify = source.classifyAlpha] {
-            return classify() == ScreenshotImageAlphaContent::Opaque
+        result.classifyAlpha = [classify =
+                                    source.classifyAlpha](const std::function<bool()>& cancel) {
+            return classify(cancel) == ScreenshotImageAlphaContent::Opaque
                        ? ScreenshotImageAlphaContent::Opaque
                        : ScreenshotImageAlphaContent::Unknown;
         };
@@ -830,7 +853,7 @@ ScreenshotImageRowSource srgbRowSource(const QImage& image) {
             ScreenshotImageAlphaContent content = ScreenshotImageAlphaContent::Unknown;
         };
         auto opacity = std::make_shared<Opacity>();
-        source.classifyAlpha = [image, opacity] {
+        source.classifyAlpha = [image, opacity](const std::function<bool()>&) {
             std::call_once(opacity->once,
                            [&] { opacity->content = detail::imageAlphaContent(image); });
             return opacity->content;
@@ -1027,6 +1050,39 @@ QSize inspectCanvasSize(const QByteArray& encoded, snow::image::Format expectedF
         information.height > static_cast<uint32_t>(std::numeric_limits<int>::max()))
         return {};
     return QSize(static_cast<int>(information.width), static_cast<int>(information.height));
+}
+
+bool validatePngFile(const QString& path, QSize expectedSize,
+                     const AnimationCancellationCheck& cancelled) {
+    if (expectedSize.isEmpty() || (cancelled && cancelled()))
+        return false;
+    struct Validation {
+        QSize size;
+        const AnimationCancellationCheck& cancelled;
+    } validation{expectedSize, cancelled};
+    const SnowShotImageCodecRgba8Sink sink{
+        sizeof(SnowShotImageCodecRgba8Sink),
+        SNOW_SHOT_IMAGE_CODEC_ABI_VERSION,
+        &validation,
+        [](void* context, uint32_t width, uint32_t height) -> int32_t {
+            const auto& size = static_cast<const Validation*>(context)->size;
+            return width == static_cast<uint32_t>(size.width()) &&
+                   height == static_cast<uint32_t>(size.height());
+        },
+        nullptr,
+        [](void*, uint32_t, uint32_t, uint64_t, const uint8_t*, uint64_t) -> int32_t { return 1; },
+        [](void* context) -> int32_t {
+            const auto& stopped = static_cast<const Validation*>(context)->cancelled;
+            return stopped && stopped();
+        }};
+#ifdef Q_OS_WIN
+    const auto encodedPath = platform::windows::extendedFilePath(path).toUtf8();
+#else
+    const auto encodedPath = path.toUtf8();
+#endif
+    return snow_shot_image_codec_decode_file_rgba8_stream(encodedPath.constData(),
+                                                          SNOW_SHOT_IMAGE_CODEC_FORMAT_PNG, 0,
+                                                          &sink, nullptr, 0) != 0;
 }
 
 QImage decodeFile(const QString& path, snow::image::Format expectedFormat) {

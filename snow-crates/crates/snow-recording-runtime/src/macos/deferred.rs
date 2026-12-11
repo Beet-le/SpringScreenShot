@@ -19,7 +19,7 @@ pub(crate) fn run_capture(
     commands: Receiver<Command>,
     state: Arc<AtomicU8>,
     ready: Sender<()>,
-    stop_boundary: Arc<Mutex<Option<Instant>>>,
+    stop_boundary: Arc<OnceLock<Instant>>,
     control_clock: Arc<Mutex<Option<RecordingClock>>>,
     capture_controls: DeferredCaptureControls,
 ) -> Result<CaptureProduct> {
@@ -87,17 +87,11 @@ pub(crate) fn run_capture(
                 match command {
                     Command::Pause(at) if !paused => {
                         recording.pause_capture_at(at);
-                        if let Some(audio) = &audio {
-                            audio.pause();
-                        }
                         input.reset(&clock, at)?;
                         paused = true;
                     }
                     Command::Resume(at) if paused => {
-                        recording.resume_capture();
-                        if let Some(audio) = &audio {
-                            audio.resume();
-                        }
+                        recording.resume_capture(at);
                         input.reset(&clock, at)?;
                         paused = false;
                         since = at;
@@ -116,7 +110,7 @@ pub(crate) fn run_capture(
             if state.load(Ordering::Acquire) == 3 {
                 return Err(ScreenRecorderError::ExportCanceled);
             }
-            if let Some(at) = *stop_boundary.lock().unwrap_or_else(|e| e.into_inner()) {
+            if let Some(at) = stop_boundary.get().copied() {
                 stop = Some(at);
                 break;
             }
@@ -129,9 +123,10 @@ pub(crate) fn run_capture(
                 recording.step(schedule.wait(clock.active_elapsed_duration(Instant::now())))?;
             match event {
                 NativeRecordingEvent::Frame { pts } => {
-                    capture_controls
-                        .viewport
-                        .publish(Some(recording.source_transform()));
+                    capture_controls.viewport.publish(
+                        recording.accepted_transform,
+                        recording.accepted_follow_sample,
+                    );
                     frame_index.push(pts)?;
                     admitted = true;
                 }
@@ -140,7 +135,7 @@ pub(crate) fn run_capture(
                 }
                 NativeRecordingEvent::Configuration { .. } | NativeRecordingEvent::Idle => {}
             }
-            if let Some(at) = *stop_boundary.lock().unwrap_or_else(|e| e.into_inner()) {
+            if let Some(at) = stop_boundary.get().copied() {
                 stop = Some(at);
                 break;
             }
@@ -154,6 +149,7 @@ pub(crate) fn run_capture(
             {
                 let slot_ms = (u128::from(slot.pts) * 1000 / u128::from(config.output_fps)) as u64;
                 let at = Instant::now();
+                input.write_pointer_samples(&clock, slot.at, None)?;
                 input.begin_slot(slot_ms);
                 let transform = recording.source_transform();
                 if input.update_geometry(
@@ -169,7 +165,6 @@ pub(crate) fn run_capture(
                     last_cursor = None;
                 }
                 input.drain(&clock, false, since, None)?;
-                let mut captured_pointer = None;
                 if let Some(cursor) = &mut cursor {
                     let sample = cursor.sample().map_err(native_error)?;
                     let transform = recording.source_transform();
@@ -216,7 +211,6 @@ pub(crate) fn run_capture(
                         }
                     }
                     let (x, y) = point.unwrap_or((0, 0));
-                    captured_pointer = Some(point);
                     input.native_cursor(
                         &clock,
                         at,
@@ -230,12 +224,12 @@ pub(crate) fn run_capture(
                         },
                     )?;
                 }
-                input.pointer(&clock, at, captured_pointer, slot_ms)?;
                 input.end_slot();
             }
         }
         Ok(())
     })();
+    input.stop_pointer_samples();
     if let Err(error) = capture_result {
         return Err(recording.preserve_failure(error));
     }
@@ -246,11 +240,15 @@ pub(crate) fn run_capture(
         .div_ceil(1_000_000)
         .max(1) as u64;
     recording.freeze_source(stop);
+    if let Some(audio) = &audio {
+        audio.stop_at(stop);
+    }
     if let Some(webcam) = webcam {
         webcam.finish(duration_ms);
     }
     input
-        .drain(&clock, true, since, Some(stop))
+        .write_pointer_samples(&clock, clock.active_elapsed_duration(stop), Some(stop))
+        .and_then(|()| input.drain(&clock, true, since, Some(stop)))
         .map_err(|error| recording.preserve_failure(error))?;
     if !admitted {
         return Err(ScreenRecorderError::Encode(

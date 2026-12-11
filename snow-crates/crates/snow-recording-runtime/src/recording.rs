@@ -22,7 +22,7 @@ use snow_pipeline::{
 };
 use snow_recording_model::{
     BundleAssetKind, LocalRecordingPaths, PauseInterval, RecordingArtifact, RecordingBundleAsset,
-    SessionManifest, write_mouse_records, write_recording_bundle,
+    SessionManifest, write_mouse_records, write_recording_bundle_with_compact_audio,
 };
 use uuid::Uuid;
 
@@ -338,7 +338,7 @@ impl RecordingSession {
                 path: &track.path,
             });
         }
-        write_recording_bundle(&self.layout.bundle_path, &manifest, &assets)?;
+        write_recording_bundle_with_compact_audio(&self.layout.bundle_path, &manifest, &assets)?;
 
         if !self.config.keep_temp_files && self.layout.session_dir.exists() {
             // The bundle is complete and is now the authoritative recording.
@@ -915,6 +915,7 @@ fn new_recording_worker(
     let mut control_stop = false;
     let mut last_observed_ts_ms: Option<u64> = None;
     let mut enqueue_error: Option<ScreenRecorderError> = None;
+    let mut first_frame_timeout = None;
 
     loop {
         while let Ok(cmd) = control_rx.try_recv() {
@@ -1011,6 +1012,9 @@ fn new_recording_worker(
                             &mut invalid_config_error,
                             &mut video_ended,
                         );
+                        if err.first_frame_timeout_kind().is_some() {
+                            first_frame_timeout = Some(err);
+                        }
                     }
                     CaptureEvent::FramesDropped { count, .. } => {
                         if let Some(last) = last_observed_ts_ms {
@@ -1091,6 +1095,9 @@ fn new_recording_worker(
                         &mut invalid_config_error,
                         &mut video_ended,
                     );
+                    if err.first_frame_timeout_kind().is_some() {
+                        first_frame_timeout = Some(err);
+                    }
                 }
                 CaptureEvent::ResolutionChanged { .. } => {}
             },
@@ -1110,7 +1117,12 @@ fn new_recording_worker(
         video_handle,
         final_ts_ms,
         enqueue_error.take(),
-    )?;
+    );
+    if let Some(error) = first_frame_timeout {
+        let _ = finish_audio_recording_if_available(audio_recording);
+        return Err(error.into());
+    }
+    let video_outcome = video_outcome?;
 
     let mouse_store = cursor.into_mouse_store();
     let audio_artifact = finish_audio_recording_if_available(audio_recording);
@@ -1683,6 +1695,80 @@ mod tests {
 
         assert!(session_dir.exists());
         assert!(bundle_path.exists());
+    }
+
+    #[test]
+    fn stopped_editable_recording_packs_audio_before_removing_temporary_files() {
+        use snow_audio_recorder::RecordedAudioTrack;
+        use snow_recording_model::{AudioSampleFormat, AudioTrackManifest, AudioTrackRole};
+
+        let output = tempfile::tempdir().unwrap();
+        let session = RecordingSession::create(RecordingConfig {
+            output_dir: output.path().to_path_buf(),
+            keep_temp_files: false,
+            ..RecordingConfig::default()
+        })
+        .unwrap();
+        let video = b"encoded video payload";
+        fs::write(&session.layout.bundle_path, video).unwrap();
+        fs::write(&session.layout.video_index_path, VIDEO_INDEX_MAGIC).unwrap();
+        snow_recording_model::write_mouse_records(
+            &session.layout.mouse_path,
+            &snow_recording_model::MouseStore::new(),
+        )
+        .unwrap();
+        let pcm = vec![0; 64 * 1024];
+        let track_path = session.layout.session_dir.join("microphone.pcm");
+        fs::write(&track_path, &pcm).unwrap();
+        let (control_tx, control_rx) = crossbeam_channel::bounded(1);
+        let worker_handle = std::thread::spawn(move || {
+            assert!(matches!(control_rx.recv().unwrap(), ControlCommand::Stop));
+            Ok(WorkerOutcome {
+                geometry: Vec::new(),
+                width: 16,
+                height: 16,
+                pause_intervals: Vec::new(),
+                audio_artifact: AudioRecordingArtifact {
+                    tracks: vec![RecordedAudioTrack {
+                        manifest: AudioTrackManifest {
+                            track_id: "microphone".into(),
+                            role: AudioTrackRole::MicrophoneInput,
+                            asset_id: "microphone".into(),
+                            sample_rate_hz: 48_000,
+                            channels: 2,
+                            sample_format: AudioSampleFormat::PcmS16Le,
+                            duration_frames: 16_384,
+                            recorded: true,
+                        },
+                        path: track_path,
+                        discontinuities: Vec::new(),
+                    }],
+                },
+            })
+        });
+        *session.lock_runtime().unwrap() = Some(RuntimeHandles {
+            control_tx,
+            worker_handle,
+        });
+        let staging = session.layout.session_dir.clone();
+        let artifact = session.stop().unwrap();
+        assert!(!staging.exists());
+        let footer =
+            snow_recording_model::read_recording_bundle_footer(&artifact.bundle_path).unwrap();
+        assert_eq!(footer.video_payload_len, video.len() as u64);
+        assert_eq!(
+            footer.audio_track("microphone").unwrap().kind,
+            BundleAssetKind::PackedAudioTrack
+        );
+        assert_eq!(
+            snow_recording_model::read_recording_bundle_asset(
+                &artifact.bundle_path,
+                BundleAssetKind::AudioTrack,
+                Some("microphone"),
+            )
+            .unwrap(),
+            Some(pcm),
+        );
     }
 
     #[test]

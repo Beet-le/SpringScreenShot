@@ -92,6 +92,12 @@ class WindowShortcutManager final : public QObject {
     [[nodiscard]] bool setKeyCombinations(BindingHandle handle,
                                           const QList<QKeyCombination>& keyCombinations);
     [[nodiscard]] bool removeBinding(BindingHandle handle);
+    using HeldKeyQuery = std::function<bool(const shortcuts::ShortcutBinding&)>;
+    // Adopt only this held action when focus arrives after its physical press.
+    void reconcileHeldBinding(BindingHandle handle, QWidget* receiver,
+                              Qt::KeyboardModifiers modifiers,
+                              Qt::KeyboardModifiers activationModifiers,
+                              const HeldKeyQuery& held = {});
 
     [[nodiscard]] static QList<QKeyCombination>
     keyCombinationsFromBindings(const shortcuts::ShortcutBindingList& shortcuts);
@@ -102,6 +108,7 @@ class WindowShortcutManager final : public QObject {
     // Returns whether keyboard focus belongs to an editable text control.
     // Read-only text surfaces remain eligible for window command shortcuts.
     [[nodiscard]] static bool focusAcceptsTextInput(QWidget* focusWidget);
+    [[nodiscard]] static bool shortcutPreservesTextEditing(const QKeyEvent& event);
     [[nodiscard]] static bool inputTargetsPopup(const ActivationContext& context);
 
   protected:

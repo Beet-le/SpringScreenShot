@@ -43,6 +43,7 @@ namespace {
 constexpr auto kRecognitionMessageKey = "screenshot-ocr-recognition";
 constexpr auto kModelDownloadMessageKey = "screenshot-ocr-model-download";
 constexpr auto kStatusMessageKey = "screenshot-ocr-status";
+constexpr auto kFullTextCopyMessageKey = "screenshot-ocr-copy";
 
 ScreenshotToolPalette::Tool paletteTool(ScreenshotActiveTool tool) {
     switch (tool) {
@@ -125,6 +126,10 @@ ScreenshotOcrController::ScreenshotOcrController(ScreenshotOcrControllerContext 
       m_messages(std::make_unique<ScreenshotMessageService>(
           m_context.displaySession, m_context.geometry, m_context.selection,
           [this]() { return m_context.overlayCoordinator.toolbar(); })) {
+    createSession();
+}
+
+void ScreenshotOcrController::createSession() {
     m_session = std::make_unique<ScreenshotRecognitionSessionController>(
         &m_context.recognition, m_context.qrRecognition, m_context.tableRecognition,
         ScreenshotRecognitionSessionActions{
@@ -226,13 +231,13 @@ ScreenshotOcrController::ScreenshotOcrController(ScreenshotOcrControllerContext 
                 }
             },
             [this](const QString& message) {
-                if (m_context.captureState.presentationSuppressed)
+                if (m_context.captureState.presentationSuppressed || m_explicitCopyPublication)
                     return;
                 m_messages->loading(QString::fromLatin1(kModelDownloadMessageKey), message, {},
                                     m_recognitionWindow.data());
             },
             [this](const QString& message) {
-                if (m_context.captureState.presentationSuppressed)
+                if (m_context.captureState.presentationSuppressed || m_explicitCopyPublication)
                     return;
                 m_messages->loading(QString::fromLatin1(kRecognitionMessageKey), message, {},
                                     m_recognitionWindow.data());
@@ -307,7 +312,7 @@ ScreenshotOcrController::ScreenshotOcrController(ScreenshotOcrControllerContext 
                     m_filteredCanvasRect, m_context.selection.resultStyle(), true);
                 if (snapshot) {
                     snapshot->layoutCompaction = m_context.selection.exportLayoutCompaction();
-                    if (snapshot->resultStyle.backgroundOpacityPercent > 0) {
+                    if (snapshot->resultStyle.shouldRenderBackground()) {
                         m_context.displaySession.forEachImageSource(
                             [&](qsizetype, const CapturedDisplayModel& display) {
                                 for (const auto& layer : screenshotDisplayImageLayers(
@@ -334,18 +339,38 @@ ScreenshotOcrController::ScreenshotOcrController(ScreenshotOcrControllerContext 
             },
             {},
             Qt::ApplicationModal,
+            [this](ScreenshotRecognitionCopy intent) {
+                if (intent == ScreenshotRecognitionCopy::Result)
+                    return copyRecognitionAndEndCapture(intent);
+                return copyRecognitionToClipboard(intent);
+            },
+            [this](const QString& message) {
+                if (m_context.captureState.presentationSuppressed)
+                    return;
+                const auto key = QString::fromLatin1(kFullTextCopyMessageKey);
+                if (message.isEmpty())
+                    m_messages->destroy(key);
+                else
+                    m_messages->loading(key, message, {}, m_recognitionWindow.data());
+            },
+            [this](bool available) {
+                if (auto* toolbar = m_context.overlayCoordinator.toolbar()) {
+                    if (auto* palette = toolbar->palette())
+                        palette->setTextRecognitionModelAvailable(available);
+                }
+            },
         },
         this);
     connect(m_session.get(), &ScreenshotRecognitionSessionController::textEditingChanged, this,
             &ScreenshotOcrController::textEditingChanged);
     connect(m_session.get(), &ScreenshotRecognitionSessionController::textResultChanged, this,
             [this](bool available) {
-                // This explicit action takes precedence over the configurable OCR follow-up.
-                if (m_explicitCopyPublication) {
-                    if (available && m_active && m_mode == Mode::Text)
-                        scheduleCopyRecognitionAndEndCapture();
+                // An existing translation workflow still needs its OCR-to-translation handoff.
+                if (m_explicitCopyPublication &&
+                    (!available ||
+                     m_context.interaction.activeTool() != ScreenshotActiveTool::TextTranslation ||
+                     m_session->originalText().trimmed().isEmpty()))
                     return;
-                }
                 emit textResultChanged(available);
             });
     connect(m_session.get(), &ScreenshotRecognitionSessionController::textDraftChanged, this,
@@ -373,6 +398,11 @@ bool ScreenshotOcrController::active() const {
     return m_active;
 }
 
+bool ScreenshotOcrController::ownsTextEditorInput(const QWidget* widget) const {
+    return m_active && m_mode == Mode::Text && editing() && m_recognitionWindow && widget &&
+           m_recognitionWindow->isAncestorOf(widget);
+}
+
 ScreenshotOcrController::Mode ScreenshotOcrController::mode() const {
     return m_mode;
 }
@@ -394,8 +424,47 @@ void ScreenshotOcrController::activate() {
     activateMode(Mode::Text);
 }
 
-void ScreenshotOcrController::activateAndCopy() {
-    activateMode(Mode::Text, false, true);
+void ScreenshotOcrController::activateAndCopy(bool translationAwaitingOcr) {
+    const QPointer<ScreenshotOcrController> self(this);
+    const auto publication =
+        ScreenshotClipboardService::reservePublication(QApplication::clipboard());
+    const QString key = currentCacheKey();
+    const bool translate = translationAwaitingOcr || translating();
+    if (m_active && m_mode == Mode::Text && m_session->hasTarget(key)) {
+        ++m_activationId;
+        m_explicitCopyPublication = publication;
+        m_session->suspendTextBackground();
+    } else {
+        activateMode(Mode::Text, translate, publication);
+    }
+    if (!self || m_explicitCopyPublication != publication)
+        return;
+    if (!m_active || !m_session->hasTarget(key)) {
+        finishExplicitCopy(publication);
+        return;
+    }
+    m_session->copyFullTextToClipboard(
+        translate ? ScreenshotRecognitionSessionController::FullTextResult::Translation
+                  : ScreenshotRecognitionSessionController::FullTextResult::Recognition,
+        publication, [this, publication, key](bool published) {
+            if (m_explicitCopyPublication != publication)
+                return;
+            if (!published || !m_context.endCaptureAfterTextCopy) {
+                finishExplicitCopy(publication);
+                return;
+            }
+            QTimer::singleShot(0, this, [this, publication, key] {
+                if (m_explicitCopyPublication != publication)
+                    return;
+                if (m_active && currentCacheKey() == key &&
+                    ScreenshotClipboardService::publicationCurrent(publication)) {
+                    const auto endCapture = m_context.endCaptureAfterTextCopy;
+                    endCapture();
+                } else {
+                    finishExplicitCopy(publication);
+                }
+            });
+        });
 }
 
 void ScreenshotOcrController::activateTextTranslation() {
@@ -429,16 +498,26 @@ void ScreenshotOcrController::activateImageConversion(SnowShotImageConversionFor
 }
 
 namespace {
-QImage clipRecognitionSelection(QImage image, const ScreenshotSelectionModel& selection) {
-    if (image.isNull() || selection.rectangular())
+QImage clipRecognitionSelection(QImage image, const std::optional<ScreenshotResultStyle>& style,
+                                int selectionWidth) {
+    if (image.isNull() || !style)
         return image;
-    auto style = selection.resultStyle();
-    const qreal scale = qreal(image.width()) / selection.pixelSelection().width();
-    style = ScreenshotResultCompositor::scaledStyle(style, scale);
-    style.shadowWidth = 0;
-    style.borderWidth = 0;
-    style.backgroundOpacityPercent = 0;
-    return ScreenshotResultCompositor::compose(image, style);
+    const qreal scale = qreal(image.width()) / selectionWidth;
+    auto scaled = ScreenshotResultCompositor::scaledStyle(*style, scale);
+    scaled.shadowWidth = 0;
+    scaled.borderWidth = 0;
+    scaled.backgroundOpacityPercent = 0;
+    return ScreenshotResultCompositor::compose(image, scaled);
+}
+
+std::optional<ScreenshotResultStyle>
+recognitionClipStyle(const ScreenshotSelectionModel& selection) {
+    return selection.rectangular() ? std::nullopt : std::optional(selection.resultStyle());
+}
+
+QImage clipRecognitionSelection(QImage image, const ScreenshotSelectionModel& selection) {
+    return clipRecognitionSelection(std::move(image), recognitionClipStyle(selection),
+                                    selection.pixelSelection().width());
 }
 } // namespace
 
@@ -457,8 +536,115 @@ QString ScreenshotOcrController::currentCacheKey() const {
             QCryptographicHash::hash(geometry, QCryptographicHash::Sha256).toHex()));
 }
 
-void ScreenshotOcrController::activateMode(Mode mode, bool textTranslation,
-                                           bool copyAndEndCapture) {
+ScreenshotRecognitionTarget
+ScreenshotOcrController::composeSessionTarget(const QString& key) const {
+    const auto selection = m_context.selection.pixelSelection();
+    QImage source = m_surfaceKey == key
+                        ? m_surfaceImage
+                        : clipRecognitionSelection(
+                              composeScreenshotSourceSelection(m_context.displaySession, selection),
+                              m_context.selection);
+    return {key, std::move(source), QRectF(selection),
+            key == m_importedTargetKey ? m_importedFormattedDocument : nullptr,
+            key == m_importedTargetKey ? m_importedPlainText : QString()};
+}
+
+std::unique_ptr<ScreenshotRecognitionSessionController> ScreenshotOcrController::releaseSession() {
+    auto background = std::move(m_session);
+    disconnect(background.get(), nullptr, this, nullptr);
+    createSession();
+    background->setParent(nullptr);
+    background->detachFromCapture();
+    return background;
+}
+
+std::unique_ptr<ScreenshotRecognitionSessionController>
+ScreenshotOcrController::takeTextCopySession(QString& error) {
+    const auto key = currentCacheKey();
+    if (m_session->hasTarget(key)) {
+        const QPointer<ScreenshotOcrController> lifetime(this);
+        const auto activation = m_activationId;
+        m_explicitCopyPublication = 0;
+        m_session->cancelFullTextCopy();
+        return lifetime && activation == m_activationId ? releaseSession() : nullptr;
+    }
+
+    const auto selection = m_context.selection.pixelSelection();
+    auto source = snapshotScreenshotSourceSelection(m_context.displaySession, selection);
+    if (!source.spec.isValid() || source.layers.isEmpty()) {
+        error = tr("Unable to read the selected screenshot");
+        return {};
+    }
+    if (!screenshotOcrImageWithinPixelLimit(source.spec.pixelSize)) {
+        error = QCoreApplication::translate(
+            "ScreenshotRecognitionSessionController",
+            "Text recognition is unavailable for screenshots larger than 4K");
+        return {};
+    }
+    auto background = std::make_unique<ScreenshotRecognitionSessionController>(
+        &m_context.recognition, nullptr, m_context.tableRecognition,
+        ScreenshotRecognitionSessionActions{});
+    background->setTarget({key, m_surfaceKey == key ? m_surfaceImage : QImage{}, QRectF(selection),
+                           key == m_importedTargetKey ? m_importedFormattedDocument : nullptr,
+                           key == m_importedTargetKey ? m_importedPlainText : QString()});
+    if (background->hasTarget())
+        return background;
+
+    const auto style = recognitionClipStyle(m_context.selection);
+    const auto pixels = source.spec.pixelSize;
+    const qint64 rasterBytes = qint64(pixels.width()) * pixels.height() * 4;
+    const qint64 workingBytes = style ? rasterBytes * 4 : rasterBytes;
+    if (!background->prepareFullTextCopyImage(
+            [source = std::move(source), style](const ScreenshotExportCancellation& cancellation) {
+                if (cancellation.isCancellationRequested())
+                    return ScreenshotExportTaskResult::failure(
+                        ScreenshotExportFailureStage::Cancelled, {});
+                ScreenshotExportTaskResult result;
+                result.image = clipRecognitionSelection(source.render(), style,
+                                                        source.spec.canvasRect.width());
+                return result;
+            },
+            workingBytes)) {
+        error = QCoreApplication::translate("ScreenshotController",
+                                            "The screenshot export queue is full");
+        return {};
+    }
+    return background;
+}
+
+std::unique_ptr<ScreenshotRecognitionSessionController>
+ScreenshotOcrController::takeResultCopySession(
+    ScreenshotClipboardService::PublicationId publication, CopyPrepared prepared, QString& error) {
+    const QPointer<ScreenshotOcrController> lifetime(this);
+    const auto activation = m_activationId;
+    auto* session = m_session.get();
+    // A cached result may finish inside prepareClipboardCopyForExport. Deliver the
+    // immutable payload after the caller has detached the capture in either case.
+    auto deliver = [session, prepared = std::move(prepared)](std::unique_ptr<QMimeData> mime,
+                                                             QString reason) {
+        QTimer::singleShot(
+            0, session,
+            [session, prepared, mime = std::move(mime), reason = std::move(reason)]() mutable {
+                prepared(session, std::move(mime), std::move(reason));
+            });
+    };
+    const bool accepted = session->prepareClipboardCopyForExport(
+        ScreenshotRecognitionCopy::Result, m_presentation.get(), publication, std::move(deliver));
+    if (!lifetime || activation != m_activationId || m_session.get() != session)
+        return {};
+    if (!accepted) {
+        error = session->clipboardUnavailableMessage();
+        return {};
+    }
+    m_explicitCopyPublication = 0;
+    session->cancelFullTextCopy();
+    if (!lifetime || activation != m_activationId || m_session.get() != session)
+        return {};
+    return releaseSession();
+}
+
+void ScreenshotOcrController::activateMode(
+    Mode mode, bool textTranslation, ScreenshotClipboardService::PublicationId copyPublication) {
     const int sessionMode = mode == Mode::Document   ? 6
                             : mode == Mode::Text     ? 0
                             : mode == Mode::Table    ? 1
@@ -477,11 +663,12 @@ void ScreenshotOcrController::activateMode(Mode mode, bool textTranslation,
         return;
     }
 
-    ++m_activationId;
-    m_explicitCopyPublication =
-        copyAndEndCapture
-            ? ScreenshotClipboardService::reservePublication(QApplication::clipboard())
-            : 0;
+    const auto activation = ++m_activationId;
+    m_explicitCopyPublication = copyPublication;
+    const QPointer<ScreenshotOcrController> self(this);
+    m_session->cancelFullTextCopy();
+    if (!self || activation != m_activationId)
+        return;
     if (!m_active) {
         m_previousTool = m_context.interaction.activeTool();
         m_canvasStates.clear();
@@ -543,149 +730,82 @@ void ScreenshotOcrController::activateMode(Mode mode, bool textTranslation,
     const QString key = currentCacheKey();
     QElapsedTimer composition;
     composition.start();
-    QImage source = m_surfaceKey == key
-                        ? m_surfaceImage
-                        : clipRecognitionSelection(
-                              composeScreenshotSourceSelection(m_context.displaySession, selection),
-                              m_context.selection);
+    auto target = composeSessionTarget(key);
     if (mode == Mode::Table) {
         snow_shot::diagnostics::logEvent(QStringLiteral("snow_shot.capture"),
                                          QStringLiteral("table.source_prepared"),
                                          {{QStringLiteral("composition_ms"), composition.elapsed()},
-                                          {QStringLiteral("width"), source.width()},
-                                          {QStringLiteral("height"), source.height()}});
+                                          {QStringLiteral("width"), target.image.width()},
+                                          {QStringLiteral("height"), target.image.height()}});
     }
-    if (source.isNull()) {
+    if (!target.isValid()) {
         showStatus(tr("Unable to read the selected screenshot"), true);
         restorePreviousToolAfterFailure();
         return;
     }
-    m_session->setTarget(ScreenshotRecognitionTarget{
-        key, std::move(source), QRectF(selection),
-        key == m_importedTargetKey ? m_importedFormattedDocument : nullptr,
-        key == m_importedTargetKey ? m_importedPlainText : QString()});
-    m_session->activate(static_cast<ScreenshotRecognitionSessionController::Mode>(mode));
+    m_session->setTarget(std::move(target));
+    m_session->activate(static_cast<ScreenshotRecognitionSessionController::Mode>(mode), 0,
+                        copyPublication != 0);
 }
 
 void ScreenshotOcrController::scheduleCopyRecognitionAndEndCapture() {
     // A cached result is published inside tool activation. Ending the capture there
     // invalidates the recognition cache while activation is still using it.
-    QTimer::singleShot(
-        0, this, [this, activation = m_activationId, publication = m_explicitCopyPublication] {
-            if (activation != m_activationId || publication != m_explicitCopyPublication ||
-                !m_active || m_mode != Mode::Text || !hasTextResult())
-                return;
-            if (publication) {
-                const auto finish = [this, activation, publication](bool published) {
-                    if (activation != m_activationId || publication != m_explicitCopyPublication)
-                        return;
-                    m_explicitCopyPublication = 0;
-                    if (published) {
-                        m_context.cancelCapture();
-                    } else if (m_presentation && !editing()) {
-                        applyOcrBackgroundToOverlays(m_presentation);
-                        m_session->renderTextBackground();
-                    }
-                };
-                if (!m_session->copySourceTextToClipboard(publication, finish))
-                    finish(false);
-            } else if (!translating()) {
-                static_cast<void>(copyRecognitionToClipboard(true, /*copyFullTextResult=*/true));
-            }
-        });
+    QTimer::singleShot(0, this, [this, activation = m_activationId] {
+        if (activation == m_activationId && !m_explicitCopyPublication && m_active &&
+            m_mode == Mode::Text && hasTextResult() && !translating())
+            static_cast<void>(copyRecognitionAndEndCapture(ScreenshotRecognitionCopy::SourceText));
+    });
 }
 
-bool ScreenshotOcrController::copyRecognitionToClipboard(bool endCapture, bool copyFullTextResult,
-                                                         std::function<void(QImage)> copyImage) {
-    if (!m_active || QApplication::clipboard() == nullptr) {
+void ScreenshotOcrController::finishExplicitCopy(quint64 publication) {
+    if (!publication || publication != m_explicitCopyPublication)
+        return;
+    m_explicitCopyPublication = 0;
+    if (m_presentation && !editing()) {
+        applyOcrBackgroundToOverlays(m_presentation);
+        m_session->renderTextBackground();
+    }
+}
+
+bool ScreenshotOcrController::copyRecognitionToClipboard(ScreenshotRecognitionCopy intent) {
+    m_session->cancelFullTextCopy();
+    return m_active && m_session->copyToClipboard(intent, m_presentation.get());
+}
+
+bool ScreenshotOcrController::copyRecognitionAndEndCapture(ScreenshotRecognitionCopy intent,
+                                                           bool userInitiated) {
+    const auto commit = m_context.commitCaptureCopy;
+    auto* clipboard = QApplication::clipboard();
+    if (!m_active || !clipboard || !commit)
         return false;
-    }
-    const auto smartPublication = ScreenshotClipboardService::reservePublication();
-    const QPointer<ScreenshotOcrController> smartGuard(this);
-    const auto smartActivation = m_activationId;
-    if (m_session->prepareSmartClipboard(
-            m_presentation.get(), copyFullTextResult,
-            [smartGuard, smartActivation, smartPublication, endCapture](auto mime) {
-                if (!smartGuard || !smartGuard->m_active ||
-                    smartActivation != smartGuard->m_activationId)
-                    return;
-                static_cast<void>(ScreenshotClipboardService::commitMimeData(
-                    QApplication::clipboard(), smartGuard, mime.release(), smartPublication,
-                    [smartGuard, smartActivation, endCapture](const auto& result) {
-                        if (!smartGuard || !smartGuard->m_active ||
-                            smartActivation != smartGuard->m_activationId)
-                            return;
-                        if (!result.succeeded())
-                            smartGuard->showStatus(result.errorString(), true);
-                        else if (endCapture && !result.superseded)
-                            smartGuard->m_context.cancelCapture();
-                    }));
-            }))
-        return true;
-#if SNOW_SHOT_ENABLE_DOCUMENT_RECOGNITION
-    if (m_session->mode() == ScreenshotRecognitionSessionController::Mode::Document) {
-        const auto request = m_session->documentCopyRequest();
-        const auto publication = ScreenshotClipboardService::reservePublication();
-        const QPointer<ScreenshotOcrController> guard(this);
-        const auto activation = m_activationId;
-        const auto current = [guard, activation] {
-            return guard && guard->m_active && activation == guard->m_activationId;
-        };
-        return request
-            .start(this,
-                   [current, guard, publication, endCapture](auto mime, const QString& error) {
-                       if (!current())
-                           return;
-                       if (!mime) {
-                           if (!error.isEmpty())
-                               guard->showStatus(error, true);
-                           return;
-                       }
-                       static_cast<void>(ScreenshotClipboardService::commitMimeData(
-                           QApplication::clipboard(), guard, mime.release(), publication,
-                           [current, guard, endCapture](ScreenshotClipboardCommitResult result) {
-                               if (!current())
-                                   return;
-                               if (!result.succeeded())
-                                   guard->showStatus(result.errorString(), true);
-                               else if (endCapture && !result.superseded)
-                                   guard->m_context.cancelCapture();
-                           }));
-                   })
-            .isValid();
-    }
-    static_cast<void>(ScreenshotClipboardService::reservePublication());
-#endif
-    if (m_session->tableModeActive()) {
-        if (m_recognitionWindow != nullptr) {
-            m_recognitionWindow->commitActiveTableEdit();
-        }
-    }
-    // Conversion toolbar Copy exports source; selection Copy is handled inside the preview.
-    const bool resolveTranslation = copyImage && m_session->translating();
-    const bool copied = !resolveTranslation && !copyFullTextResult &&
-                        !m_session->conversionModeActive() && m_recognitionWindow != nullptr &&
-                        m_recognitionWindow->copyVisibleContentToClipboard();
-    if (!copied) {
-        std::unique_ptr<QMimeData> mimeData =
-            m_session->recognitionClipboardMimeData(m_presentation.get(), copyFullTextResult);
-        if (mimeData == nullptr) {
-            if (m_session->translating())
-                showStatus(QCoreApplication::translate("ScreenshotRecognitionSessionController",
-                                                       "Unable to copy translation results"),
-                           true);
-            return false;
-        }
-        if (copyImage && mimeData->hasImage()) {
-            copyImage(qvariant_cast<QImage>(mimeData->imageData()));
-            return true;
-        }
-        QApplication::clipboard()->setMimeData(mimeData.release(), QClipboard::Clipboard);
-    }
-    if (endCapture) {
-        m_context.cancelCapture();
-    }
-    return true;
+    m_session->cancelFullTextCopy();
+    const auto publication = ScreenshotClipboardService::reservePublication(clipboard);
+
+    const QPointer<ScreenshotOcrController> self(this);
+    const auto active = [self, activation = m_activationId] {
+        return self && self->m_active && self->m_activationId == activation;
+    };
+    const auto failed = [self, active, publication](const QString& error) {
+        if (!active())
+            return;
+        if (ScreenshotClipboardService::publicationCurrent(publication))
+            self->showStatus(
+                error.isEmpty() ? self->m_session->clipboardUnavailableMessage() : error, true);
+    };
+    const bool accepted = m_session->prepareClipboardCopyForExport(
+        intent, m_presentation.get(), publication,
+        [active, publication, userInitiated, commit, failed](auto mime, const QString& error) {
+            if (!active())
+                return;
+            if (mime && ScreenshotClipboardService::publicationCurrent(publication) &&
+                commit(std::move(mime), publication, userInitiated))
+                return;
+            failed(error);
+        });
+    if (!accepted)
+        failed({});
+    return accepted;
 }
 
 void ScreenshotOcrController::mergeTableSelection() {
@@ -732,12 +852,16 @@ void ScreenshotOcrController::beginTextEditing() {
     m_session->beginTextEditing();
 }
 
+void ScreenshotOcrController::toggleTextEditing() {
+    m_session->toggleTextEditing();
+}
+
 void ScreenshotOcrController::beginTextTranslation() {
     m_session->beginTextTranslation();
 }
 
-void ScreenshotOcrController::endTextEditing() {
-    m_session->endTextEditing();
+void ScreenshotOcrController::endTextTranslation() {
+    m_session->endTextTranslation();
 }
 
 void ScreenshotOcrController::openTranslationSettings() {
@@ -766,6 +890,10 @@ void ScreenshotOcrController::applyTextTranslationService(const QString& service
 
 void ScreenshotOcrController::applyTextPunctuation(const QString& value) {
     m_session->applyTextPunctuation(value);
+}
+
+bool ScreenshotOcrController::applyTextRecognitionModel(const QString& value, bool translate) {
+    return m_session->applyTextRecognitionModel(value, translate);
 }
 
 bool ScreenshotOcrController::editing() const {
@@ -863,6 +991,7 @@ void ScreenshotOcrController::deactivateForSelectionResize() {
 void ScreenshotOcrController::deactivateImpl(bool preserveRecognitionWindow) {
     ++m_activationId;
     m_explicitCopyPublication = 0;
+    m_session->cancelFullTextCopy();
     m_session->deactivate();
     if (!m_active && m_canvasStates.isEmpty() && m_recognitionWindow == nullptr) {
         return;
@@ -904,6 +1033,7 @@ void ScreenshotOcrController::invalidateSession() {
     m_importedTargetKey.clear();
     m_importedFormattedDocument.reset();
     m_importedPlainText.clear();
+    m_explicitCopyPublication = 0;
     m_session->invalidate();
     deactivate();
     m_presentation.reset();
@@ -1035,7 +1165,12 @@ bool ScreenshotOcrController::ensureRecognitionWindow() {
     }
     auto* window = new ScreenshotRecognitionWindow(
         ScreenshotRecognitionWindowActions{
-            [this]() { m_context.cancelCapture(); },
+            [this] {
+                if (m_context.requestCancelViaShortcut)
+                    m_context.requestCancelViaShortcut();
+                else
+                    m_context.cancelCapture();
+            },
             [this](const QString& text) { setTextDraft(text); },
             [this](const ScreenshotTableCommandState& state) {
                 m_session->handleTableCommandState(state);
@@ -1065,7 +1200,6 @@ bool ScreenshotOcrController::ensureRecognitionWindow() {
                 updateRecognitionWindowGeometry();
             },
             []() {},
-            [this]() { m_context.cancelCapture(); },
         },
         nullptr, ScreenshotRecognitionWindow::PresentationMode::TopLevelWindow,
         m_context.shortcutManager);

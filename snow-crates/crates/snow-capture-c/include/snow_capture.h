@@ -57,6 +57,51 @@ typedef enum SnowCaptureBackendKind {
     SNOW_CAPTURE_BACKEND_SCREEN_CAPTURE_KIT = 4,
 } SnowCaptureBackendKind;
 
+#ifdef _WIN32
+typedef struct SnowCaptureDiagnosticText {
+    const uint8_t* data;
+    size_t size;
+} SnowCaptureDiagnosticText;
+
+typedef struct SnowCaptureBackendAttempt {
+    uint64_t group_id;
+    uint64_t elapsed_us;
+    SnowCaptureDiagnosticText backend;
+    SnowCaptureDiagnosticText operation;
+    SnowCaptureDiagnosticText outcome;
+    SnowCaptureDiagnosticText stage;
+    SnowCaptureDiagnosticText reason;
+    SnowCaptureDiagnosticText error;
+    int32_t hresult;
+    uint8_t has_hresult;
+} SnowCaptureBackendAttempt;
+
+/* Records from the same fallback chain share a group ID. Optional text fields
+ * are empty and has_hresult indicates whether hresult is present.
+ * The process-wide Windows callback may be called
+ * concurrently on capture threads. The record and its UTF-8 views are borrowed
+ * for the duration of the call. Pass NULL to disable subsequent callbacks. */
+typedef void (*SnowCaptureBackendAttemptCallback)(const SnowCaptureBackendAttempt* attempt);
+void snow_capture_set_backend_attempt_callback(SnowCaptureBackendAttemptCallback callback);
+
+typedef struct SnowCaptureFirstFrameTimeout {
+    SnowCaptureDiagnosticText backend;
+    SnowCaptureDiagnosticText target;
+    uint64_t elapsed_us;
+    uint64_t budget_us;
+    uint8_t blocking_call;
+} SnowCaptureFirstFrameTimeout;
+
+/* The record is borrowed for the duration of the callback. */
+typedef void (*SnowCaptureFirstFrameTimeoutCallback)(const SnowCaptureFirstFrameTimeout* timeout);
+void snow_capture_set_first_frame_timeout_callback(SnowCaptureFirstFrameTimeoutCallback callback);
+#endif
+
+/* Desktop and monitor screenshot preference. On Windows, prefer WGC when any
+ * active display uses HDR, otherwise prefer GDI. An inconclusive query keeps
+ * the process's last confirmed preference, initially GDI. Other platforms use Auto. */
+#define SNOW_CAPTURE_SCREENSHOT_BACKEND_DISPLAY_AUTO 5u
+
 typedef enum SnowCaptureWgcUpdateMode {
     SNOW_CAPTURE_WGC_UPDATE_MODE_AUTO = 0,
     SNOW_CAPTURE_WGC_UPDATE_MODE_COMPLETE_ONLY = 1,
@@ -87,7 +132,8 @@ typedef struct SnowCaptureDesktopSessionConfig {
     size_t capture_retry_count;
     uint8_t wgc_update_mode;
     /* Preferred backend; remaining backends are tried in default order on eligible failures.
-       AUTO retains the default priority for each capture target. */
+       AUTO retains the default priority for each capture target. A desktop screenshot
+       can opt into SNOW_CAPTURE_SCREENSHOT_BACKEND_DISPLAY_AUTO. */
     uint8_t capture_backend;
     uint8_t pixel_format;
     uint8_t reserved[29];
@@ -378,7 +424,7 @@ typedef struct SnowCaptureTargetScreenshotRequest {
     const char* monitor_utf8;
     uint8_t pixel_format;
     /* Preferred backend, retaining automatic fallback. Zero keeps target Auto priority.
-       Consumes a reserved byte without changing the version or ABI layout. */
+       A monitor target can opt into SNOW_CAPTURE_SCREENSHOT_BACKEND_DISPLAY_AUTO. */
     uint8_t capture_backend;
     uint8_t reserved[6];
     /* Optional thread-safe callback before native/CPU raster preparation. Invoked
@@ -420,6 +466,10 @@ snow_capture_desktop_session_capture_with_layout(SnowCaptureDesktopSession*,
                                                  const SnowCaptureDesktopLayout*);
 
 uint8_t snow_capture_desktop_session_refresh_layout(SnowCaptureDesktopSession* session);
+#ifdef _WIN32
+/* Refresh geometry for a capture request. Each worker prepares its backend during acquisition. */
+uint8_t snow_capture_desktop_session_refresh_layout_for_capture(SnowCaptureDesktopSession* session);
+#endif
 /* Refresh layout and prepare each monitor once, revalidating retained snapshot backends.
  * No frame is acquired. On failure the caller can discard the session and retry on demand. */
 uint8_t snow_capture_desktop_session_recover(SnowCaptureDesktopSession* session);
@@ -496,6 +546,12 @@ uint8_t snow_capture_window_session_release_frame(SnowCaptureWindowSession* sess
 void snow_capture_frame_lease_release(SnowCaptureFrameLease* lease);
 
 const char* snow_capture_last_error_message(void);
+typedef enum SnowCaptureErrorStatus {
+    SNOW_CAPTURE_ERROR_OTHER = 0,
+    SNOW_CAPTURE_ERROR_FIRST_FRAME_TIMEOUT = 1,
+    SNOW_CAPTURE_ERROR_BLOCKING_FIRST_FRAME_TIMEOUT = 2
+} SnowCaptureErrorStatus;
+SnowCaptureErrorStatus snow_capture_last_error_status(void);
 
 #ifdef __cplusplus
 }

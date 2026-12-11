@@ -5,7 +5,9 @@
 #include "snow_shot/presentation/screenshotpinnedtextpreparation.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/configurationstore.h"
+#include "snow_shot/storage/pinnedimageexportoptions.h"
 #include "snow_shot/storage/pinnedwindowtypes.h"
+#include "snow_shot/storage/settingsadapters.h"
 #include "theme/theme_manager.h"
 
 #include <QApplication>
@@ -19,18 +21,32 @@ struct ScreenshotPinnedRenderPreparation final {
     QColor textColor;
     QColor backgroundColor;
     bool backgroundFill = false;
+    snow_shot::storage::PinnedImageExportOptions exportOptions = {};
+    Qt::TransformationMode upscalingMode = Qt::SmoothTransformation;
 };
 
 // Capture presentation preferences before handing owned pinned state to an import worker.
 inline ScreenshotPinnedRenderPreparation
-captureScreenshotPinnedRenderPreparation(QWidget* owner = nullptr) {
+captureScreenshotPinnedRenderPreparation(QWidget* owner,
+                                         snow_shot::storage::PinnedImageExportOptions options) {
     const auto theme = adqt::theme::ThemeManager::instance().resolveTheme(owner);
     const bool fill = snow_shot::storage::ApplicationStorage::instance()
                           .configuration()
                           .value(QStringLiteral("text_recognition/fill_style"))
                           .toString() == QStringLiteral("background_fill");
-    return {captureScreenshotPinnedTextPreparation(), QApplication::font(), theme.colorText,
-            theme.colorBgContainer.isValid() ? theme.colorBgContainer : QColor(Qt::white), fill};
+    return {captureScreenshotPinnedTextPreparation(),
+            QApplication::font(),
+            theme.colorText,
+            theme.colorBgContainer.isValid() ? theme.colorBgContainer : QColor(Qt::white),
+            fill,
+            options,
+            snow_shot::storage::PinToScreenSettings().imageUpscalingMode()};
+}
+
+inline ScreenshotPinnedRenderPreparation
+captureScreenshotPinnedRenderPreparation(QWidget* owner = nullptr) {
+    return captureScreenshotPinnedRenderPreparation(owner,
+                                                    snow_shot::storage::pinnedImageExportOptions());
 }
 
 inline QSizeF screenshotPinnedScaleReferenceSize(QSize initialWindowSize,

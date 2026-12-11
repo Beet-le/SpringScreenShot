@@ -5,13 +5,14 @@ use std::path::Path;
 
 use bincode::Options;
 use serde::{Deserialize, Serialize};
+pub use snow_media::geometry::{DesktopRect, DesktopSpace, PixelRect};
 
 use crate::{
     BundleAssetKind, CursorFrameRecord, CursorShapeRecord, RecordingModelError, Result,
     read_recording_bundle_footer,
 };
 
-const INPUT_MAGIC: &[u8; 11] = b"SNOWINPUT\0\x03";
+const INPUT_MAGIC: &[u8; 11] = b"SNOWINPUT\0\x06";
 pub const MAX_INPUT_EVENT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -157,6 +158,81 @@ impl PointerTransform {
     }
 }
 
+/// Desktop geometry of a captured frame and its content rectangle on the recorded canvas.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PointerViewport {
+    pub desktop: DesktopRect,
+    pub content: PixelRect,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DesktopPointerSample {
+    /// Native desktop coordinates. A missing sample breaks the path.
+    pub position: Option<(f64, f64)>,
+    pub at_ms: u64,
+    pub cursor_visible: bool,
+    pub break_before: bool,
+}
+
+/// A clipped trail endpoint at a fixed capture boundary, independent of cursor visibility.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PointerTrailEdge {
+    pub position: (f64, f64),
+    pub at_ms: u64,
+    pub break_before: bool,
+}
+
+impl PointerViewport {
+    pub fn contains(self, (x, y): (f64, f64)) -> bool {
+        let src = self.desktop;
+        x >= src.x && x < src.right() && y >= src.y && y < src.bottom()
+    }
+
+    /// Fractional canvas coordinates, including the continuation of a stroke outside the crop.
+    pub fn project(self, (x, y): (f64, f64)) -> (f64, f64) {
+        let src = self.desktop;
+        let dst = self.content;
+        (
+            f64::from(dst.x) + (x - src.x) / src.width * f64::from(dst.width),
+            f64::from(dst.y) + (y - src.y) / src.height * f64::from(dst.height),
+        )
+    }
+
+    pub fn visible_position(self, point: (f64, f64)) -> Option<(i32, i32)> {
+        self.contains(point).then(|| {
+            let (x, y) = self.project(point);
+            (x.floor() as i32, y.floor() as i32)
+        })
+    }
+}
+
+impl DesktopPointerSample {
+    pub fn in_view(self, view: PointerViewport) -> PointerSample {
+        let position = self.position.and_then(|p| view.visible_position(p));
+        PointerSample {
+            position,
+            at_ms: self.at_ms,
+            cursor_visible: self.cursor_visible,
+            break_before: self.break_before,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PointerSample {
+    pub position: Option<(i32, i32)>,
+    /// Observation time on the pause-free recording clock.
+    pub at_ms: u64,
+    pub cursor_visible: bool,
+    pub break_before: bool,
+}
+
+impl PointerSample {
+    pub fn highlight_position(self) -> Option<(i32, i32)> {
+        self.position.filter(|_| self.cursor_visible)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum RecordedInput {
     CursorShape(CursorShapeRecord),
@@ -165,7 +241,7 @@ pub enum RecordedInput {
     Key(KeyEventRecord),
     /// Break trails and release held input on pause/resume or capture geometry changes.
     Reset,
-    /// The sole trail stream: accepted output-slot positions, never raw polling events.
+    /// Legacy output-slot positions with coalesced trail rendering.
     Pointer {
         position: Option<(i32, i32)>,
         continuity: u64,
@@ -178,6 +254,12 @@ pub enum RecordedInput {
     Scroll(KeyEventRecord),
     /// Reproject existing mouse effects through a moving viewport, without resetting keys.
     PointerViewport(PointerTransform),
+    /// Independently timed position, consumed even when other samples share a video frame.
+    PointerSample(PointerSample),
+    /// Desktop samples use this absolute mapping, including on the first frame after a pan.
+    DesktopPointerViewport(PointerViewport),
+    DesktopPointerSample(DesktopPointerSample),
+    PointerTrailEdge(PointerTrailEdge),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -193,6 +275,37 @@ impl RecordedInputEvent {
     pub fn validate(&self) -> Result<()> {
         match &self.event {
             RecordedInput::PointerViewport(transform) => transform.validate()?,
+            RecordedInput::DesktopPointerViewport(view) => {
+                let rect = view.content;
+                if view.desktop.validate().is_err()
+                    || rect.width == 0
+                    || rect.height == 0
+                    || rect.x.checked_add(rect.width).is_none_or(|x| x > 32768)
+                    || rect.y.checked_add(rect.height).is_none_or(|y| y > 32768)
+                {
+                    return Err(invalid("invalid desktop pointer viewport"));
+                }
+            }
+            RecordedInput::DesktopPointerSample(sample)
+                if sample.at_ms > self.timestamp_ms
+                    || sample
+                        .position
+                        .is_some_and(|(x, y)| !x.is_finite() || !y.is_finite()) =>
+            {
+                return Err(invalid("invalid desktop pointer observation"));
+            }
+            RecordedInput::PointerTrailEdge(edge)
+                if edge.at_ms > self.timestamp_ms
+                    || !edge.position.0.is_finite()
+                    || !edge.position.1.is_finite() =>
+            {
+                return Err(invalid("invalid pointer trail edge"));
+            }
+            RecordedInput::PointerSample(sample) if sample.at_ms > self.timestamp_ms => {
+                return Err(invalid(
+                    "pointer sample cannot precede its observation time",
+                ));
+            }
             RecordedInput::CursorShape(shape) => {
                 let expected = u64::from(shape.width) * u64::from(shape.height) * 4;
                 if shape.width == 0
@@ -326,7 +439,16 @@ impl InputStoreReader {
         let mut input = BufReader::with_capacity(64 * 1024, file.take(len));
         let mut magic = [0u8; INPUT_MAGIC.len()];
         input.read_exact(&mut magic)?;
-        if &magic != INPUT_MAGIC && &magic != b"SNOWINPUT\0\x02" && &magic != b"SNOWINPUT\0\x01" {
+        if ![
+            INPUT_MAGIC,
+            b"SNOWINPUT\0\x05",
+            b"SNOWINPUT\0\x04",
+            b"SNOWINPUT\0\x03",
+            b"SNOWINPUT\0\x02",
+            b"SNOWINPUT\0\x01",
+        ]
+        .contains(&&magic)
+        {
             return Err(invalid("unsupported input store format"));
         }
         Ok(Self {
@@ -391,6 +513,147 @@ impl InputStoreReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_samples_roundtrip_and_replay_at_each_observation_time() {
+        let path = path();
+        let mut writer = InputStoreWriter::new(&path).unwrap();
+        let events =
+            [(5, Some((10, 10))), (14, Some((70, 10))), (22, None)].map(|(at, position)| {
+                RecordedInputEvent {
+                    timestamp_ms: at,
+                    sequence: at,
+                    event: RecordedInput::PointerSample(PointerSample {
+                        position,
+                        at_ms: at,
+                        cursor_visible: position.is_some(),
+                        break_before: false,
+                    }),
+                }
+            });
+        for event in &events {
+            writer.push(event).unwrap();
+        }
+        writer.finish().unwrap();
+        let mut reader = InputStoreReader::open(&path).unwrap();
+        let mut received = Vec::new();
+        reader
+            .replay_until(21, |event| {
+                received.push(event);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(received, events[..2]);
+        assert_eq!(reader.next_event().unwrap(), Some(events[2].clone()));
+        assert!(reader.next_event().unwrap().is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn legacy_input_store_still_reads_output_slot_pointers() {
+        let path = path();
+        let mut writer = InputStoreWriter::new(&path).unwrap();
+        let event = RecordedInputEvent {
+            timestamp_ms: 40,
+            sequence: 1,
+            event: RecordedInput::Pointer {
+                position: Some((20, 40)),
+                continuity: 2,
+                at_ms: 35,
+            },
+        };
+        writer.push(&event).unwrap();
+        writer.finish().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        for version in 1..=5 {
+            bytes[INPUT_MAGIC.len() - 1] = version;
+            std::fs::write(&path, &bytes).unwrap();
+            let mut reader = InputStoreReader::open(&path).unwrap();
+            assert_eq!(reader.next_event().unwrap(), Some(event.clone()));
+            assert!(reader.next_event().unwrap().is_none());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn desktop_pointer_records_require_finite_coordinates_and_valid_content_bounds() {
+        let validate = |event| {
+            RecordedInputEvent {
+                timestamp_ms: 10,
+                sequence: 1,
+                event,
+            }
+            .validate()
+        };
+        let sample = DesktopPointerSample {
+            position: Some((-100.25, 30.5)),
+            at_ms: 10,
+            cursor_visible: false,
+            break_before: true,
+        };
+        assert!(validate(RecordedInput::DesktopPointerSample(sample)).is_ok());
+        for bad in [
+            DesktopPointerSample {
+                position: Some((0.0, f64::NAN)),
+                ..sample
+            },
+            DesktopPointerSample {
+                at_ms: 11,
+                ..sample
+            },
+        ] {
+            assert!(validate(RecordedInput::DesktopPointerSample(bad)).is_err());
+        }
+        let edge = PointerTrailEdge {
+            position: (-150.0, 30.5),
+            at_ms: 10,
+            break_before: true,
+        };
+        assert!(validate(RecordedInput::PointerTrailEdge(edge)).is_ok());
+        for bad in [
+            PointerTrailEdge {
+                position: (f64::INFINITY, 30.5),
+                ..edge
+            },
+            PointerTrailEdge { at_ms: 11, ..edge },
+        ] {
+            assert!(validate(RecordedInput::PointerTrailEdge(bad)).is_err());
+        }
+        let view = PointerViewport {
+            desktop: snow_media::geometry::DesktopRect {
+                space: snow_media::geometry::DesktopSpace::Points,
+                x: -150.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            content: PixelRect {
+                x: 25,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+        };
+        assert!(validate(RecordedInput::DesktopPointerViewport(view)).is_ok());
+        for content in [
+            PixelRect {
+                width: 0,
+                ..view.content
+            },
+            PixelRect {
+                x: u32::MAX,
+                ..view.content
+            },
+        ] {
+            assert!(
+                validate(RecordedInput::DesktopPointerViewport(PointerViewport {
+                    content,
+                    ..view
+                }))
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn follow_mouse_viewport_roundtrips_and_rejects_invalid_transforms() {

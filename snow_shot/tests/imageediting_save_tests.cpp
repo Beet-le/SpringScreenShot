@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "snow_shot/presentation/imageeditingcanvas.h"
 #include "snow_shot/presentation/imageeditingwindow.h"
-#include "snow_shot/presentation/screenshotclipboardcontent.h"
+#include "screenshot_clipboard_test_output.h"
 #include "snow_shot/presentation/screenshotimageconversioncontroller.h"
 #include "snow_shot/presentation/screenshotimagefileservice.h"
 #include "snowimageqtcodec.h"
 #include "snow_shot/presentation/screenshotocrpresentation.h"
 #include "snow_shot/presentation/screenshotrecognitionsessioncontroller.h"
+#include "snow_shot/presentation/screenshotrecognitionwindow.h"
 #include "snow_shot/presentation/screenshottoolpalette.h"
 #include "snow_shot/storage/settingsadapters.h"
 #include "widgets/button.h"
@@ -28,13 +29,16 @@
 #include <QHostAddress>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QMouseEvent>
 #include <QPointer>
 #include <QScopeGuard>
 #include <QTemporaryDir>
+#include <QTextBrowser>
 #include <QTcpServer>
 #include <QThread>
 #include <QTimer>
 #include <QWindow>
+#include <algorithm>
 #include <stdexcept>
 
 namespace {
@@ -232,6 +236,77 @@ void exportCompletionMayDestroyEditor() {
     require(completions == 1, "export completes exactly once during reentrant destruction");
 }
 
+void imageCopyCommitsTheDisplayedTextOutline() {
+    ImageEditingSource input;
+    input.image = QImage(240, 120, QImage::Format_ARGB32_Premultiplied);
+    input.image.fill(Qt::white);
+    input.canvasRect = QRectF(QPointF(), input.image.size());
+    ImageEditingWindow window;
+    window.present(input);
+    auto& runtime = window.document()->runtime();
+    require(!runtime
+                 .applyAnnotationTransaction(R"({"version":1,"operations":[
+                {"type":"text","bounds":[32,30,150,50],"text":"Outlined"}]})")
+                 .isEmpty(),
+            "place editable text in the image");
+    window.palette()->selectRequested();
+    auto* canvas = window.canvas();
+    const QPointF point = canvas->canvasToViewTransform().map(QPointF(63, 53));
+    for (const auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+        QMouseEvent event(type, point, canvas->mapToGlobal(point), Qt::LeftButton,
+                          type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton,
+                          Qt::NoModifier);
+        QApplication::sendEvent(canvas, &event);
+    }
+    require(canvas->canvasStyleToolbarState().source == SnowCanvasStyleToolbarSource::SelectedText,
+            "select the text for a toolbar outline edit");
+    const auto checkpoint = runtime.documentCheckpoint();
+    auto style = canvas->canvasStyleToolbarState().textStyle;
+    style.stroke = QColor(221, 42, 27);
+    style.strokeWidth = 9;
+    require(canvas->previewStyleEdit(SnowCanvasTextEdit{
+                style, SnowCanvasTextStyleMixedStroke | SnowCanvasTextStyleMixedStrokeWidth}),
+            "preview a new outline without releasing the slider");
+    require(!canvas->grab().isNull(), "paint the live outline before copying");
+    bool copied = false;
+    QObject::connect(&window, &ImageEditingWindow::exportFinished, &window, [&](bool ok) {
+        require(ok, "copy the outlined text as an image");
+        copied = true;
+    });
+    window.palette()->copyRequested();
+    awaitCondition([&] { return copied; }, "publish the current outlined text");
+    const auto clipboard = readScreenshotClipboardOutput().image;
+    require(clipboard.size() == input.image.size() && runtime.documentCheckpoint() != checkpoint,
+            "copy commits the outline at the source resolution");
+    const auto reference =
+        runtime.renderToImage(input.canvasRect, input.image.size(), {}, input.image);
+    require(reference.size() == clipboard.size(), "render a full-resolution reference");
+    int inkPixels = 0;
+    int totalError = 0;
+    bool hasOutlineColor = false;
+    // Cross-thread Qt rasterization can round individual antialiased edges differently.
+    constexpr int maxEdgeError = 16;
+    for (int y = 0; y < reference.height(); ++y) {
+        for (int x = 0; x < reference.width(); ++x) {
+            const auto expected = reference.pixel(x, y);
+            const auto actual = clipboard.pixel(x, y);
+            hasOutlineColor |= actual == style.stroke.rgba();
+            if (expected != qRgb(255, 255, 255))
+                ++inkPixels;
+            const int error = std::max({qAbs(qRed(expected) - qRed(actual)),
+                                        qAbs(qGreen(expected) - qGreen(actual)),
+                                        qAbs(qBlue(expected) - qBlue(actual))});
+            require(error <= maxEdgeError && qAlpha(expected) == qAlpha(actual),
+                    "preserve text edge coverage");
+            totalError += error;
+        }
+    }
+    require(hasOutlineColor && totalError <= inkPixels,
+            "the clipboard preserves the new outline and native full-resolution coverage");
+    require(canvas->undo() && runtime.documentCheckpoint() == checkpoint,
+            "the exported outline width and color form one undo step");
+}
+
 void standardImageCopyFollowsFilePreferenceAndInvocationOrder() {
     const snow_shot::storage::ScreenshotSettings settings;
     const bool previousFile = settings.copyImageFileToClipboard();
@@ -258,18 +333,17 @@ void standardImageCopyFollowsFilePreferenceAndInvocationOrder() {
     const QImage expected = window.document()->image();
     awaitCondition([&] { return copies == 1; }, "the latest copy publishes");
     const auto verifyClipboard = [&](bool withFile) {
-        auto snapshot = ScreenshotClipboardContentReader::snapshot(QApplication::clipboard(), 1.0);
-        require(snapshot && snapshot->localImage.has_value() == withFile,
+        const auto [image, filePath] = readScreenshotClipboardOutput();
+        require(!filePath.isEmpty() == withFile,
                 "standard copy uses the file setting captured at invocation");
         if (withFile) {
-            const QImage file(snapshot->localImage->absolutePath);
+            const QImage file(filePath);
             require(file.size() == expected.size() &&
                         file.pixelColor(2, 2) == expected.pixelColor(2, 2),
                     "the attached file contains the copied image");
         }
-        const auto decoded = ScreenshotClipboardContentReader::decode(std::move(*snapshot));
-        require(decoded && decoded->image.size() == expected.size() &&
-                    decoded->image.pixelColor(2, 2) == expected.pixelColor(2, 2),
+        require(image.size() == expected.size() &&
+                    image.pixelColor(2, 2) == expected.pixelColor(2, 2),
                 "clipboard image matches the newer document state");
     };
     verifyClipboard(false);
@@ -645,6 +719,22 @@ void conversionExportMarksActiveModel(ConversionFormat format, bool copy,
     require(settings.setVisionModel(secondModel), "select the later identical conversion");
     activateConversion(window, format);
     require(window.dirty(), "a new model result needs its own successful export");
+    if (copy) {
+        auto* view = window.canvas()->window()->findChild<ScreenshotRecognitionWindow*>();
+        auto* browser = view ? view->findChild<QTextBrowser*>() : nullptr;
+        require(browser, "the conversion preview exposes its selectable text");
+        auto cursor = browser->textCursor();
+        cursor.movePosition(QTextCursor::Start);
+        cursor.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor);
+        browser->setTextCursor(cursor);
+        require(cursor.hasSelection() && view->copyVisibleContentToClipboard(),
+                "copy the selected preview text");
+        awaitCondition([&] { return QApplication::clipboard()->text() == cursor.selectedText(); },
+                       "the preview publishes the selection");
+        require(window.dirty(), "copying a preview selection preserves unsaved document changes");
+        cursor.clearSelection();
+        browser->setTextCursor(cursor);
+    }
     int exports = 0;
     bool succeeded = false;
     QObject::connect(&window, &ImageEditingWindow::exportFinished, &window, [&](bool success) {
@@ -945,6 +1035,7 @@ void runImageEditingSaveTests() {
     exportCompletionMayDestroyEditor();
     clipboardPublicationMayDestroyEditor();
     standardImageCopyFollowsFilePreferenceAndInvocationOrder();
+    imageCopyCommitsTheDisplayedTextOutline();
     firstSmartOcrCopyWaitsForGrouping();
 #if SNOW_SHOT_ENABLE_IMAGE_CONVERSION
     conversionExportsKeepModelCheckpoints(directory);

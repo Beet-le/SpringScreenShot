@@ -26,6 +26,7 @@ class ScreenshotInteractionState;
 class ScreenshotIntelligentSelectionModel;
 class ScreenshotOverlayWindow;
 class ScreenshotSelectionModel;
+class QKeyEvent;
 class QWidget;
 class SnowCanvasWidget;
 struct ScreenshotCaptureState;
@@ -70,7 +71,7 @@ struct ScreenshotOverlayInputActions {
     };
     std::function<bool()> navigateHistoryPrevious = []() { return false; };
     std::function<bool()> navigateHistoryNext = []() { return false; };
-    std::function<bool()> returnToCurrentScreenshot = []() { return false; };
+    std::function<bool()> reselectHistoricalScreenshot = []() { return false; };
 
     std::function<void(ScreenshotOverlayWindow* overlay, const QPointF& localPosition)>
         updateColorPickerForOverlay = [](ScreenshotOverlayWindow*, const QPointF&) {};
@@ -148,6 +149,8 @@ struct ScreenshotOverlayInputActions {
         [](int, int, int, int) {};
     std::function<bool()> selectNextPreviousSelection = [] { return false; };
     std::function<bool()> canNavigateHistoryPrevious = [] { return true; };
+    std::function<bool()> regionOperationAvailable = [] { return true; };
+    std::function<bool(const QKeyEvent&)> recognitionCopyInputAllowed = {};
 };
 
 struct ScreenshotOverlayInputHandlerContext {
@@ -188,6 +191,7 @@ class ScreenshotOverlayInputHandler final {
     void beginExternalSelectionDrag(const QPointF& canvasPosition);
     void beginExternalSelectionDrag(const QPointF& start, const QPointF& latestEnd);
     void updateExternalSelectionDrag(const QPointF& canvasPosition);
+    void applyExternalReleasePosition(const QPointF& canvasPosition);
 
     void handleMousePress(ScreenshotOverlayWindow* overlay, const QPointF& localPosition);
     [[nodiscard]] ScreenshotSelectionDragMode
@@ -275,6 +279,7 @@ class ScreenshotOverlayInputHandler final {
     // Commit the region, activate the command, then present its resulting tool.
     [[nodiscard]] bool activateToolbarShortcutForSelection(const std::function<bool()>& activate);
     void discardReselectionTool();
+    [[nodiscard]] bool canActivateRegionOperationShortcut() const;
     void beginRegionOperation(bool subtract);
     bool cancelRegionOperation();
     [[nodiscard]] bool regionOperationActive() const;

@@ -18,6 +18,7 @@ inline const QJsonObject& recordingAutomationOptionContracts() {
              {QStringLiteral("type"), QStringLiteral("string")},
              {QStringLiteral("enum"), QJsonArray{
                  QStringLiteral("mp4"),
+                 QStringLiteral("m4a"),
                  QStringLiteral("gif"),
                  QStringLiteral("apng"),
                  QStringLiteral("webp")}}}},
@@ -42,6 +43,13 @@ inline const QJsonObject& recordingAutomationOptionContracts() {
              {QStringLiteral("type"), QStringLiteral("integer")},
              {QStringLiteral("minimum"), -24},
              {QStringLiteral("maximum"), 24}}},
+        {QStringLiteral("audio_quality"),
+         QJsonObject{
+             {QStringLiteral("type"), QStringLiteral("string")},
+             {QStringLiteral("enum"), QJsonArray{
+                 QStringLiteral("medium"),
+                 QStringLiteral("high"),
+                 QStringLiteral("highest")}}}},
         {QStringLiteral("separate_audio_tracks"),
          QJsonObject{
              {QStringLiteral("type"), QStringLiteral("boolean")}}},
@@ -93,6 +101,16 @@ inline const QJsonObject& recordingAutomationOptionContracts() {
          QJsonObject{
              {QStringLiteral("type"), QStringLiteral("string")},
              {QStringLiteral("enum"), QJsonArray{
+                 QStringLiteral("ultrafast"),
+                 QStringLiteral("veryfast"),
+                 QStringLiteral("medium"),
+                 QStringLiteral("veryslow"),
+                 QStringLiteral("placebo")}}}},
+        {QStringLiteral("export_encoding_preset"),
+         QJsonObject{
+             {QStringLiteral("type"), QStringLiteral("string")},
+             {QStringLiteral("enum"), QJsonArray{
+                 QStringLiteral("disabled"),
                  QStringLiteral("ultrafast"),
                  QStringLiteral("veryfast"),
                  QStringLiteral("medium"),
@@ -197,6 +215,11 @@ inline const QJsonObject& recordingAutomationOptionContracts() {
              {QStringLiteral("enum"), QJsonArray{
                  QStringLiteral("progress_bar"),
                  QStringLiteral("playback_time")}}}},
+        {QStringLiteral("progress_bar_size"),
+         QJsonObject{
+             {QStringLiteral("type"), QStringLiteral("integer")},
+             {QStringLiteral("minimum"), 3},
+             {QStringLiteral("maximum"), 32}}},
         {QStringLiteral("progress_bar_color"),
          QJsonObject{
              {QStringLiteral("type"), QStringLiteral("string")},

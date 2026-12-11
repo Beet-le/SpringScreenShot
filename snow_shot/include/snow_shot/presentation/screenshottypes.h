@@ -1,6 +1,7 @@
 #ifndef SNOW_SHOT_PRESENTATION_SCREENSHOTTYPES_H
 #define SNOW_SHOT_PRESENTATION_SCREENSHOTTYPES_H
 
+#include "snow_shot/capturefailure.h"
 #include <QImage>
 #include <QPointer>
 #include <QRect>
@@ -9,6 +10,7 @@
 #include <QVector>
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <memory>
 
@@ -61,6 +63,7 @@ struct ScreenshotCaptureRequest {
     // Owned before worker dispatch; native snapshot data is immutable.
     std::shared_ptr<SnowCaptureCursorSnapshotImpl> cursorSnapshot;
     QVector<std::uint32_t> excludedWindowIds;
+    std::function<void()> beforeAcquisition = {};
 };
 
 struct ScreenshotDisplayPresentationState {
@@ -102,7 +105,7 @@ struct ScreenshotCaptureResult {
     quint64 requestId = 0;
     quint64 layoutRevision = 0;
     QVector<CapturedDisplayModel> displays;
-    QString errorMessage;
+    snow_shot::CaptureFailure failure;
     bool succeeded = false;
     ScreenshotCapturePurpose purpose = ScreenshotCapturePurpose::Initial;
     bool cursorAvailable = false;

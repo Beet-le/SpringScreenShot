@@ -62,10 +62,14 @@ fn set(key: HKEY, name: &str, value: &str) {
 }
 
 fn read(key: HKEY, name: &str) -> String {
+    read_optional(key, name).unwrap()
+}
+
+fn read_optional(key: HKEY, name: &str) -> Option<String> {
     let name = wide(name);
     let mut value = [0_u16; 4096];
     let mut bytes = (value.len() * 2) as u32;
-    unsafe {
+    let status = unsafe {
         RegGetValueW(
             key,
             PCWSTR::null(),
@@ -75,10 +79,12 @@ fn read(key: HKEY, name: &str) -> String {
             Some(value.as_mut_ptr().cast()),
             Some(&mut bytes),
         )
-        .ok()
-        .unwrap();
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return None;
     }
-    String::from_utf16(&value[..bytes as usize / 2 - 1]).unwrap()
+    status.ok().unwrap();
+    Some(String::from_utf16(&value[..bytes as usize / 2 - 1]).unwrap())
 }
 
 fn deny_writes(key: HKEY, denied: bool) {
@@ -340,17 +346,193 @@ fn shell_cleanup_and_migration_are_scoped_to_owned_loaded_and_offline_profiles()
             edition::PRODUCT,
         );
     }
-    unsafe { RegFlushKey(offline.0).ok().unwrap() };
-    drop(offline);
     let profile_key = create(
         HKEY_LOCAL_MACHINE,
         "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\S-1-5-21-200",
     );
     set(profile_key.0, "ProfileImagePath", profile.to_str().unwrap());
+    let class_id = |index: u8| {
+        let edition = if edition::MINI { 'C' } else { 'B' };
+        format!("{{3F1E90A2-7D4B-4F21-9D8A-6B0C5E2F70{edition}{index}}}")
+    };
+    let id = class_id(2);
+    let previous_path = previous_executable.display().to_string().replace('/', "\\");
+    let destination_path = destination_executable
+        .display()
+        .to_string()
+        .replace('/', "\\");
+    let register_profile_owner = |classes, path: &str| {
+        let key = create(classes, path);
+        set(key.0, "ProductId", edition::PRODUCT);
+        set(key.0, "InstallationExecutable", &previous_path);
+        key
+    };
+    let register_owner = |path: &str| register_profile_owner(current.0, path);
+    let cascade = format!("{}.MenuActions", edition::REGISTRY_NAME);
+    let link = verb_path(".cascade", &cascade);
+    let foreign_link = verb_path(".foreign-cascade", &cascade);
+    set(register_owner(&link).0, "ExtendedSubCommandsKey", &cascade);
+    set(
+        register_owner(&foreign_link).0,
+        "ExtendedSubCommandsKey",
+        "Other.Actions",
+    );
+    let definitions = register_owner(&cascade);
+    let child_path = format!(r"{cascade}\shell\5.compress_images");
+    let child = register_owner(&child_path);
+    set(
+        create(child.0, "command").0,
+        "",
+        &format!("\"{previous_path}\" --explorer-file=compress_images \"%1\""),
+    );
+    // A previous attempt relocated one leaf but failed before moving its sibling or the root.
+    let moved_child = register_owner(&format!(r"{cascade}\shell\0.pin_to_screen"));
+    set(moved_child.0, "InstallationExecutable", &destination_path);
+    set(
+        create(moved_child.0, "command").0,
+        "",
+        &format!("\"{destination_path}\" --explorer-file=pin_to_screen \"%1\""),
+    );
+    drop(moved_child);
+    let classic_verb = format!("{}.File.edit_images", edition::REGISTRY_NAME);
+    let classic = verb_path(".classic", &classic_verb);
+    let interrupted_classic = verb_path(".interrupted-classic", &classic_verb);
+    let foreign_classic = verb_path(".foreign-classic", &classic_verb);
+    for (key_path, executable, action) in [
+        (&classic, &previous_path, "edit_images"),
+        (&interrupted_classic, &destination_path, "edit_images"),
+        (&foreign_classic, &previous_path, "split_images"),
+    ] {
+        let verb = register_owner(key_path);
+        set(
+            create(verb.0, "command").0,
+            "",
+            &format!("\"{executable}\" --explorer-file={action} \"%1\""),
+        );
+    }
+    let old_wildcard = format!(r"*\shell\{}.stitch_images", edition::REGISTRY_NAME);
+    let stitch_verb = format!("{}.File.stitch_images", edition::REGISTRY_NAME);
+    let scoped_verb = verb_path(".png", &stitch_verb);
+    let denied_com_path = verb_path(".jpg", &stitch_verb);
+    let foreign_com_path = verb_path(".webp", &stitch_verb);
+    let legacy_class = format!(r"CLSID\{id}");
+    set(
+        register_owner(&old_wildcard).0,
+        "ExplorerCommandHandler",
+        &id,
+    );
+    let denied_com = register_owner(&denied_com_path);
+    set(denied_com.0, "ExplorerCommandHandler", &id);
+    let denied_com_command = create(denied_com.0, "command");
+    let foreign_com = register_owner(&foreign_com_path);
+    set(foreign_com.0, "ExplorerCommandHandler", &class_id(0));
+    let blocked_path = verb_path(
+        ".protected",
+        &format!("{}.File.pin_to_screen", edition::REGISTRY_NAME),
+    );
+    let blocked = register_owner(&blocked_path);
+    set(
+        create(blocked.0, "command").0,
+        "",
+        &format!("\"{previous_path}\" --explorer-file=pin_to_screen \"%1\""),
+    );
+
+    let delegate_path = verb_path(
+        ".png",
+        &format!("{}.File.compress_images", edition::REGISTRY_NAME),
+    );
+    let dll = previous_executable.with_file_name("SnowShotExplorerCommand.dll");
+    for classes in [current.0, loaded.0, offline.0] {
+        let stitch = register_profile_owner(classes, &scoped_verb);
+        set(stitch.0, "", "Stitch images (&S)");
+        set(stitch.0, "MultiSelectModel", "Player");
+        set(stitch.0, "ExplorerCommandHandler", &id);
+        let legacy = register_profile_owner(classes, &legacy_class);
+        set(
+            create(legacy.0, "InprocServer32").0,
+            "",
+            dll.to_str().unwrap(),
+        );
+        let delegate = register_profile_owner(classes, &delegate_path);
+        set(delegate.0, "", "Compress images (&C)");
+        let command = create(delegate.0, "command");
+        set(command.0, "DelegateExecute", &class_id(5));
+        set(command.0, "CustomValue", "preserve");
+    }
+    unsafe { RegFlushKey(offline.0).ok().unwrap() };
+    drop(offline);
+    let local_class = format!(r"CLSID\{}", class_id(5));
+    let local_server = format!(r"{local_class}\LocalServer32");
+    drop(register_owner(&local_class));
+    let server = create(current.0, &local_server);
+    set(
+        server.0,
+        "",
+        &format!("\"{previous_path}\" --explorer-command-server 5"),
+    );
+    set(server.0, "ServerExecutable", &previous_path);
+    drop(server);
+    let interrupted_class = format!(r"CLSID\{}", class_id(3));
+    let interrupted_server = format!(r"{interrupted_class}\LocalServer32");
+    drop(register_owner(&interrupted_class));
+    let server = create(current.0, &interrupted_server);
+    set(
+        server.0,
+        "",
+        &format!("\"{destination_path}\" --explorer-command-server 3"),
+    );
+    set(server.0, "ServerExecutable", &previous_path);
+    drop(server);
+    let foreign_class = format!(r"CLSID\{}", class_id(4));
+    let server = create(register_owner(&foreign_class).0, "LocalServer32");
+    set(server.0, "", &format!("\"{previous_path}\" --other-tool"));
+    set(server.0, "ServerExecutable", &previous_path);
+    drop(server);
+
     let denied = create(current.0, &verb_path(".png", edition::SHELL_VERB));
     deny_writes(denied.0, true);
+    deny_writes(blocked.0, true);
+    deny_writes(denied_com_command.0, true);
     let failed = platform::migrate_installation_shell_verbs(&previous, &destination).unwrap_err();
+    assert!(exists(current.0, &denied_com_path));
+    deny_writes(denied_com_command.0, false);
+    deny_writes(blocked.0, false);
+    deny_writes(denied.0, false);
     assert_eq!(failed.code, "shell_registration_failed");
+    assert_eq!(read(blocked.0, "InstallationExecutable"), previous_path);
+    for key_path in [&classic, &interrupted_classic] {
+        let verb = create(current.0, key_path);
+        assert_eq!(read(verb.0, "InstallationExecutable"), destination_path);
+        assert_eq!(read(verb.0, "Icon"), format!("\"{destination_path}\",0"));
+        assert_eq!(
+            read(create(verb.0, "command").0, ""),
+            format!("\"{destination_path}\" --explorer-file=edit_images \"%1\"")
+        );
+    }
+    // Leave the class available to the verb that could not be converted. Other actions proceed.
+    assert_eq!(read(denied_com.0, "ExplorerCommandHandler"), id);
+    assert!(exists(current.0, &legacy_class));
+    for obsolete in [&old_wildcard, &local_class, &interrupted_class] {
+        assert!(!exists(current.0, obsolete), "{obsolete}");
+    }
+    assert_eq!(
+        read(
+            create(current.0, &foreign_class).0,
+            "InstallationExecutable"
+        ),
+        previous_path
+    );
+    assert_eq!(
+        read(
+            create(
+                current.0,
+                &verb_path(".obsolete-format", edition::SHELL_VERB)
+            )
+            .0,
+            "InstallationExecutable"
+        ),
+        destination_path
+    );
     assert_eq!(
         read(denied.0, "InstallationExecutable"),
         previous_executable.display().to_string().replace('/', "\\")
@@ -364,10 +546,34 @@ fn shell_cleanup_and_migration_are_scoped_to_owned_loaded_and_offline_profiles()
             .to_string()
             .replace('/', "\\")
     );
-    deny_writes(denied.0, false);
     platform::migrate_installation_shell_verbs(&previous, &destination).unwrap();
     let offline = load_hive(&hive_path);
     for classes in [current.0, loaded.0, offline.0] {
+        assert!(!exists(classes, &legacy_class));
+        for (path, action, label) in [
+            (&scoped_verb, "stitch_images", "Stitch images (&S)"),
+            (&delegate_path, "compress_images", "Compress images (&C)"),
+        ] {
+            assert!(exists(classes, path));
+            let migrated = create(classes, path);
+            assert_eq!(read(migrated.0, ""), label);
+            assert_eq!(read(migrated.0, "InstallationExecutable"), destination_path);
+            assert_eq!(
+                read(migrated.0, "Icon"),
+                format!("\"{destination_path}\",0")
+            );
+            assert_eq!(read_optional(migrated.0, "ExplorerCommandHandler"), None);
+            let command = create(migrated.0, "command");
+            assert_eq!(read_optional(command.0, "DelegateExecute"), None);
+            assert_eq!(
+                read(command.0, ""),
+                format!("\"{destination_path}\" --explorer-file={action} \"%1\"")
+            );
+        }
+        let stitch = create(classes, &scoped_verb);
+        assert_eq!(read(stitch.0, "MultiSelectModel"), "Player");
+        let command = create(classes, &format!(r"{delegate_path}\command"));
+        assert_eq!(read(command.0, "CustomValue"), "preserve");
         let migrated = create(classes, &verb_path(".png", edition::SHELL_VERB));
         assert_eq!(
             read(migrated.0, "InstallationExecutable"),
@@ -399,16 +605,60 @@ fn shell_cleanup_and_migration_are_scoped_to_owned_loaded_and_offline_profiles()
         );
     }
     drop(offline);
+    assert_eq!(
+        read(denied_com.0, "InstallationExecutable"),
+        destination_path
+    );
+    assert_eq!(read_optional(denied_com.0, "ExplorerCommandHandler"), None);
     // Old-root uninstall cannot remove registrations migrated to the new root.
     platform::remove_installation_shell_verbs(&previous).unwrap();
     assert!(exists(current.0, &verb_path(".png", edition::SHELL_VERB)));
+    assert!(exists(current.0, &foreign_class));
+    assert!(exists(current.0, &classic));
+    assert!(exists(current.0, &interrupted_classic));
+    assert!(exists(current.0, &scoped_verb));
+    assert!(exists(current.0, &delegate_path));
+    assert_eq!(read(foreign_com.0, "ExplorerCommandHandler"), class_id(0));
+    assert_eq!(read(foreign_com.0, "InstallationExecutable"), previous_path);
+    assert!(!exists(foreign_com.0, "command"));
+    assert_eq!(
+        read(definitions.0, "InstallationExecutable"),
+        destination_path
+    );
+    assert_eq!(read(child.0, "InstallationExecutable"), destination_path);
+    assert_eq!(
+        read(create(current.0, &link).0, "Icon"),
+        format!("\"{destination_path}\",0")
+    );
+    assert_eq!(
+        read(create(child.0, "command").0, ""),
+        format!("\"{destination_path}\" --explorer-file=compress_images \"%1\"")
+    );
+    drop(definitions);
+    drop(child);
     std::fs::create_dir_all(&destination).unwrap();
     transaction::uninstall(&destination, false).unwrap();
     assert!(exists(current.0, &verb_path(".png", edition::SHELL_VERB)));
+    let blocked_parent = create(current.0, r"SystemFileAssociations\.protected\shell");
+    deny_writes(blocked_parent.0, true);
+    let cleanup = platform::remove_installation_shell_verbs(&destination);
+    deny_writes(blocked_parent.0, false);
+    drop(blocked);
+    assert_eq!(cleanup.unwrap_err().code, "shell_registration_failed");
+    assert!(exists(current.0, &blocked_path));
+    assert!(!exists(current.0, &verb_path(".png", edition::SHELL_VERB)));
+    assert!(!exists(current.0, &link));
+    assert!(!exists(current.0, &cascade));
+    assert!(exists(current.0, &foreign_link));
+    assert!(!exists(current.0, &classic));
+    assert!(!exists(current.0, &interrupted_classic));
+    assert!(exists(current.0, &foreign_classic));
     transaction::uninstall(&destination, true).unwrap();
-    platform::remove_installation_shell_verbs(&destination).unwrap();
+    assert!(!exists(current.0, &blocked_path));
     let offline = load_hive(&hive_path);
     for classes in [current.0, loaded.0, offline.0] {
+        assert!(!exists(classes, &scoped_verb));
+        assert!(!exists(classes, &delegate_path));
         for extension in [".png", ".obsolete-format"] {
             assert!(!exists(classes, &verb_path(extension, edition::SHELL_VERB)));
         }

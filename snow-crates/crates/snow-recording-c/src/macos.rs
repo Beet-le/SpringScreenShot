@@ -276,10 +276,13 @@ pub unsafe extern "C" fn snow_recording_macos_create(
         let native_config = NativeRecordingConfig {
             webcam: None,
             audio_mode: Default::default(),
+            audio_bitrate_kbps: 160,
             format: snow_recording_export::ExportFormat::Mp4,
             loop_animated_images: false,
             video: Default::default(),
             effects: snow_screen_recorder::macos::NativeEffectsConfig {
+                mouse_effects_fps:
+                    snow_screen_recorder::DirectRecordingConfig::DEFAULT_MOUSE_EFFECTS_FPS,
                 click_rgba: [64, 160, 255, 220],
                 trail_rgba: [255, 64, 80, 230],
                 trail_duration_ms: 500,

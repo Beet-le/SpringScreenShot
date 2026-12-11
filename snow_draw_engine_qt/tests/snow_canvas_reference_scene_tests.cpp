@@ -1,4 +1,8 @@
 #include "snow_canvas_reference_scene_fixture.h"
+#include "snow_canvas_filter_tile_cache.h"
+#include "snow_canvas_text_paint_cache.h"
+#include <QKeyEvent>
+#include <QFontDatabase>
 #include "snow_canvas_ffi_handles.h"
 #include "snow_canvas_runtime_access.h"
 #include "snow_canvas_viewport.h"
@@ -34,6 +38,41 @@ void requireReuse(const snow_canvas_renderer::FilterRenderDiagnostics& diagnosti
                 diagnostics.penRasterizedTileCount == 0 && diagnostics.sourceTileMisses == 0 &&
                 diagnostics.sourceTileEvictions == 0 && diagnostics.totalWorkingPixelCount == 0,
             "zoom must do no filter, mask, tile-cache or execution-plan work");
+}
+
+void textRefinementReplacesCachedFilterSurfaces() {
+    for (const bool fixedReference : {false, true}) {
+        Fixture fixture;
+        fixture.renderer.enabled = fixedReference;
+        fixture.filter(SnowCanvasFilterType::Inversion, false);
+        auto& canvas = fixture.canvas;
+        require(canvas.setCanvasTool(SnowCanvasTool::Text),
+                "activate the text editor above the filter");
+        auto style = canvas.canvasStyleToolbarState().textStyle;
+        style.stroke = QColor(230, 70, 30);
+        style.strokeWidth = 6;
+        require(canvas.setCanvasTextStyle(style), "set the text outline");
+        for (const auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+            const QPointF point(12, 24);
+            QMouseEvent mouse(type, point, point, point, Qt::LeftButton,
+                              type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton,
+                              Qt::NoModifier);
+            QApplication::sendEvent(&canvas, &mouse);
+        }
+        QKeyEvent key(QEvent::KeyPress, Qt::Key_A, Qt::NoModifier, QStringLiteral("Canvas"));
+        QApplication::sendEvent(&canvas, &key);
+        using snow_canvas_text_render::PaintCache;
+        const auto preview = fixture.render();
+        require(PaintCache::viewportStatistics(canvas).previewTiles > 0,
+                "the filtered viewport should display the interactive outline");
+        canvas.finishViewportGesture();
+        const auto refined = fixture.render();
+        require(PaintCache::viewportStatistics(canvas).outlineTiles > 0 && preview != refined,
+                "a cached filter surface must respond to refinement without a scene edit");
+        canvas.clearRenderState();
+        require(refined == fixture.render(),
+                "settled filtered pixels match a fresh full-quality frame");
+    }
 }
 
 void filtersScaleTheirReferencePixels() {
@@ -242,6 +281,24 @@ void referenceSceneEditsReuseImmutableEraserMasks() {
         "explicit clearing rebuilds the reference masks and pristine source");
 }
 
+void replacingPristineBackgroundReleasesPreviousGenerations() {
+    Fixture fixture;
+    fixture.filter(SnowCanvasFilterType::Inversion, false, 1.0);
+    fixture.draw(SnowCanvasTool::RectangleEraser, {30, 25}, {120, 95});
+    fixture.render();
+    const auto retained = snow_canvas_filter_tile_cache::retainedBytes();
+    require(retained >= static_cast<std::size_t>(fixture.renderer.image.sizeInBytes()),
+            "first render retains one pristine image");
+    for (const QColor color : {QColor(Qt::red), QColor(Qt::green), QColor(Qt::blue)}) {
+        fixture.renderer.image.fill(color);
+        ++fixture.renderer.revision;
+        require(fixture.render().pixelColor(75, 60) == color,
+                "the eraser must reveal the current pristine image");
+        require(snow_canvas_filter_tile_cache::retainedBytes() == retained,
+                "superseded pristine images must be released");
+    }
+}
+
 void accumulatedEditsMatchFreshReferencePixels() {
     for (const auto type : {SnowCanvasFilterType::Mosaic, SnowCanvasFilterType::GaussianBlur,
                             SnowCanvasFilterType::Grayscale, SnowCanvasFilterType::Inversion,
@@ -384,6 +441,10 @@ int main(int argc, char** argv) {
         referenceSceneEditsReuseImmutableEraserMasks();
         return 0;
     }
+#if defined(Q_OS_WIN)
+    QFontDatabase::addApplicationFont(QStringLiteral("C:/Windows/Fonts/arial.ttf"));
+#endif
+    textRefinementReplacesCachedFilterSurfaces();
     filtersScaleTheirReferencePixels();
     sourceOrderingAndRetinaReferenceStayStable();
     contentChangesReplaceTheSurface();
@@ -391,6 +452,7 @@ int main(int argc, char** argv) {
     changingTheReferenceGridRebuildsOnce();
     erasersRetainOriginalReferencePixelsAndExportThem();
     referenceSceneEditsReuseImmutableEraserMasks();
+    replacingPristineBackgroundReleasesPreviousGenerations();
     accumulatedEditsMatchFreshReferencePixels();
     editsBeneathFiltersPreserveSamplingAtImageEdges();
     growingPenStrokesMatchFreshReferencePixels(

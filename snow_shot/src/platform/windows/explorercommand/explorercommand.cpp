@@ -1,5 +1,7 @@
 #include "explorercommand.h"
 #include "supportedformats.h"
+#include "snow_shot/platform/windows/shellbatchfile.h"
+#include <filesystem>
 
 #include <shlwapi.h>
 #include <wrl/client.h>
@@ -7,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <span>
 #include <utility>
@@ -96,51 +99,37 @@ void appendQuoted(std::wstring_view argument, std::wstring* commandLine) {
     commandLine->push_back(L'"');
 }
 
-HRESULT selectionPaths(IShellItemArray* items, std::vector<std::wstring>* paths,
-                       ShellContextMenuMode mode) {
+bool supportedSelectionItem(IShellItemArray* items, DWORD index, ShellContextMenuMode mode,
+                            std::vector<std::wstring>* paths) {
+    Microsoft::WRL::ComPtr<IShellItem> item;
+    if (FAILED(items->GetItemAt(index, &item)) || !item)
+        return false;
+    SFGAOF attributes = 0;
+    if (FAILED(item->GetAttributes(SFGAO_FILESYSTEM | SFGAO_FOLDER, &attributes)) ||
+        (attributes & SFGAO_FILESYSTEM) == 0 || (attributes & SFGAO_FOLDER) != 0)
+        return false;
+    PWSTR nativePath = nullptr;
+    const HRESULT result = item->GetDisplayName(SIGDN_FILESYSPATH, &nativePath);
+    std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> path(nativePath, CoTaskMemFree);
+    if (FAILED(result) || !path || !isSupportedPath(path.get(), mode))
+        return false;
+    if (paths)
+        paths->emplace_back(path.get());
+    return true;
+}
+
+HRESULT collectSelectionPaths(IShellItemArray* items, ShellContextMenuMode mode,
+                              std::vector<std::wstring>& paths) {
     if (!items)
         return E_INVALIDARG;
     DWORD count = 0;
-    HRESULT result = items->GetCount(&count);
-    if (FAILED(result))
-        return result;
-    if (count == 0)
-        return E_INVALIDARG;
-    // Even empty arguments cannot fit a larger selection in one CreateProcess invocation.
-    if (count > kMaximumCommandLineLength / sizeof(" --edit-with-snow-shot \"\""))
-        return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
-    paths->reserve(count);
-    for (DWORD index = 0; index < count; ++index) {
-        Microsoft::WRL::ComPtr<IShellItem> item;
-        result = items->GetItemAt(index, &item);
-        if (FAILED(result))
-            return result;
-        if (!item)
-            return E_UNEXPECTED;
-        SFGAOF attributes = 0;
-        result = item->GetAttributes(SFGAO_FILESYSTEM | SFGAO_FOLDER, &attributes);
-        if (FAILED(result))
-            return result;
-        if ((attributes & SFGAO_FILESYSTEM) == 0 || (attributes & SFGAO_FOLDER) != 0)
-            return E_INVALIDARG;
-        PWSTR nativePath = nullptr;
-        result = item->GetDisplayName(SIGDN_FILESYSPATH, &nativePath);
-        if (FAILED(result))
-            return result;
-        std::wstring path;
-        try {
-            if (nativePath)
-                path.assign(nativePath);
-        } catch (...) {
-            CoTaskMemFree(nativePath);
-            throw;
-        }
-        CoTaskMemFree(nativePath);
-        if (!isSupportedPath(path, mode))
-            return E_INVALIDARG;
-        paths->push_back(std::move(path));
-    }
-    return S_OK;
+    const HRESULT result = items->GetCount(&count);
+    if (FAILED(result) || count == 0)
+        return FAILED(result) ? result : E_INVALIDARG;
+    paths.reserve(count);
+    for (DWORD index = 0; index < count; ++index)
+        supportedSelectionItem(items, index, mode, &paths);
+    return paths.empty() ? S_FALSE : S_OK;
 }
 
 HRESULT launchProcess(const std::wstring& executable, const std::wstring& commandLine) {
@@ -156,11 +145,60 @@ HRESULT launchProcess(const std::wstring& executable, const std::wstring& comman
     return S_OK;
 }
 
-class EditCommand final : public IExplorerCommand {
+CLSID actionClsid(std::optional<ShellAction> action) {
+    auto clsid = kEditCommandClsid;
+    clsid.Data4[7] +=
+        static_cast<unsigned char>(action ? actionIndex(*action) : shellActionIds.size());
+    return clsid;
+}
+
+HRESULT launchSelection(const std::wstring& executable, const std::vector<std::wstring>& paths,
+                        ShellAction action, ProcessLauncher launcher) {
+    const auto directory = shellBatchDirectory(false, true);
+    if (directory.empty())
+        return E_FAIL;
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    if (error)
+        return HRESULT_FROM_WIN32(error.value());
+    GUID guid{};
+    wchar_t token[39]{};
+    if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, token, 39))
+        return E_FAIL;
+    const auto filePath = directory / token;
+    HANDLE file = CreateFileW(filePath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return HRESULT_FROM_WIN32(GetLastError());
+    auto write = [&](const std::wstring& line) {
+        DWORD written = 0;
+        const auto bytes = static_cast<DWORD>(line.size() * sizeof(wchar_t));
+        return WriteFile(file, line.data(), bytes, &written, nullptr) && written == bytes;
+    };
+    bool ok = write(std::to_wstring(actionIndex(action)) + L"\n");
+    for (const auto& path : paths) {
+        if (!ok)
+            break;
+        ok = write(path) && write(L"\n");
+    }
+    CloseHandle(file);
+    HRESULT result = E_FAIL;
+    if (ok) {
+        std::wstring command;
+        appendQuoted(executable, &command);
+        command.append(L" --explorer-selection ").append(token);
+        result = launcher(executable, command);
+    }
+    if (FAILED(result))
+        DeleteFileW(filePath.c_str());
+    return result;
+}
+
+class Subcommands final : public IEnumExplorerCommand {
   public:
-    EditCommand(HMODULE module, ProcessLauncher launcher,
-                PreferenceReader preferenceReader) noexcept
-        : m_module(module), m_launcher(launcher), m_preferenceReader(preferenceReader) {
+    using Commands = std::array<Microsoft::WRL::ComPtr<IExplorerCommand>, shellActionIds.size()>;
+    explicit Subcommands(const Commands& commands, size_t position = 0) noexcept
+        : m_commands(commands), m_position(position) {
         ++objectCount;
     }
 
@@ -168,9 +206,80 @@ class EditCommand final : public IExplorerCommand {
         if (!object)
             return E_POINTER;
         *object = nullptr;
-        if (iid != IID_IUnknown && iid != IID_IExplorerCommand)
+        if (iid != IID_IUnknown && iid != IID_IEnumExplorerCommand)
             return E_NOINTERFACE;
-        *object = static_cast<IExplorerCommand*>(this);
+        *object = static_cast<IEnumExplorerCommand*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return ++m_references;
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const auto references = --m_references;
+        if (!references)
+            delete this;
+        return references;
+    }
+    HRESULT STDMETHODCALLTYPE Next(ULONG count, IExplorerCommand** commands,
+                                   ULONG* fetched) override {
+        if (fetched)
+            *fetched = 0;
+        if (!commands || (!fetched && count != 1))
+            return E_POINTER;
+        ULONG copied = 0;
+        while (copied < count && m_position < m_commands.size() && m_commands[m_position])
+            m_commands[m_position++].CopyTo(&commands[copied++]);
+        if (fetched)
+            *fetched = copied;
+        return copied == count ? S_OK : S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE Skip(ULONG count) override {
+        while (count && m_position < m_commands.size() && m_commands[m_position]) {
+            --count;
+            ++m_position;
+        }
+        return count ? S_FALSE : S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Reset() override {
+        m_position = 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Clone(IEnumExplorerCommand** copy) override {
+        if (!copy)
+            return E_POINTER;
+        *copy = new (std::nothrow) Subcommands(m_commands, m_position);
+        return *copy ? S_OK : E_OUTOFMEMORY;
+    }
+
+  private:
+    ~Subcommands() {
+        --objectCount;
+    }
+    std::atomic<ULONG> m_references{1};
+    Commands m_commands;
+    size_t m_position;
+};
+
+class EditCommand final : public IExplorerCommand, public IObjectWithSelection {
+  public:
+    EditCommand(HMODULE module, ProcessLauncher launcher, PreferenceReader preferenceReader,
+                std::optional<ShellAction> action, bool submenuItem = false) noexcept
+        : m_action(action), m_submenuItem(submenuItem), m_module(module), m_launcher(launcher),
+          m_preferenceReader(preferenceReader) {
+        ++objectCount;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object)
+            return E_POINTER;
+        *object = nullptr;
+        if (iid == IID_IUnknown || iid == IID_IExplorerCommand)
+            *object = static_cast<IExplorerCommand*>(this);
+        else if (iid == IID_IObjectWithSelection)
+            *object = static_cast<IObjectWithSelection*>(this);
+        else
+            return E_NOINTERFACE;
         AddRef();
         return S_OK;
     }
@@ -186,22 +295,43 @@ class EditCommand final : public IExplorerCommand {
         return references;
     }
 
+    // Classic Explorer initializes each verb with IObjectWithSelection. The modern host
+    // supplies its selection to GetState/Invoke and builds its own app-attributed flyout.
+    HRESULT STDMETHODCALLTYPE SetSelection(IShellItemArray* selection) override {
+        m_classicSelection = selection;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetSelection(REFIID iid, void** selection) override {
+        if (!selection)
+            return E_POINTER;
+        *selection = nullptr;
+        return m_classicSelection ? m_classicSelection->QueryInterface(iid, selection)
+                                  : E_NOINTERFACE;
+    }
+
     HRESULT STDMETHODCALLTYPE GetTitle(IShellItemArray*, PWSTR* title) override {
         if (!title)
             return E_POINTER;
         *title = nullptr;
-        const wchar_t* text = nullptr;
-        const int length = LoadStringW(m_module, 101, reinterpret_cast<PWSTR>(&text), 0);
-        if (length <= 0)
-            return HRESULT_FROM_WIN32(ERROR_RESOURCE_NAME_NOT_FOUND);
         try {
+            const auto prefs = m_preferenceReader();
+            // Some classic Explorer hosts render ECS_HIDDEN as a disabled menu item.
+            if (visibleMode(prefs) == ShellContextMenuMode::Disabled)
+                return E_FAIL;
+
+            const wchar_t* text = nullptr;
+            const UINT resource = m_action ? static_cast<UINT>(110 + actionIndex(*m_action)) : 116U;
+            const int length = LoadStringW(m_module, resource, reinterpret_cast<PWSTR>(&text), 0);
+            if (length <= 0)
+                return HRESULT_FROM_WIN32(ERROR_RESOURCE_NAME_NOT_FOUND);
             std::wstring label;
             for (int index = 0; index < length; ++index) {
                 label.push_back(text[index]);
                 if (text[index] == L'&')
                     label.push_back(L'&');
             }
-            const auto accessKey = m_preferenceReader().accessKey;
+            const auto accessKey = m_action ? prefs.actions[actionIndex(*m_action)] : '.';
             if (packaged_context_menu::isAccessKey(accessKey)) {
                 label.append(L" (&");
                 label.push_back(accessKey);
@@ -239,26 +369,33 @@ class EditCommand final : public IExplorerCommand {
     HRESULT STDMETHODCALLTYPE GetCanonicalName(GUID* name) override {
         if (!name)
             return E_POINTER;
-        *name = kEditCommandClsid;
+        *name = actionClsid(m_action);
         return S_OK;
     }
 
-    HRESULT STDMETHODCALLTYPE GetState(IShellItemArray* items, BOOL, EXPCMDSTATE* state) override {
+    HRESULT STDMETHODCALLTYPE GetState(IShellItemArray* items, BOOL okToBeSlow,
+                                       EXPCMDSTATE* state) override {
         if (!state)
             return E_POINTER;
         *state = ECS_HIDDEN;
+        if (!items)
+            items = m_classicSelection.Get();
+        if (!items)
+            return S_OK;
+        // Checking the package preference and shell items may require I/O.
+        if (!okToBeSlow)
+            return E_PENDING;
         try {
-            const auto preference = m_preferenceReader();
-            if (preference.mode == ShellContextMenuMode::Disabled)
+            const auto mode = visibleMode(m_preferenceReader());
+            if (mode == ShellContextMenuMode::Disabled)
                 return S_OK;
-            std::vector<std::wstring> paths;
-            if (FAILED(selectionPaths(items, &paths, preference.mode)))
+            DWORD count = 0;
+            if (FAILED(items->GetCount(&count)) || count == 0)
                 return S_OK;
-            std::wstring executable;
-            std::wstring commandLine;
-            if (SUCCEEDED(executablePath(m_module, &executable)) &&
-                SUCCEEDED(buildCommandLine(executable, paths, &commandLine)))
-                *state = ECS_ENABLED;
+            for (DWORD index = 0; index < count; ++index)
+                if (!supportedSelectionItem(items, index, mode, nullptr))
+                    return S_OK;
+            *state = ECS_ENABLED;
             return S_OK;
         } catch (...) {
             return E_OUTOFMEMORY;
@@ -267,22 +404,25 @@ class EditCommand final : public IExplorerCommand {
 
     HRESULT STDMETHODCALLTYPE Invoke(IShellItemArray* items, IBindCtx*) override {
         try {
-            const auto preference = m_preferenceReader();
-            if (preference.mode == ShellContextMenuMode::Disabled)
+            const auto mode = visibleMode(m_preferenceReader());
+            if (mode == ShellContextMenuMode::Disabled)
                 return E_ACCESSDENIED;
+            if (!m_action)
+                return E_NOTIMPL;
+            // Eligibility is checked only on invocation. A document can show every checked action.
+            const auto supported =
+                acceptsDocuments(*m_action) ? mode : ShellContextMenuMode::ImageFiles;
             std::vector<std::wstring> paths;
-            HRESULT result = selectionPaths(items, &paths, preference.mode);
-            if (FAILED(result))
+            if (!items)
+                items = m_classicSelection.Get();
+            HRESULT result = collectSelectionPaths(items, supported, paths);
+            if (result != S_OK)
                 return result;
             std::wstring executable;
             result = executablePath(m_module, &executable);
             if (FAILED(result))
                 return result;
-            std::wstring commandLine;
-            result = buildCommandLine(executable, paths, &commandLine);
-            if (FAILED(result))
-                return result;
-            return m_launcher(executable, commandLine);
+            return launchSelection(executable, paths, *m_action, m_launcher);
         } catch (...) {
             return E_OUTOFMEMORY;
         }
@@ -291,7 +431,7 @@ class EditCommand final : public IExplorerCommand {
     HRESULT STDMETHODCALLTYPE GetFlags(EXPCMDFLAGS* flags) override {
         if (!flags)
             return E_POINTER;
-        *flags = ECF_DEFAULT;
+        *flags = m_action ? ECF_DEFAULT : ECF_HASSUBCOMMANDS;
         return S_OK;
     }
 
@@ -299,7 +439,30 @@ class EditCommand final : public IExplorerCommand {
         if (!commands)
             return E_POINTER;
         *commands = nullptr;
-        return E_NOTIMPL;
+        if (m_action)
+            return E_NOTIMPL;
+        try {
+            const auto prefs = m_preferenceReader();
+            Subcommands::Commands children;
+            size_t count = 0;
+            if (prefs.grouped()) {
+                for (size_t i = 0; i < prefs.actions.size(); ++i) {
+                    if (prefs.actions[i] == '-')
+                        continue;
+                    auto* child =
+                        new (std::nothrow) EditCommand(m_module, m_launcher, m_preferenceReader,
+                                                       static_cast<ShellAction>(i), true);
+                    if (!child)
+                        return E_OUTOFMEMORY;
+                    child->SetSelection(m_classicSelection.Get());
+                    children[count++].Attach(child);
+                }
+            }
+            *commands = new (std::nothrow) Subcommands(children);
+            return *commands ? S_OK : E_OUTOFMEMORY;
+        } catch (...) {
+            return E_OUTOFMEMORY;
+        }
     }
 
   private:
@@ -308,6 +471,18 @@ class EditCommand final : public IExplorerCommand {
     }
 
     std::atomic<ULONG> m_references{1};
+    ShellContextMenuMode visibleMode(const ShellMenuPreferences& prefs) const {
+        const bool classicGroup = prefs.grouped() && (m_classicSelection || m_submenuItem);
+        if (!m_action)
+            return classicGroup ? prefs.mode : ShellContextMenuMode::Disabled;
+        if (prefs.actions[actionIndex(*m_action)] == '-' || classicGroup != m_submenuItem)
+            return ShellContextMenuMode::Disabled;
+        return prefs.mode;
+    }
+
+    Microsoft::WRL::ComPtr<IShellItemArray> m_classicSelection;
+    std::optional<ShellAction> m_action;
+    bool m_submenuItem;
     HMODULE m_module;
     ProcessLauncher m_launcher;
     PreferenceReader m_preferenceReader;
@@ -315,7 +490,7 @@ class EditCommand final : public IExplorerCommand {
 
 class CommandFactory final : public IClassFactory {
   public:
-    CommandFactory() noexcept {
+    explicit CommandFactory(std::optional<ShellAction> action) noexcept : m_action(action) {
         ++objectCount;
     }
 
@@ -348,7 +523,8 @@ class CommandFactory final : public IClassFactory {
         if (outer)
             return CLASS_E_NOAGGREGATION;
         Microsoft::WRL::ComPtr<IExplorerCommand> command;
-        HRESULT result = createEditCommand(commandModule, launchProcess, &command);
+        HRESULT result =
+            createEditCommand(commandModule, launchProcess, &command, nullptr, m_action);
         return FAILED(result) ? result : command->QueryInterface(iid, object);
     }
 
@@ -361,6 +537,7 @@ class CommandFactory final : public IClassFactory {
     }
 
   private:
+    std::optional<ShellAction> m_action;
     ~CommandFactory() {
         --objectCount;
     }
@@ -397,38 +574,16 @@ bool isSupportedPath(std::wstring_view path, ShellContextMenuMode mode) noexcept
     return false;
 }
 
-HRESULT buildCommandLine(const std::wstring& executable, const std::vector<std::wstring>& paths,
-                         std::wstring* commandLine) {
-    if (!commandLine)
-        return E_POINTER;
-    commandLine->clear();
-    if (!isAbsolutePath(executable) || executable.find(L'\0') != std::wstring::npos ||
-        paths.empty())
-        return E_INVALIDARG;
-    std::wstring result;
-    appendQuoted(executable, &result);
-    for (const auto& path : paths) {
-        if (!isSupportedPath(path))
-            return E_INVALIDARG;
-        result.append(L" --edit-with-snow-shot ");
-        appendQuoted(path, &result);
-        // CreateProcess's limit includes the terminating NUL.
-        if (result.size() >= kMaximumCommandLineLength)
-            return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
-    }
-    *commandLine = std::move(result);
-    return S_OK;
-}
-
 HRESULT createEditCommand(HMODULE module, ProcessLauncher launcher, IExplorerCommand** command,
-                          PreferenceReader preferenceReader) noexcept {
+                          PreferenceReader preferenceReader,
+                          std::optional<ShellAction> action) noexcept {
     if (!command)
         return E_POINTER;
     *command = nullptr;
     if (!launcher)
         return E_INVALIDARG;
-    auto* instance = new (std::nothrow)
-        EditCommand(module, launcher, preferenceReader ? preferenceReader : contextMenuPreference);
+    auto* instance = new (std::nothrow) EditCommand(
+        module, launcher, preferenceReader ? preferenceReader : contextMenuPreference, action);
     if (!instance)
         return E_OUTOFMEMORY;
     *command = instance;
@@ -438,13 +593,18 @@ HRESULT createEditCommand(HMODULE module, ProcessLauncher launcher, IExplorerCom
 } // namespace snow_shot::platform::windows::explorer
 
 extern "C" HRESULT __stdcall DllGetClassObject(REFCLSID clsid, REFIID iid, void** object) {
+    using namespace snow_shot::platform::windows;
     using namespace snow_shot::platform::windows::explorer;
     if (!object)
         return E_POINTER;
     *object = nullptr;
-    if (clsid != kEditCommandClsid)
+    const size_t index = clsid.Data4[7] & 15;
+    const std::optional<ShellAction> action = index < shellActionIds.size()
+                                                  ? std::optional(static_cast<ShellAction>(index))
+                                                  : std::nullopt;
+    if (clsid != actionClsid(action))
         return CLASS_E_CLASSNOTAVAILABLE;
-    auto* factory = new (std::nothrow) CommandFactory;
+    auto* factory = new (std::nothrow) CommandFactory(action);
     if (!factory)
         return E_OUTOFMEMORY;
     const HRESULT result = factory->QueryInterface(iid, object);

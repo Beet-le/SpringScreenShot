@@ -28,11 +28,11 @@ class ScreenshotCaptureWorker final : public QObject {
     bool ensureSession(const QVector<std::uint32_t>& excludedWindowIds = {});
     bool sessionPrepared() const;
     bool prepareSessionIfNeeded();
-    bool applyLayoutRevision(quint64 revision);
+    bool applyLayoutRevision(quint64 revision, bool forCapture = false);
     static void postPrepared(quint64 requestId,
                              const QPointer<ScreenshotCaptureCoordinator>& coordinator, bool ok);
-    static void postCaptureResult(const QPointer<ScreenshotCaptureCoordinator>& coordinator,
-                                  ScreenshotCaptureResult result);
+    void postCaptureResult(const QPointer<ScreenshotCaptureCoordinator>& coordinator,
+                           ScreenshotCaptureResult result);
 
     SnowCaptureDesktopSession* m_session = nullptr;
     quint64 m_layoutRevision = 0;

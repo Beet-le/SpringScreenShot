@@ -1,5 +1,11 @@
 #include "snow_shot/app/edition.h"
 #include "snow_shot/app/applicationcontroller.h"
+#ifdef Q_OS_WIN
+#include "snow_shot/platform/windows/shellbatchfile.h"
+#include "snow_shot/platform/windows/shellcontextmenuregistration.h"
+#include "snow_shot/app/supportedpinfiles.h"
+#include <QTextStream>
+#endif
 #include "snow_shot/app/distribution.h"
 #include "snow_shot/app/storeupdatelifecycle.h"
 #include "snow_shot/app/shellimagelaunch.h"
@@ -35,8 +41,7 @@
 #include "snow_shot/presentation/imageeditingwindow.h"
 #include "snow_shot/presentation/imagecompressionwindow.h"
 #include "snow_shot/presentation/screenshotexportartifact.h"
-#include "../presentation/pinned/screenshotpinneddragexport.h"
-#include "snow_shot/presentation/screenshotexportcache.h"
+#include "../presentation/services/historybatchexport_p.h"
 
 #include "snow_shot/presentation/globalshortcutmanager.h"
 #include "snow_shot/presentation/globalcanvascontroller.h"
@@ -45,6 +50,7 @@
 #include "snow_shot/presentation/pinnedwindowgroupmanager.h"
 #include "snow_shot/presentation/pinnedwindowstackingcoordinator.h"
 #include "snow_shot/presentation/windowgroupswitchercontroller.h"
+#include "../presentation/radialmenu/radialmenucontroller.h"
 #include "snow_shot/presentation/screenshotcontroller.h"
 #include "snow_shot/presentation/screenshotautofiltercontroller.h"
 #include "snow_shot/presentation/directcapturecontroller.h"
@@ -60,6 +66,7 @@
 #include "snow_shot/presentation/screenrecordingfolder.h"
 #include "snow_shot/presentation/systemtraycontroller.h"
 #include "snow_shot/presentation/floatingtoolbarcontroller.h"
+#include "snow_shot/presentation/globalactiontraits.h"
 #include "snow_shot/app/mcp/mcpruntimelifecycle.h"
 #include "snow_shot/app/mcp/mcpruntimegraph.h"
 #include "snow_shot/app/operationadmission.h"
@@ -103,6 +110,7 @@
 
 namespace snow_shot::app {
 namespace {
+const QString kPinBorderWidthKey = QStringLiteral("pin_to_screen/border_width");
 const QString kPinBorderColorKey = QStringLiteral("pin_to_screen/border_color");
 const QString kPinBorderActiveColorKey = QStringLiteral("pin_to_screen/border_active_color");
 const QString kPinLockedBorderColorKey = QStringLiteral("pin_to_screen/locked_border_color");
@@ -149,7 +157,8 @@ storage::PinnedWindowRepository* initializedPinnedWindowRepository() {
 
 class ApplicationController::Impl {
   public:
-    enum class QuickActionOrigin { Other, GlobalShortcut };
+    using CaptureOrigin = ScreenshotController::CaptureOrigin;
+    enum class QuickActionRouting { Default, TryActiveScreenshot };
     enum class OwnedPause { None, Relocation, UpdateHandoff };
 
     Impl(ApplicationController& owner, QApplication& application)
@@ -279,14 +288,21 @@ class ApplicationController::Impl {
             });
         QObject::connect(&globalShortcutManager, &presentation::GlobalShortcutManager::activated,
                          &q, [this](presentation::GlobalShortcutAction action) {
-                             if (action != presentation::GlobalShortcutAction::SwitchWindowGroup)
-                                 dispatchQuickAction(action, QuickActionOrigin::GlobalShortcut);
+                             if (action != presentation::GlobalShortcutAction::SwitchWindowGroup &&
+                                 action != presentation::GlobalShortcutAction::RadialMenu)
+                                 dispatchQuickAction(action,
+                                                     QuickActionRouting::TryActiveScreenshot,
+                                                     CaptureOrigin::GlobalShortcut);
                          });
         QObject::connect(&globalShortcutManager,
                          &presentation::GlobalShortcutManager::bindingActivated, &q,
                          [this](presentation::GlobalShortcutAction action, int registrationId) {
                              if (action == presentation::GlobalShortcutAction::SwitchWindowGroup)
                                  ensureWindowGroupSwitcher().activateShortcut(registrationId);
+                             else if (action == presentation::GlobalShortcutAction::RadialMenu)
+                                 static_cast<void>(actionGate.dispatch([this, registrationId] {
+                                     ensureRadialMenu().activateShortcut(registrationId);
+                                 }));
                          });
         QObject::connect(&globalShortcutManager, &presentation::GlobalShortcutManager::stateChanged,
                          &q,
@@ -344,8 +360,14 @@ class ApplicationController::Impl {
                                      },
                                      [this, event] { dispatchGlobalMouseEvent(event); },
                                      [this, event] {
-                                         return allowPermissions(presentation::requiredPermissions(
-                                             event.action, permissions.microphoneEnabled()));
+                                         using Admission =
+                                             presentation::AppPermissionService::Admission;
+                                         return allowPermissions(
+                                             presentation::requiredPermissions(
+                                                 event.action, permissions.microphoneEnabled()),
+                                             event.fromSettingsButton
+                                                 ? Admission::CheckedAtGesturePress
+                                                 : Admission::Fresh);
                                      }));
                                  return;
                              }
@@ -511,7 +533,7 @@ class ApplicationController::Impl {
         QObject::connect(&applicationStorage, &storage::ApplicationStorage::directoryChangeFinished,
                          &q, [this] {
                              const auto intent = shellLaunches.takeStorage();
-                             if (intent.paths.isEmpty())
+                             if (intent.fileArguments.isEmpty())
                                  return;
                              q.handleLaunchRequest(intent.replayArguments());
                          });
@@ -611,6 +633,7 @@ class ApplicationController::Impl {
             handoffInput->active = false;
             QApplication::quit();
         });
+        applyRuntimeConfiguration(configuration.value(kPinBorderWidthKey), kPinBorderWidthKey);
         applyRuntimeConfiguration(configuration.value(kPinBorderColorKey), kPinBorderColorKey);
         applyRuntimeConfiguration(configuration.value(kPinBorderActiveColorKey),
                                   kPinBorderActiveColorKey);
@@ -673,8 +696,15 @@ class ApplicationController::Impl {
                 }
             });
 #if !SNOW_SHOT_EDITION_MINI
-        cloudSettingsSync =
-            std::make_unique<CloudSettingsSyncService>(*accountSession, configuration, &q);
+        CloudSettingsSyncService::Options syncOptions;
+#ifdef Q_OS_WIN
+        syncOptions.commitMenuSettings = [](const auto& values, const auto& commit) {
+            const platform::windows::ShellContextMenuRegistration registration;
+            return registration.change(registration.preferences(values), commit).success;
+        };
+#endif
+        cloudSettingsSync = std::make_unique<CloudSettingsSyncService>(
+            *accountSession, configuration, std::move(syncOptions), &q);
 #endif
         mcpLifecycle = std::make_unique<mcp::McpRuntimeLifecycle>(mcp::McpRuntimeLifecycle::Hooks{
             [this] { return startMcp(); }, [this](auto done) { mcpGraph.drain(std::move(done)); },
@@ -683,6 +713,7 @@ class ApplicationController::Impl {
                          &presentation::ImageCompressionWindowCoordinator::shutdown);
         QObject::connect(&app, &QCoreApplication::aboutToQuit, &q, [this] {
             shuttingDown = true;
+            delete historyBatchExport.data();
             deferredStartup.stop();
             mcpLifecycle->shutdown();
         });
@@ -708,11 +739,6 @@ class ApplicationController::Impl {
                        .toString() == QStringLiteral("smart_control");
         };
         memoryOptions.safe = [this] { return memoryTrimmingIsSafe(); };
-        memoryOptions.prepare = [] {
-            ScreenshotExportCache::pinnedPixels().clear();
-            ScreenshotExportCache::encodedBytes().clear();
-            ScreenshotExportCache::encodedFiles().clear();
-        };
         memoryOptimization = std::make_unique<runtime::MemoryOptimizationController>(
             runtime::RuntimeActivityTracker::shared(), std::move(memoryOptions), &q);
 #endif
@@ -736,6 +762,9 @@ class ApplicationController::Impl {
                         screenshotController->setCaptureSuspended(true);
                     static_cast<void>(globalShortcutManager.suspendRegistrations());
                     globalMouseManager.setCaptureAvailable(false);
+                    globalMouseManager.setRadialMenuAvailable(false);
+                    if (radialMenu)
+                        radialMenu->cancel();
                     systemTray.setEnabled(false);
                 },
                 [this] { return terminalCheckpointForStoreUpdate(); },
@@ -801,7 +830,8 @@ class ApplicationController::Impl {
             operation == ApplicationOperation::Trim
                 ? applicationStorage.status().diagnostics.exporting
                 : diagnostics::DiagnosticsService::instance().status().exporting;
-        facts.exports = ScreenshotExportCoordinator::shared().pendingJobCount() != 0;
+        facts.exports =
+            historyBatchExport || ScreenshotExportCoordinator::shared().pendingJobCount() != 0;
         facts.administratorPending = platform::windows::administratorOperationPending();
         if (operation == ApplicationOperation::Trim || operation == ApplicationOperation::Store) {
             facts.captureInteracting =
@@ -1008,8 +1038,8 @@ class ApplicationController::Impl {
 #ifdef Q_OS_WIN
         const auto intent = shellLaunches.takeUpdate();
         updates->clearRelaunchArguments();
-        if (!intent.paths.isEmpty())
-            pinShellFiles(intent.paths);
+        if (!intent.fileArguments.isEmpty())
+            dispatchShellFiles(intent.fileArguments);
         if (intent.foreground)
             showMainWindow();
 #endif
@@ -1030,15 +1060,88 @@ class ApplicationController::Impl {
     }
 
 #ifdef Q_OS_WIN
-    void pinShellFiles(QStringList paths, std::function<void()> finished = {}) {
-        if (!actionGate.dispatch([this, paths = std::move(paths), finished]() mutable {
-                if (auto* controller = ensureScreenshotController())
-                    controller->pinFilesToScreen(std::move(paths), std::move(finished));
-                else if (finished)
-                    finished();
-            }) &&
-            finished)
-            finished();
+    void dispatchShellFiles(const QStringList& arguments, std::function<void()> finished = {}) {
+        using platform::windows::ShellAction;
+        ShellLaunchCoordinator::FirstFileCompletion completion(std::move(finished));
+        QStringList plainPins;
+        auto dispatch = [&](ShellAction action, QStringList paths) {
+            if (paths.isEmpty())
+                return;
+            auto ready = completion.take();
+            if (!actionGate.dispatch([this, action, paths = std::move(paths), ready]() mutable {
+                    switch (action) {
+                    case ShellAction::Pin:
+                    case ShellAction::Annotate:
+                        if (auto* controller = ensureScreenshotController()) {
+                            controller->pinFilesToScreen(std::move(paths), std::move(ready),
+                                                         action == ShellAction::Annotate);
+                            return;
+                        }
+                        break;
+                    case ShellAction::Stitch:
+                        ensureImageStitchingWindowCoordinator().presentFiles(paths, true);
+                        break;
+                    case ShellAction::Split:
+                        ensureImageSplitWindowCoordinator().presentFiles(paths, true);
+                        break;
+                    case ShellAction::Edit:
+                        ensureImageEditingWindowCoordinator().presentFiles(paths, true);
+                        break;
+                    case ShellAction::Compress:
+                        imageCompression.presentFiles(paths);
+                        break;
+                    }
+                    if (ready)
+                        ready();
+                }) &&
+                ready)
+                ready();
+        };
+        for (qsizetype i = 0; i + 1 < arguments.size(); i += 2) {
+            const auto flag = arguments.at(i);
+            const auto operand = arguments.at(i + 1);
+            if (flag == u"--edit-with-snow-shot") {
+                plainPins.append(operand);
+                continue;
+            }
+            dispatch(ShellAction::Pin, std::exchange(plainPins, {}));
+            if (const auto action = shellFileAction(flag)) {
+                dispatch(*action, {operand});
+                continue;
+            }
+            if (flag != u"--explorer-selection")
+                continue;
+            const auto directory = platform::windows::shellBatchDirectory(
+                edition::isMini, distribution::isStoreManaged());
+            if (directory.empty())
+                continue;
+            QFile file(directory / operand.toStdWString());
+            if (!file.open(QIODevice::ReadOnly))
+                continue;
+            QTextStream stream(&file);
+            stream.setEncoding(QStringConverter::Utf16LE);
+            const auto header = stream.readLine();
+            bool valid = false;
+            const auto index = header.toUInt(&valid);
+            if (!valid || index >= platform::windows::shellActionIds.size()) {
+                file.remove();
+                continue;
+            }
+            const auto action = static_cast<ShellAction>(index);
+            const auto formats = platform::windows::acceptsDocuments(action)
+                                     ? supportedPinFileExtensions()
+                                     : image::supportedImageFileExtensions();
+            QStringList paths;
+            while (!stream.atEnd()) {
+                const auto path = stream.readLine();
+                const QFileInfo info(path);
+                if (info.isAbsolute() && formats.contains(info.suffix().toLower()))
+                    paths.append(path);
+            }
+            file.remove();
+            dispatch(action, std::move(paths));
+        }
+        dispatch(ShellAction::Pin, std::move(plainPins));
     }
 
     void preserveShellLaunchForUpdate(const ShellLaunchCoordinator::Request& request) {
@@ -1046,7 +1149,7 @@ class ApplicationController::Impl {
         // Transport admission checked the cumulative intent before its receipt. Retain
         // accepted paths until helper acknowledgement or normal replay after failure.
         updates->setRelaunchArguments(
-            update::startupUpdateRelaunchArguments(intent.foreground, intent.paths));
+            update::startupUpdateShellArguments(intent.foreground, intent.fileArguments));
     }
 #endif
 
@@ -1088,6 +1191,9 @@ class ApplicationController::Impl {
 
     void reconcileSuspension() {
         const bool suspended = applicationSuspended();
+        globalMouseManager.setRadialMenuAvailable(!suspended && !shuttingDown);
+        if (suspended && radialMenu)
+            radialMenu->cancel();
         if (screenshotController)
             screenshotController->setCaptureSuspended(suspended);
         mcpGraph.setSourcesSuspended(suspended);
@@ -1367,11 +1473,13 @@ class ApplicationController::Impl {
 #ifdef Q_OS_MACOS
         permissions.setMicrophoneEnabled(storage::RecordingSettings().microphoneEnabled());
         globalMouseManager.usePermissionSnapshot(false, false);
-        QObject::connect(&permissions, &presentation::AppPermissionService::refreshed, &q, [this] {
+        QObject::connect(&permissions, &presentation::AppPermissionService::changed, &q, [this] {
             const auto& snapshot = permissions.snapshot();
             globalMouseManager.usePermissionSnapshot(
                 snapshot.granted(presentation::AppPermission::InputMonitoring),
                 snapshot.granted(presentation::AppPermission::Accessibility));
+        });
+        QObject::connect(&permissions, &presentation::AppPermissionService::refreshed, &q, [this] {
             const auto missing = permissions.takeStartupMissing();
             if (!missing.isEmpty())
                 ensureMainWindow().showAppPermissions(
@@ -1385,6 +1493,7 @@ class ApplicationController::Impl {
         systemTray.show();
         globalShortcutManager.initialize();
         globalMouseManager.setCaptureAvailable(ensureScreenshotController()->captureAvailable());
+        globalMouseManager.setRadialMenuAvailable(actionsAvailable());
         globalMouseManager.initialize();
         QObject::connect(&app, &QGuiApplication::applicationStateChanged, &globalMouseManager,
                          [this](Qt::ApplicationState state) {
@@ -1428,6 +1537,14 @@ class ApplicationController::Impl {
             screenshotController = std::make_unique<ScreenshotController>(
                 &q, &groupManager, ocrRecognition.get(), apiClient());
             screenshotController->setCaptureSuspended(applicationSuspended());
+            screenshotController->setGlobalMouseActivationModifiersQuery(
+                [this] { return globalMouseManager.heldActivationModifiers(); });
+            QObject::connect(
+                &globalMouseManager, &presentation::GlobalMouseManager::dragUpdatePending,
+                screenshotController.get(), &ScreenshotController::requestGlobalMouseFrame);
+            QObject::connect(screenshotController.get(),
+                             &ScreenshotController::globalMouseSampleRequested, &globalMouseManager,
+                             &presentation::GlobalMouseManager::deliverPendingDrag);
 #ifdef Q_OS_MACOS
             screenshotController->setCaptureBackgroundWindow(mainWindow);
 #endif
@@ -1438,19 +1555,41 @@ class ApplicationController::Impl {
             QObject::connect(
                 screenshotController.get(), &ScreenshotController::exportTaskFailed, &systemTray,
                 [this](const QString& message) { systemTray.showCaptureMessage(message, true); });
+            screenshotController->setPrepareCaptureAcquisition([this] {
+                return floatingToolbar.beginCaptureActivity(QStringLiteral("selection"));
+            });
+            screenshotController->setImageEditingPresenter(
+                [this](QImage image, std::function<void(bool)> completion) {
+                    bool presented = false;
+                    static_cast<void>(actionGate.dispatch([&] {
+                        presentation::ImageEditingSource source;
+                        source.pixelSize = image.size();
+                        source.canvasRect = QRectF(QPointF(), QSizeF(source.pixelSize));
+                        source.image = std::move(image);
+                        source.flattened = true;
+                        presented = ensureImageEditingWindowCoordinator().presentDocument(
+                            std::move(source), std::move(completion));
+                    }));
+                    return presented;
+                });
             QObject::connect(screenshotController.get(),
                              &ScreenshotController::captureActivityChanged, &floatingToolbar,
-                             &presentation::FloatingToolbarController::setCaptureActive);
+                             [this](const QString& source, bool active) {
+                                 if (!active || source != u"selection")
+                                     floatingToolbar.setCaptureActive(source, active);
+                             });
 #ifdef Q_OS_MACOS
-            screenshotController->setRecordingPermissionCheck([this](bool microphone, bool input,
-                                                                     bool notify) {
-                presentation::AppPermissions required{presentation::AppPermission::ScreenRecording};
-                if (microphone)
-                    required.append(presentation::AppPermission::Microphone);
-                if (input)
-                    required.append(presentation::AppPermission::InputMonitoring);
-                return notify ? allowPermissions(required) : permissions.allow(required);
-            });
+            screenshotController->setRecordingPermissionCheck(
+                [this](bool screen, bool microphone, bool input, bool notify) {
+                    presentation::AppPermissions required;
+                    if (screen)
+                        required.append(presentation::AppPermission::ScreenRecording);
+                    if (microphone)
+                        required.append(presentation::AppPermission::Microphone);
+                    if (input)
+                        required.append(presentation::AppPermission::InputMonitoring);
+                    return notify ? allowPermissions(required) : permissions.allow(required);
+                });
             screenshotController->setRecordingPreviewPermissionSnapshot(permissions.snapshot());
             QObject::connect(&permissions, &presentation::AppPermissionService::changed,
                              screenshotController.get(), [this] {
@@ -1459,7 +1598,7 @@ class ApplicationController::Impl {
                              });
 #else
             screenshotController->setRecordingPermissionCheck(
-                [](bool, bool, bool) { return true; });
+                [](bool, bool, bool, bool) { return true; });
 #endif
             QObject::connect(
                 screenshotController.get(), &ScreenshotController::accessibilityPermissionRequested,
@@ -1489,7 +1628,7 @@ class ApplicationController::Impl {
                                  }));
                              });
             QObject::connect(screenshotController.get(),
-                             &ScreenshotController::scrollingImageEditingRequested, &q,
+                             &ScreenshotController::imageEditingSourceRequested, &q,
                              [this](const ScreenshotExportSource& source) {
                                  static_cast<void>(actionGate.dispatch([this, source] {
                                      ensureImageEditingWindowCoordinator().presentSource(source);
@@ -1544,6 +1683,8 @@ class ApplicationController::Impl {
             updates->setProxyConfiguration(
                 configuration.value(QStringLiteral("network/proxy")).toString(),
                 configuration.value(QStringLiteral("network/http_proxy")).toString());
+        } else if (key == kPinBorderWidthKey) {
+            ScreenshotPinnedWindow::setRuntimeBorderWidth(value.toInt(1));
         } else if (key == kPinBorderColorKey) {
             QColor color = storage::colorFromRgbaString(value.toString());
             if (!color.isValid()) {
@@ -1612,9 +1753,11 @@ class ApplicationController::Impl {
             QObject::connect(mainWindow, &MainWindow::screenshotRequested, &q, [this]() {
                 dispatchQuickAction(presentation::GlobalShortcutAction::Screenshot);
             });
-            QObject::connect(
-                mainWindow, &MainWindow::quickActionRequested, &q,
-                [this](presentation::GlobalShortcutAction action) { dispatchQuickAction(action); });
+            QObject::connect(mainWindow, &MainWindow::quickActionRequested, &q,
+                             [this](presentation::GlobalShortcutAction action) {
+                                 dispatchQuickAction(action, QuickActionRouting::Default,
+                                                     CaptureOrigin::GlobalShortcut);
+                             });
             QObject::connect(
                 mainWindow, &MainWindow::globalMouseDragRequested, &q,
                 [this](presentation::settings::SettingsGlobalMouseAction action) {
@@ -1628,20 +1771,18 @@ class ApplicationController::Impl {
             auto* recordDrag = new ScreenshotPinnedDragExport(mainWindow);
             QObject::connect(
                 mainWindow, &MainWindow::imageDragRequested, recordDrag,
-                [this, recordDrag](QObject* gesture, const QImage& image) {
-                    auto artifact = std::make_shared<ScreenshotExportArtifact>(
-                        ScreenshotExportSource::fromImage(image));
-                    recordDrag->start(
-                        std::move(artifact),
-                        [this](QString error) {
-                            if (error.isEmpty())
+                [this, recordDrag](QObject* gesture, presentation::HistoryExportEntries entries) {
+                    presentation::startHistoryImageDrag(
+                        *recordDrag, std::move(entries), groupManager,
+                        [window = QPointer(mainWindow)](QString error) {
+                            if (error.isEmpty() || !window)
                                 return;
                             adqt::widgets::AdMessage::Request message;
                             message.content =
                                 QCoreApplication::translate("ScreenshotController",
                                                             "The screenshot could not be saved: %1")
                                     .arg(error);
-                            adqt::widgets::AdMessageService::error(std::move(message), mainWindow);
+                            adqt::widgets::AdMessageService::error(std::move(message), window);
                         },
                         [] { return QApplication::mouseButtons().testFlag(Qt::LeftButton); },
                         gesture);
@@ -1664,6 +1805,20 @@ class ApplicationController::Impl {
                              [this](const QVector<storage::CaptureHistoryRecord>& records) {
                                  static_cast<void>(actionGate.dispatch([this, records] {
                                      ensureImageStitchingWindowCoordinator().present(records);
+                                 }));
+                             });
+            QObject::connect(mainWindow, &MainWindow::historyBatchExportRequested, &q,
+                             [this](const presentation::HistoryBatchExportRequest& request) {
+                                 static_cast<void>(actionGate.dispatch([this, request]() mutable {
+                                     if (mainWindow && !historyBatchExport) {
+                                         historyBatchExport = presentation::startHistoryBatchExport(
+                                             mainWindow, std::move(request),
+                                             pinnedImageSnapshotRequest(
+                                                 ScreenshotPinnedRenderMode::SourceResolution));
+                                         if (historyBatchExport)
+                                             mainWindow->trackHistoryBatchExport(
+                                                 *historyBatchExport);
+                                     }
                                  }));
                              });
             QObject::connect(mainWindow, &MainWindow::screenshotHistorySplitRequested, &q,
@@ -1749,15 +1904,53 @@ class ApplicationController::Impl {
         }
     }
 
-    bool allowPermissions(const presentation::AppPermissions& requirements) {
+    bool allowPermissions(const presentation::AppPermissions& requirements,
+                          presentation::AppPermissionService::Admission admission =
+                              presentation::AppPermissionService::Admission::Fresh) {
 #ifdef Q_OS_MACOS
-        return permissions.allow(requirements, [this](const presentation::AppPermissions& missing) {
-            ensureMainWindow().showAppPermissions(presentation::appPermissionId(missing.first()));
-        });
+        return permissions.allow(
+            requirements,
+            [this](const presentation::AppPermissions& missing) {
+                ensureMainWindow().showAppPermissions(
+                    presentation::appPermissionId(missing.first()));
+            },
+            admission);
 #else
+        Q_UNUSED(admission);
         Q_UNUSED(requirements);
 #endif
         return true;
+    }
+
+    presentation::RadialMenuController& ensureRadialMenu() {
+        if (!radialMenu) {
+            radialMenu =
+                std::make_unique<presentation::RadialMenuController>(globalShortcutManager);
+            QObject::connect(radialMenu.get(), &presentation::RadialMenuController::gestureEnded,
+                             &globalMouseManager, &presentation::GlobalMouseManager::cancelGesture);
+            QObject::connect(radialMenu.get(), &presentation::RadialMenuController::actionRequested,
+                             &q, [this](presentation::GlobalShortcutAction action) {
+                                 dispatchQuickAction(action,
+                                                     QuickActionRouting::TryActiveScreenshot);
+                             });
+            QObject::connect(
+                radialMenu.get(), &presentation::RadialMenuController::showMainWindowRequested, &q,
+                [this] { static_cast<void>(actionGate.dispatch([this] { showMainWindow(); })); });
+#ifdef Q_OS_WIN
+            QObject::connect(radialMenu.get(),
+                             &presentation::RadialMenuController::toggleWindowAlwaysOnTopRequested,
+                             &q, [this](QPoint position, WId wheelWindow) {
+                                 runtime::RuntimeActivityTracker::shared().markActivity();
+                                 static_cast<void>(actionGate.dispatch([position, wheelWindow] {
+                                     static_cast<void>(
+                                         platform::windows::toggleWindowAtPointAlwaysOnTop(
+                                             position, wheelWindow,
+                                             &ScreenshotPinnedWindow::toggleAlwaysOnTopForSurface));
+                                 }));
+                             });
+#endif
+        }
+        return *radialMenu;
     }
 
     presentation::WindowGroupSwitcherController& ensureWindowGroupSwitcher() {
@@ -1773,34 +1966,20 @@ class ApplicationController::Impl {
     }
 
     void dispatchFloatingAction(const QString& id) {
-        runtime::RuntimeActivityTracker::shared().markActivity();
         using Quick = presentation::GlobalShortcutAction;
-        static const QHash<QString, Quick> quickActions{
-            {QStringLiteral("screenshot"), Quick::Screenshot},
-            {QStringLiteral("screenshot-delay"), Quick::ScreenshotDelay},
-            {QStringLiteral("pin-to-screen"), Quick::ScreenshotPinToScreen},
-            {QStringLiteral("text-recognition"), Quick::ScreenshotOcr},
-            {QStringLiteral("text-translation"), Quick::ScreenshotTranslation},
-            {QStringLiteral("record-screen"), Quick::ScreenRecord},
-            {QStringLiteral("screenshot-history"), Quick::OpenCaptureHistory},
-            {QStringLiteral("global-canvas"), Quick::GlobalCanvas},
-            {QStringLiteral("stitch-selected-images"), Quick::StitchSelectedImages},
-            {QStringLiteral("split-selected-images"), Quick::SplitSelectedImages},
-            {QStringLiteral("edit-selected-images"), Quick::EditSelectedImages},
-        };
-        if (const auto action = quickActions.constFind(id); action != quickActions.cend()) {
+        if (const auto action = presentation::auxiliaryGlobalToolAction(
+                id, presentation::AuxiliaryToolSurface::FloatingToolbar)) {
             dispatchQuickAction(*action);
             return;
         }
+        runtime::RuntimeActivityTracker::shared().markActivity();
         using Action = ScreenshotController::CaptureAction;
         static const QHash<QString, Action> selectionActions{
-            {QStringLiteral("scrolling-screenshot"), Action::StartScrolling},
             {QStringLiteral("table-recognition"), Action::RecognizeTable},
             {QStringLiteral("barcode-recognition"), Action::RecognizeQr},
             {QStringLiteral("latex-recognition"), Action::RecognizeFormula},
             {QStringLiteral("convert-to-markdown"), Action::ConvertMarkdown},
             {QStringLiteral("convert-to-html"), Action::ConvertHtml},
-            {QStringLiteral("save-as-file"), Action::Save},
         };
         const auto action = selectionActions.constFind(id);
         if (action == selectionActions.cend())
@@ -1817,10 +1996,13 @@ class ApplicationController::Impl {
     }
 
     void dispatchQuickAction(presentation::GlobalShortcutAction action,
-                             QuickActionOrigin origin = QuickActionOrigin::Other) {
+                             QuickActionRouting routing = QuickActionRouting::Default,
+                             CaptureOrigin origin = CaptureOrigin::Other) {
         runtime::RuntimeActivityTracker::shared().markActivity();
         static_cast<void>(actionGate.dispatch(
-            [this, action, origin] { dispatchAvailableQuickAction(action, origin); },
+            [this, action, routing, origin] {
+                dispatchAvailableQuickAction(action, routing, origin);
+            },
             [this, action] {
                 return allowPermissions(
                     presentation::requiredPermissions(action, permissions.microphoneEnabled()));
@@ -1828,9 +2010,9 @@ class ApplicationController::Impl {
     }
 
     void dispatchAvailableQuickAction(presentation::GlobalShortcutAction action,
-                                      QuickActionOrigin origin) {
-        if (origin == QuickActionOrigin::GlobalShortcut && screenshotController &&
-            screenshotController->handleActiveScreenshotShortcut(action))
+                                      QuickActionRouting routing, CaptureOrigin origin) {
+        if (routing == QuickActionRouting::TryActiveScreenshot && screenshotController &&
+            screenshotController->handleActiveScreenshotShortcut(action, origin))
             return;
         switch (action) {
         case presentation::GlobalShortcutAction::Screenshot:
@@ -1845,18 +2027,20 @@ class ApplicationController::Impl {
             break;
         case presentation::GlobalShortcutAction::ScreenshotPinToScreen:
             if (ScreenshotController* controller = ensureScreenshotController()) {
-                controller->captureAndPinSelection();
+                static_cast<void>(
+                    controller->captureForAction(ScreenshotController::CaptureAction::Pin, origin));
             }
             break;
         case presentation::GlobalShortcutAction::ScreenshotOcr:
             if (ScreenshotController* controller = ensureScreenshotController()) {
-                controller->captureAndRecognizeText();
+                static_cast<void>(controller->captureForAction(
+                    ScreenshotController::CaptureAction::RecognizeText, origin));
             }
             break;
         case presentation::GlobalShortcutAction::ScreenshotOcrCopy:
             if (ScreenshotController* controller = ensureScreenshotController()) {
                 static_cast<void>(controller->captureForAction(
-                    ScreenshotController::CaptureAction::RecognizeTextAndCopy));
+                    ScreenshotController::CaptureAction::RecognizeTextAndCopy, origin));
             }
             break;
         case presentation::GlobalShortcutAction::ScreenshotTranslation:
@@ -1874,7 +2058,8 @@ class ApplicationController::Impl {
             break;
         case presentation::GlobalShortcutAction::ScreenshotCopy:
             if (ScreenshotController* controller = ensureScreenshotController()) {
-                controller->captureAndCopySelection();
+                static_cast<void>(controller->captureForAction(
+                    ScreenshotController::CaptureAction::Copy, origin));
             }
             break;
         case presentation::GlobalShortcutAction::ScreenshotSave:
@@ -1885,8 +2070,8 @@ class ApplicationController::Impl {
             break;
         case presentation::GlobalShortcutAction::ScreenshotQuickSave:
             if (ScreenshotController* controller = ensureScreenshotController()) {
-                static_cast<void>(
-                    controller->captureForAction(ScreenshotController::CaptureAction::QuickSave));
+                static_cast<void>(controller->captureForAction(
+                    ScreenshotController::CaptureAction::QuickSave, origin));
             }
             break;
         case presentation::GlobalShortcutAction::ScreenshotPinWindowToScreen:
@@ -1916,6 +2101,9 @@ class ApplicationController::Impl {
             break;
         case presentation::GlobalShortcutAction::OpenCaptureHistory:
             ensureMainWindow().showScreenshotHistory();
+            break;
+        case presentation::GlobalShortcutAction::RadialMenu:
+            ensureRadialMenu().openPicker();
             break;
         case presentation::GlobalShortcutAction::GlobalCanvas:
             if (!globalCanvasController) {
@@ -1969,7 +2157,11 @@ class ApplicationController::Impl {
         case presentation::GlobalShortcutAction::TranslateSelectedText:
 #if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
             if (storage::ExtendedFeaturesSettings().translationPageEnabled()) {
-                ensureSelectedTextTranslationCoordinator().capture();
+                const auto localSelection =
+                    mainWindow && !storage::ExtendedFeaturesSettings().standaloneTranslationWindow()
+                        ? mainWindow->selectedTextBeforeTranslation()
+                        : std::nullopt;
+                ensureSelectedTextTranslationCoordinator().capture(localSelection);
             }
 #endif
             break;
@@ -2017,13 +2209,14 @@ class ApplicationController::Impl {
 
     ScreenshotPinnedImageSnapshotRequest pinnedImageSnapshotRequest(
         ScreenshotPinnedRenderMode mode = ScreenshotPinnedRenderMode::WindowAppearance) {
-        return [this, mode](const QString& id, auto complete) {
+        return [this, mode](const QString& id, storage::PinnedImageExportOptions options,
+                            auto complete) {
             if (auto* pin = groupManager.liveWindow(id)) {
                 pin->requestRenderedImageSnapshot(
                     [complete = std::move(complete)](ScreenshotPinnedImageSnapshot snapshot) {
                         complete(std::move(snapshot));
                     },
-                    mode);
+                    mode, options);
             } else {
                 complete(std::nullopt);
             }
@@ -2126,6 +2319,26 @@ class ApplicationController::Impl {
                         ensureMainWindow().showTranslation(text);
                     }
                 });
+            QObject::connect(
+                selectedTextTranslationCoordinator.get(),
+                &presentation::SelectedTextTranslationCoordinator::mainTranslationCaptureStarted,
+                &q, [this] { ensureMainWindow().beginSelectedTextTranslation(); });
+            QObject::connect(
+                selectedTextTranslationCoordinator.get(),
+                &presentation::SelectedTextTranslationCoordinator::mainTranslationCaptureFinished,
+                &q, [this](const QString& text) {
+                    if (mainWindow) {
+                        mainWindow->finishSelectedTextTranslation(text);
+                    }
+                });
+            QObject::connect(
+                selectedTextTranslationCoordinator.get(),
+                &presentation::SelectedTextTranslationCoordinator::mainTranslationCaptureCancelled,
+                &q, [this] {
+                    if (mainWindow) {
+                        mainWindow->cancelSelectedTextTranslation();
+                    }
+                });
             QObject::connect(&app, &QCoreApplication::aboutToQuit,
                              selectedTextTranslationCoordinator.get(),
                              &presentation::SelectedTextTranslationCoordinator::shutdown);
@@ -2173,8 +2386,16 @@ class ApplicationController::Impl {
 
     void dispatchGlobalMouseEvent(const presentation::GlobalMouseDragEvent& event) {
         runtime::RuntimeActivityTracker::shared().markActivity();
-        auto* controller = ensureScreenshotController();
         using Kind = presentation::GlobalMouseDragEvent::Kind;
+        if (event.action == presentation::settings::SettingsGlobalMouseAction::RadialMenu) {
+            if (event.kind == Kind::Begin && !actionsAvailable()) {
+                globalMouseManager.cancelGesture(event.id);
+            } else if (radialMenu || event.kind == Kind::Begin) {
+                ensureRadialMenu().handleGesture(event);
+            }
+            return;
+        }
+        auto* controller = ensureScreenshotController();
         switch (event.kind) {
         case Kind::Begin:
             if (!controller->beginGlobalMouseCapture(event.action, event.id, event.position,
@@ -2226,6 +2447,7 @@ class ApplicationController::Impl {
     presentation::PermissionGuideController permissionGuide{permissions};
 #endif
     presentation::GlobalMouseManager globalMouseManager;
+    std::unique_ptr<presentation::RadialMenuController> radialMenu;
     // Settings are intentionally constructed on first window access.  The
     // tray and shortcut manager use only their compact bootstrap data.
     std::unique_ptr<presentation::settings::SettingsRegistry> settingsRegistry;
@@ -2266,6 +2488,7 @@ class ApplicationController::Impl {
         selectedTextTranslationCoordinator;
 #endif
     QPointer<MainWindow> mainWindow;
+    QPointer<QObject> historyBatchExport;
 #ifdef Q_OS_MACOS
     std::unique_ptr<platform::macos::ApplicationReopenHandler> reopenHandler;
 #endif
@@ -2305,7 +2528,7 @@ bool ApplicationController::acceptsLaunchRequest(const QStringList& arguments) c
             ShellLaunchCoordinator::parse(arguments), m_impl->updates->acceptsRelaunchArguments({}),
             [this](const auto& intent) {
                 return m_impl->updates->acceptsRelaunchArguments(
-                    update::startupUpdateRelaunchArguments(intent.foreground, intent.paths));
+                    update::startupUpdateShellArguments(intent.foreground, intent.fileArguments));
             });
     }
 #else
@@ -2329,9 +2552,6 @@ void ApplicationController::handleLaunchRequest(const QStringList& arguments,
             m_impl->reportSelectedFilePinFailure(tr("The selected file path is invalid"));
             return;
         }
-        for (const QString& path : request.unsupportedPaths)
-            m_impl->reportSelectedFilePinFailure(
-                tr("Could not open the selected file: %1").arg(path));
         if (storage::ApplicationStorage::instance().directoryChanging() ||
             (m_impl->migrationInput && m_impl->migrationInput->active)) {
             m_impl->shellLaunches.retainStorage(request);
@@ -2339,8 +2559,8 @@ void ApplicationController::handleLaunchRequest(const QStringList& arguments,
                    (m_impl->handoffInput && m_impl->handoffInput->active)) {
             m_impl->preserveShellLaunchForUpdate(request);
         } else {
-            if (!request.paths.isEmpty())
-                m_impl->pinShellFiles(request.paths, completion.take());
+            if (!request.fileArguments.isEmpty())
+                m_impl->dispatchShellFiles(request.fileArguments, completion.take());
             if (request.foreground)
                 m_impl->showMainWindow();
         }

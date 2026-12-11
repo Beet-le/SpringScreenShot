@@ -77,6 +77,7 @@ limited_integer!(HistoryPageSize, 1, 200);
 limited_integer!(TrailDuration, 100, 2000);
 limited_integer!(KeyboardSize, 32, 128);
 limited_integer!(WebcamSize, 50, 500);
+limited_integer!(ProgressBarSize, 3, 32);
 limited_integer!(MouseHighlightRadius, 8, 128);
 limited_integer!(Percentage, 0, 100);
 limited_integer!(PinnedOpacityPercent, 10, 100);
@@ -156,7 +157,10 @@ choices!(ModelProvider {
     Openai,
     Qwen,
     Deepseek,
-    Doubao
+    Doubao,
+    Kimi,
+    Gemini,
+    Glm
 });
 #[cfg(not(feature = "mini"))]
 input!(Model { id: String, name: String, base_url: String, model: String, supports_vision: Option<bool>, supports_reasoning: Option<bool>, api_key: Option<String>, credential_set: Option<bool>, provider: Option<ModelProvider> });
@@ -310,8 +314,14 @@ input!(JobId { job_id: String });
 input!(ArtifactRead {artifact_id:String,offset:Option<u64>,max_bytes:Option<ArtifactChunkSize>});
 input!(ArtifactRelease {artifact_id:String,idempotency_key:Option<String>});
 
+choices!(AudioQuality {
+    Medium,
+    High,
+    Highest
+});
 choices!(RecordingFormat {
     Mp4,
+    M4a,
     Gif,
     Apng,
     Webp
@@ -351,6 +361,14 @@ choices!(EncodingPreset {
     Veryslow,
     Placebo
 });
+choices!(ExportEncodingPreset {
+    Disabled,
+    Ultrafast,
+    Veryfast,
+    Medium,
+    Veryslow,
+    Placebo
+});
 choices!(PostProcessingEffect {
     ProgressBar,
     PlaybackTime
@@ -384,6 +402,7 @@ recording_options! {
     path: String,
     format: RecordingFormat,
     quality: Percentage,
+    audio_quality: AudioQuality,
     start_delay_seconds: DelaySeconds,
     microphone: bool,
     system_audio: bool,
@@ -396,13 +415,16 @@ recording_options! {
     animated_clarity: AnimatedClarity,
     encoder: Encoder,
     encoding_preset: EncodingPreset,
+    export_encoding_preset: ExportEncodingPreset,
     r#loop: bool,
     capture_toolbar: bool,
     follow_mouse: bool,
     post_processing: bool,
     post_processing_effect: PostProcessingEffect,
+    progress_bar_size: ProgressBarSize,
     progress_bar_color: String,
     show_cursor: bool,
+    follow_mouse: bool,
     show_keyboard: bool,
     record_number_keys: bool,
     record_letters_and_symbols: bool,
@@ -423,7 +445,7 @@ recording_options! {
     mouse_highlight_color: String,
     mouse_highlight_radius: MouseHighlightRadius,
 }
-input!(RecordingStart { region: [f64; 4], options: Option<RecordingOptions>, idempotency_key: Option<String> });
+input!(RecordingStart { #[serde(default)] region: SuppliedRecordingOption<[f64; 4]>, options: Option<RecordingOptions>, idempotency_key: Option<String> });
 choices!(RecordingAction {
     Pause,
     Resume,
@@ -434,6 +456,7 @@ choices!(RecordingAction {
     Close,
     Retry,
     KeepSource,
+    UseOriginalRecording,
     Discard,
     Annotations,
     Undo,
@@ -886,12 +909,12 @@ pub const TOOLS: &[(&str, &str, bool)] = &[
     ),
     (
         "snow_shot_recording_start",
-        "Start a region recording with explicit recording options. post_processing enables rendering after Stop; post_processing_effect selects progress_bar or playback_time. progress_bar_color uses #RRGGBBAA (alpha last); #RRGGBB and color names are also accepted.",
+        "Start a recording with explicit options. Video requires a region. M4A can start with only audio sources. post_processing enables rendering after Stop; post_processing_effect selects progress_bar or playback_time. progress_bar_color uses #RRGGBBAA (alpha last); #RRGGBB and color names are also accepted.",
         false,
     ),
     (
         "snow_shot_recording_control",
-        "Pause, resume, finish, copy, or close an owned recording; cancel_render stops rendering, retry repeats it, keep_source preserves files, and discard explicitly removes them.",
+        "Pause, resume, finish, copy, or close an owned recording; cancel_render stops rendering, retry repeats it, keep_source preserves files, use_original_recording delivers the retained original after a preset upgrade fails, and discard explicitly removes them.",
         false,
     ),
     (
@@ -1059,7 +1082,23 @@ pub fn schema(name: &str, input: Option<Value>) -> Result<Map<String, Value>, se
             model::<DocumentMutation<OriginalContentOutput>>(input)
         }
         "snow_shot_job_get" | "snow_shot_job_cancel" => model::<JobId>(input),
-        "snow_shot_recording_start" => model::<RecordingStart>(input),
+        "snow_shot_recording_start" => {
+            let Some(value) = input else {
+                return model::<RecordingStart>(None);
+            };
+            let request: RecordingStart = serde_json::from_value(value)?;
+            if request.region.0.is_none()
+                && request
+                    .options
+                    .and_then(|o| o.format.0)
+                    .is_some_and(|f| !matches!(f, RecordingFormat::M4a))
+            {
+                return Err(serde::de::Error::custom(
+                    "video recording requires a region",
+                ));
+            }
+            Ok(Map::new())
+        }
         "snow_shot_recording_control" => model::<Revision<RecordingControl>>(input),
         "snow_shot_pinned_get" => model::<PinnedId>(input),
         "snow_shot_pinned_list" => model::<PinnedList>(input),
@@ -1098,6 +1137,28 @@ mod tests {
     use serde_json::json;
     #[test]
     fn recording_schema_matches_application_validation() {
+        assert!(
+            schema(
+                "snow_shot_recording_start",
+                Some(json!({"options":{"format":"mp4"}}))
+            )
+            .is_err()
+        );
+        assert!(
+            schema(
+                "snow_shot_recording_start",
+                Some(json!({"region":null,"options":{"format":"m4a"}}))
+            )
+            .is_err()
+        );
+        assert!(
+            schema(
+                "snow_shot_recording_start",
+                Some(json!({"options":{"format":"m4a","microphone":true}}))
+            )
+            .is_ok()
+        );
+
         fn primitive_contract(root: &Value, schema: &Value) -> Value {
             if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
                 return primitive_contract(root, root.pointer(&reference[1..]).unwrap());
@@ -1287,7 +1348,14 @@ mod tests {
                 "{key}"
             );
         }
-        for action in ["cancel", "cancel_render", "retry", "keep_source", "discard"] {
+        for action in [
+            "cancel",
+            "cancel_render",
+            "retry",
+            "keep_source",
+            "use_original_recording",
+            "discard",
+        ] {
             assert!(
                 schema(
                     "snow_shot_recording_control",

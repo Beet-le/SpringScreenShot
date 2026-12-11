@@ -3,11 +3,15 @@ use snow_draw_engine_core::{
     rectangle_intersects_viewport,
 };
 use snow_draw_engine_document::{
-    ArrowData, ArrowSuggestedBinding, ElementId, MIN_TEXT_FONT_SIZE, RectangleData,
-    SerialNumberData, arrow_hit_test, arrow_segment_midpoints,
+    ArrowData, ArrowSuggestedBinding, CanvasFilterType, ElementId, MIN_TEXT_FONT_SIZE,
+    RectangleData, SerialNumberData, arrow_hit_test, arrow_segment_midpoints,
 };
 use snow_draw_engine_model::DocumentModel;
 
+use crate::{
+    ActiveTool, arrow_endpoint_index, arrow_loop_active, point_distance, segment_handle_visible,
+    segment_is_fixed, visible_arrow_focus_points, visible_arrow_point_indices,
+};
 use crate::{
     ArrowHandleKind, ArrowHandleState, BindingHighlightPresentation, Editor,
     EditorPresentationState, EditorViewState, MIN_BINDING_HIGHLIGHT_ZOOM, SelectionArrowState,
@@ -18,10 +22,6 @@ use crate::{
     },
     state::{ArrowHitTarget, InteractionState, ResizeHandle, SelectionEditMode},
     text::text_resize_layout_override_matches_rect,
-};
-use crate::{
-    arrow_endpoint_index, arrow_loop_active, point_distance, segment_handle_visible,
-    segment_is_fixed, visible_arrow_focus_points, visible_arrow_point_indices,
 };
 
 const SERIAL_TOOLBAR_WIDTH: f64 = 72.0;
@@ -182,6 +182,15 @@ impl Editor {
             }
         }
         let selection_elements = self.presentation_selection_elements(document);
+        let selected_filter_rects = selection_elements
+            .iter()
+            .filter(|element| {
+                document
+                    .filter(element.id)
+                    .is_ok_and(|filter| filter.filter_type != CanvasFilterType::RestoreBackground)
+            })
+            .map(|element| element.rect)
+            .collect();
         let selection_arrows = self.presentation_selection_arrows(document);
         let selection_bounds =
             self.presentation_selection_bounds(document, &selection_elements, &selection_arrows);
@@ -244,9 +253,14 @@ impl Editor {
             None
         };
         let copying = duplicate_preview.is_some();
+        let endpoint_snap_marker = self.endpoint_snap_feedback(document);
         EditorPresentationState {
             distance_creation_text: self.distance_creation_text(document),
-            free_draw_endpoint: self.free_draw_endpoint_feedback(document),
+            free_draw_endpoint: endpoint_snap_marker.filter(|_| {
+                self.state.active_tool == ActiveTool::FreeDraw
+                    && matches!(self.state.interaction, InteractionState::Idle)
+            }),
+            endpoint_snap_marker,
             free_draw_replacement: self.free_draw_replacement_preview(document),
             duplicate_preview,
             auto_filter_highlights: self.auto_filter_highlights(document),
@@ -283,6 +297,7 @@ impl Editor {
             hovered_arrow: self.hovered_arrow(document),
             selection_bounds,
             selection_elements,
+            selected_filter_rects,
             selection_arrows,
             selected_single_rect,
             selected_single_text_rect,
@@ -785,6 +800,9 @@ impl Editor {
         arrow_id: ElementId,
         arrow: &ArrowData,
     ) -> Vec<ArrowHandleState> {
+        if arrow.is_fixed_symbol() {
+            return Vec::new();
+        }
         let mut handles = Vec::new();
         let points = arrow.global_points();
         let hovered = self
@@ -908,6 +926,9 @@ impl Editor {
         arrow: &ArrowData,
         canvas_point: Point<f64>,
     ) -> Option<ArrowHitTarget> {
+        if arrow.is_fixed_symbol() {
+            return None;
+        }
         let handle_tolerance = selection_handle_hit_size(self.camera().zoom) / 2.0;
         let visual_radius = selection_handle_size(self.camera().zoom) * 1.25 / 2.0;
         let points = arrow.global_points();

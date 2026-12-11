@@ -495,7 +495,10 @@ pub struct EditorPresentationState {
     pub duplicate_preview: Option<snow_draw_engine_document::Transaction>,
     pub creation_preview: Option<ElementCreationPreview>,
     pub distance_creation_text: Option<(ElementId, TextData)>,
+    /// The continuation target while hovering with the Brush tool.
     pub free_draw_endpoint: Option<Point<f64>>,
+    /// The live endpoint marker for Brush continuation or Line placement.
+    pub endpoint_snap_marker: Option<Point<f64>>,
     pub free_draw_replacement: Option<(ElementId, Arc<FreeDrawPreview>)>,
     pub active_text_draft: Option<ActiveTextDraftPresentation>,
     pub shape_bound_text_preview: Option<crate::ShapeBoundTextPreview>,
@@ -523,6 +526,7 @@ pub struct EditorPresentationState {
     pub hovered_arrow: Option<ArrowData>,
     pub selection_bounds: Option<SelectionBounds>,
     pub selection_elements: Vec<SelectionRectState>,
+    pub selected_filter_rects: Vec<RectangleData>,
     pub selection_arrows: Vec<SelectionArrowState>,
     pub selected_single_rect: Option<RectangleData>,
     pub selected_single_text_rect: Option<RectangleData>,
@@ -530,6 +534,49 @@ pub struct EditorPresentationState {
     pub arrow_handles: Vec<ArrowHandleState>,
     pub snap_guides: Vec<SnapGuide>,
     pub binding_highlight: Option<BindingHighlightPresentation>,
+}
+
+/// Screen-space layout shared by selection rendering and handle hit testing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionFrameStyle {
+    Shape,
+    Linear,
+    Text,
+}
+
+impl SelectionFrameStyle {
+    pub fn for_members(
+        elements: &[SelectionRectState],
+        arrows: &[SelectionArrowState],
+        single_text: bool,
+    ) -> Self {
+        if single_text && elements.len() == 1 && arrows.is_empty() {
+            Self::Text
+        } else if elements.is_empty()
+            && !arrows.is_empty()
+            && arrows.iter().all(|member| !member.arrow.is_fixed_symbol())
+        {
+            Self::Linear
+        } else {
+            Self::Shape
+        }
+    }
+
+    pub fn padding(self, zoom: f64) -> f64 {
+        let pixels = match self {
+            Self::Shape => 4.0,
+            Self::Linear => 0.0,
+            Self::Text => 14.0,
+        };
+        pixels / zoom.max(0.0001)
+    }
+
+    pub fn corner_handle_outset(self, zoom: f64) -> f64 {
+        match self {
+            Self::Linear => 8.0 / zoom.max(0.0001),
+            Self::Shape | Self::Text => 0.0,
+        }
+    }
 }
 
 /// Whether the generic selection frame and its controls apply to these members.
@@ -541,8 +588,15 @@ pub fn selection_box_visible_for_members(
     selected_item_count != 1
         || !matches!(
             selection_arrows,
-            [arrow] if arrow.arrow.points.len() == 2 || arrow.arrow.is_bracket()
+            [arrow] if (arrow.arrow.points.len() == 2 && !arrow.arrow.is_fixed_symbol()) || arrow.arrow.is_bracket()
         )
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EndpointSnapPointer {
+    pub(crate) event: snow_draw_engine_interaction::PointerEvent,
+    pub(crate) generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -551,6 +605,8 @@ pub struct EditorViewportState {
     pub camera: Camera,
     pub snap_guide_targets: SnapGuideTargets,
     pub distance_pixel_scale: Point<f64>,
+    #[doc(hidden)]
+    pub endpoint_snap_pointer: Option<EndpointSnapPointer>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -565,6 +621,7 @@ impl Default for EditorViewportState {
             surface: SurfaceSize::default(),
             snap_guide_targets: SnapGuideTargets::default(),
             distance_pixel_scale: Point::new(1.0, 1.0),
+            endpoint_snap_pointer: None,
             camera: Camera {
                 center: Point::default(),
                 zoom: 1.0,
@@ -574,6 +631,28 @@ impl Default for EditorViewportState {
 }
 
 impl EditorViewportState {
+    /// Pointer tracking affects presentation only while an endpoint can be snapped.
+    pub fn presentation_changed_since(self, previous: Self) -> bool {
+        let marker_input = |pointer: Option<EndpointSnapPointer>| {
+            pointer
+                .filter(|pointer| pointer.event.modifiers.ctrl)
+                .map(|pointer| {
+                    (
+                        pointer.event.position,
+                        pointer.event.modifiers.alt,
+                        pointer.generation,
+                    )
+                })
+        };
+        let view_without_pointer = |view| Self {
+            endpoint_snap_pointer: None,
+            ..view
+        };
+        view_without_pointer(self) != view_without_pointer(previous)
+            || marker_input(self.endpoint_snap_pointer)
+                != marker_input(previous.endpoint_snap_pointer)
+    }
+
     pub fn set_surface_size(&mut self, width: u32, height: u32) {
         self.surface = SurfaceSize { width, height };
     }

@@ -22,6 +22,7 @@ class SnowCanvasReferenceScene final {
     bool render(SnowRuntime runtime, const SnowCanvasFilterRenderReference& reference,
                 const snow_canvas_renderer::SceneRenderRequest& request,
                 const QTransform& canvasToView);
+    void invalidateCanvasRegion(const QRectF& bounds);
     void clearRenderState();
     void reset();
 
@@ -37,6 +38,7 @@ class SnowCanvasReferenceScene final {
     QRegion m_pendingDamage;
     std::uint64_t m_spotlightFingerprint = 0;
     std::uint64_t m_backgroundRevision = 0;
+    std::uint64_t m_originalBackgroundRevision = 0;
     SnowCanvasRenderContext::Purpose m_renderPurpose = SnowCanvasRenderContext::Purpose::Widget;
     SnowCanvasCustomRenderer* m_backgroundRenderer = nullptr;
     QFont m_font;

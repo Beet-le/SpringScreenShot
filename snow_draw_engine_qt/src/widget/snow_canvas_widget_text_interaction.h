@@ -39,6 +39,7 @@ class SnowCanvasWidgetTextInteraction final {
         ScopedChangedViewportList changedViewports;
         FinishedExistingEdit finishedExistingEdit;
         bool restoredExistingSelection = false;
+        bool success = false;
         bool sessionEnded = false;
     };
     struct CancelResult {
@@ -145,9 +146,8 @@ class SnowCanvasWidgetTextInteraction final {
                                  const SnowCanvasDisplayCache& displayCache);
     ActiveResizeMeasurementState activeResizeMeasurementState(SnowRuntime runtime,
                                                               SnowViewport viewport) const;
-    ActiveResizeMeasurementResult
-    applyActiveResizeMeasurementIfNeeded(SnowRuntime runtime, SnowViewport viewport,
-                                         const SnowCanvasDisplayCache& displayCache);
+    ActiveResizeMeasurementResult applyActiveResizeMeasurementIfNeeded(SnowRuntime runtime,
+                                                                       SnowViewport viewport);
 
     CommitResult commit(SnowRuntime runtime, SnowViewport viewport, bool hasViewport,
                         SnowCanvasDisplayCache& displayCache, bool refocusWidget = true,

@@ -7,7 +7,7 @@ use snow_draw_engine_core::{ErrorCode, Point};
 use snow_draw_engine_document::{
     DocumentDelta, DocumentRevision, ElementData, ElementId, HighlightShape, Operation,
     RectangleData, SpeechBubbleData, SpeechBubbleTail, TextData, TextLayoutSize, Transaction,
-    speech_bubble_base_width_from_point, speech_bubble_body_contains,
+    flipped_corner_radii, speech_bubble_base_width_from_point, speech_bubble_body_contains,
     speech_bubble_canvas_to_local, speech_bubble_default_tail, speech_bubble_grow_size,
     speech_bubble_local_to_canvas, speech_bubble_tail_base_points,
     speech_bubble_with_selection_rect,
@@ -275,8 +275,7 @@ impl Editor {
         }
         let elements = self.selected_document_elements_snapshot(document);
         let arrows = self.selected_arrows_snapshot(document);
-        let padding =
-            self.selection_frame_padding_for_selected_members(document, &elements, &arrows);
+        let frame = self.selection_frame_style(document, &elements, &arrows);
         let rect = self
             .selected_single_rectangle_snapshot(document)
             .map(|(_, rect)| rect);
@@ -286,12 +285,8 @@ impl Editor {
                     &bounds,
                     rect.as_ref(),
                     None,
-                    padding,
-                    selection_corner_handle_outset_for_members(
-                        self.camera().zoom,
-                        elements.len(),
-                        arrows.len(),
-                    ),
+                    frame.padding(self.camera().zoom),
+                    frame.corner_handle_outset(self.camera().zoom),
                     self.camera().zoom,
                     point,
                 )
@@ -919,7 +914,7 @@ impl Editor {
         bubble: &SpeechBubbleData,
     ) -> Vec<SpeechBubbleControl> {
         let zoom = self.camera().zoom.max(0.0001);
-        let padding = selection_frame_padding_for_members(zoom, 1, 0);
+        let padding = SelectionFrameStyle::Shape.padding(zoom);
         let add = selection_bottom_control_center(&bubble.body, zoom);
         let mut reserved = vec![
             add,

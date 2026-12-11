@@ -11,7 +11,8 @@ mod capture_failure;
 mod capture_policy;
 mod capture_queue;
 mod capture_viewport;
-pub use capture_viewport::CaptureViewport;
+mod recording_canvas;
+pub use capture_viewport::{CaptureViewport, FollowSnapshot};
 #[cfg(any(windows, test))]
 mod gpu_startup;
 pub(crate) mod keyboard_hook;
@@ -21,6 +22,7 @@ pub(crate) mod keyboard_rasterizer;
 #[path = "macos/schedule.rs"]
 mod macos_schedule;
 pub(crate) mod mouse_hook;
+mod mouse_position;
 mod output_schedule;
 mod webcam;
 mod worker_startup;
@@ -43,7 +45,7 @@ pub use deferred::{
 pub use direct::{
     DirectRecordingConfig, DirectRecordingReport, DirectRecordingSession, RecordingAudioMode,
 };
-pub use error::{MediaPermission, ScreenRecorderError};
+pub use error::{AudioInputFailure, AudioInputIssue, MediaPermission, ScreenRecorderError};
 #[cfg(feature = "legacy-capture")]
 pub use recording::RecordingSession;
 mod state;

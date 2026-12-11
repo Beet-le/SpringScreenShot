@@ -13,6 +13,41 @@
         </message>
     </context>
     <context>
+        <name>HistoryBatchExport</name>
+        <message>
+            <source>Batch export finished</source>
+            <translation>Batch export finished</translation>
+        </message>
+        <message>
+            <source>Copy files to clipboard</source>
+            <translation>Copy files to clipboard</translation>
+        </message>
+        <message>
+            <source>Exporting selected images…</source>
+            <translation>Exporting selected images…</translation>
+        </message>
+        <message>
+            <source>Save as file</source>
+            <translation>Save as file</translation>
+        </message>
+        <message>
+            <source>Save selected images</source>
+            <translation>Save selected images</translation>
+        </message>
+        <message>
+            <source>Succeeded %1. Failed %2.</source>
+            <translation>Succeeded %1. Failed %2.</translation>
+        </message>
+        <message>
+            <source>The clipboard changed before the files could be copied</source>
+            <translation>The clipboard changed before the files could be copied</translation>
+        </message>
+        <message>
+            <source>The image could not be loaded</source>
+            <translation>The image could not be loaded</translation>
+        </message>
+    </context>
+    <context>
         <name>HistoryEntryWidget</name>
         <message>
             <source>%1 x %2 px</source>
@@ -155,6 +190,29 @@
         </message>
     </context>
     <context>
+        <name>HistoryView</name>
+        <message>
+            <source>Grid</source>
+            <translation>Grid</translation>
+        </message>
+        <message>
+            <source>List</source>
+            <translation>List</translation>
+        </message>
+        <message>
+            <source>Preview</source>
+            <translation>Preview</translation>
+        </message>
+        <message>
+            <source>Select entry from %1</source>
+            <translation>Select entry from %1</translation>
+        </message>
+        <message>
+            <source>View mode</source>
+            <translation>View mode</translation>
+        </message>
+    </context>
+    <context>
         <name>ImageEditingWindow</name>
         <message>
             <source>%1 px</source>
@@ -163,6 +221,10 @@
         <message>
             <source>Allow Snow Shot to access Finder in System Settings &gt; Privacy &amp; Security &gt; Automation, then try again</source>
             <translation>Allow Snow Shot to access Finder in System Settings &gt; Privacy &amp; Security &gt; Automation, then try again</translation>
+        </message>
+        <message>
+            <source>Choose a strip that does not cross a brush mosaic or a rotated mosaic</source>
+            <translation>Choose a strip that does not cross a brush mosaic or a rotated mosaic</translation>
         </message>
         <message>
             <source>Could not read the selected image files. Please try again</source>
@@ -187,6 +249,10 @@
         <message>
             <source>The image is too large or there is not enough memory to load it</source>
             <translation>The image is too large or there is not enough memory to load it</translation>
+        </message>
+        <message>
+            <source>The strip edit could not be applied</source>
+            <translation>The strip edit could not be applied</translation>
         </message>
     </context>
     <context>
@@ -1872,6 +1938,10 @@ Files:
             <translation>Focused window</translation>
         </message>
         <message>
+            <source>Image editing</source>
+            <translation>Image editing</translation>
+        </message>
+        <message>
             <source>No matching screenshots</source>
             <translation>No matching screenshots</translation>
         </message>
@@ -1894,6 +1964,10 @@ Files:
         <message>
             <source>Screenshot history</source>
             <translation>Screenshot history</translation>
+        </message>
+        <message>
+            <source>Screenshot preview</source>
+            <translation>Screenshot preview</translation>
         </message>
         <message>
             <source>Select all</source>
@@ -1988,6 +2062,13 @@ Files:
             <source>Close</source>
             <translation>Close</translation>
         </message>
+        <message numerus="yes">
+            <source>Close %n pinned window(s)?</source>
+            <translation>
+            <numerusform>Close %n pinned window?</numerusform>
+            <numerusform>Close %n pinned windows?</numerusform>
+        </translation>
+        </message>
         <message>
             <source>Close all windows</source>
             <translation>Close all windows</translation>
@@ -1999,6 +2080,10 @@ Files:
         <message>
             <source>Close pinned window</source>
             <translation>Close pinned window</translation>
+        </message>
+        <message>
+            <source>Close pinned windows</source>
+            <translation>Close pinned windows</translation>
         </message>
         <message>
             <source>Close this pinned window?</source>
@@ -2071,9 +2156,24 @@ Files:
             <source>Destroy</source>
             <translation>Destroy</translation>
         </message>
+        <message numerus="yes">
+            <source>Destroy %n pinned window(s)? This action cannot be undone</source>
+            <translation>
+            <numerusform>Destroy %n pinned window? This action cannot be undone</numerusform>
+            <numerusform>Destroy %n pinned windows? This action cannot be undone</numerusform>
+        </translation>
+        </message>
+        <message>
+            <source>Destroy displayed windows</source>
+            <translation>Destroy displayed windows</translation>
+        </message>
         <message>
             <source>Destroy pinned window</source>
             <translation>Destroy pinned window</translation>
+        </message>
+        <message>
+            <source>Destroy selected windows</source>
+            <translation>Destroy selected windows</translation>
         </message>
         <message>
             <source>Destroy this pinned window? This action cannot be undone</source>
@@ -2339,10 +2439,6 @@ Files:
             <translation>The new content could not be loaded</translation>
         </message>
         <message>
-            <source>The output directory could not be created</source>
-            <translation>The output directory could not be created</translation>
-        </message>
-        <message>
             <source>The pinned image copy could not be started</source>
             <translation>The pinned image copy could not be started</translation>
         </message>
@@ -2357,6 +2453,14 @@ Files:
         <message>
             <source>The pinned image save could not be started</source>
             <translation>The pinned image save could not be started</translation>
+        </message>
+        <message>
+            <source>The pinned window could not be saved to history</source>
+            <translation>The pinned window could not be saved to history</translation>
+        </message>
+        <message>
+            <source>The pinned windows could not be destroyed</source>
+            <translation>The pinned windows could not be destroyed</translation>
         </message>
         <message>
             <source>The window changed while preparing the image. Please try again</source>
@@ -2626,10 +2730,6 @@ Files:
             <translation>Align top</translation>
         </message>
         <message>
-            <source>Cancel</source>
-            <translation>Cancel</translation>
-        </message>
-        <message>
             <source>Center horizontally</source>
             <translation>Center horizontally</translation>
         </message>
@@ -2665,28 +2765,6 @@ Files:
             <source>Destroy</source>
             <translation>Destroy</translation>
         </message>
-        <message numerus="yes">
-            <source>Destroy %n displayed window(s)? This action cannot be undone</source>
-            <translation>
-            <numerusform>Destroy %n displayed window? This action cannot be undone</numerusform>
-            <numerusform>Destroy %n displayed windows? This action cannot be undone</numerusform>
-        </translation>
-        </message>
-        <message numerus="yes">
-            <source>Destroy %n selected window(s)? This action cannot be undone</source>
-            <translation>
-            <numerusform>Destroy %n selected window? This action cannot be undone</numerusform>
-            <numerusform>Destroy %n selected windows? This action cannot be undone</numerusform>
-        </translation>
-        </message>
-        <message>
-            <source>Destroy displayed windows</source>
-            <translation>Destroy displayed windows</translation>
-        </message>
-        <message>
-            <source>Destroy selected windows</source>
-            <translation>Destroy selected windows</translation>
-        </message>
         <message>
             <source>Distribute horizontally</source>
             <translation>Distribute horizontally</translation>
@@ -2704,8 +2782,8 @@ Files:
             <translation>Image stitching</translation>
         </message>
         <message>
-            <source>Lock</source>
-            <translation>Lock</translation>
+            <source>Lock mode</source>
+            <translation>Lock mode</translation>
         </message>
         <message>
             <source>New group</source>
@@ -2714,14 +2792,6 @@ Files:
         <message>
             <source>Save as file</source>
             <translation>Save as file</translation>
-        </message>
-        <message>
-            <source>The displayed windows could not be destroyed</source>
-            <translation>The displayed windows could not be destroyed</translation>
-        </message>
-        <message>
-            <source>The selected windows could not be destroyed</source>
-            <translation>The selected windows could not be destroyed</translation>
         </message>
         <message>
             <source>The selected windows could not be moved to the group</source>

@@ -19,6 +19,10 @@ try {
         [IO.File]::WriteAllText($path, 'fixture')
     }
     Assert-SnowShotMiniPayload $fixture
+    $extension = Join-Path $fixture 'bin/SnowShotExplorerCommand.dll'
+    [IO.File]::WriteAllText($extension, 'MSIX extension fixture')
+    Must-Fail { Assert-SnowShotMiniPayload $fixture }
+    Remove-Item -LiteralPath $extension
     $license = Join-Path $fixture 'share/snow-shot-mini/licenses/LICENSES.txt'
     [IO.File]::WriteAllText($license, '')
     Must-Fail { Assert-SnowShotMiniPayload $fixture }

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#include "saturated_export_queue.h"
 #include "snow_shot/presentation/imagesplitwindow.h"
 #include "snow_shot/presentation/collagedocument.h"
 #include "snow_shot/image/imageimportlimits.h"
@@ -29,6 +30,7 @@
 #include <QLineEdit>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QScreen>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QToolButton>
@@ -36,6 +38,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
+#include <utility>
 
 using namespace snow_shot::presentation;
 namespace {
@@ -117,6 +121,46 @@ adqt::widgets::AdMessageHandle* statusMessage(ImageSplitWindow& window) {
     return nullptr;
 }
 
+void renderedSourceRetiresBeforePreviewAndClose() {
+    const auto baseline = imageStitchingResourceUsage().reservedBytes;
+    std::function<void(QImage)> deliver;
+    auto renderInput = std::make_shared<int>(0);
+    const std::weak_ptr<int> renderLease = renderInput;
+    ImageSplitWindow window;
+    window.presentSource({ScreenshotExportSource::fromImageLoader(
+                              [source = std::move(renderInput), &deliver](QObject*, auto callback) {
+                                  static_cast<void>(source);
+                                  deliver = std::move(callback);
+                                  return true;
+                              }),
+                          QStringLiteral("rendered.png"),
+                          {},
+                          {},
+                          {1001, 700}});
+    require(deliver && !renderLease.expired(), "render input lives until image delivery");
+
+    auto buffer = std::make_shared<QImage>(image());
+    const std::weak_ptr<QImage> pixelLease = buffer;
+    QImage pixels(
+        buffer->bits(), buffer->width(), buffer->height(), buffer->bytesPerLine(), buffer->format(),
+        [](void* value) { delete static_cast<std::shared_ptr<QImage>*>(value); },
+        new std::shared_ptr<QImage>(buffer));
+    buffer.reset();
+    std::exchange(deliver, {})(std::move(pixels));
+    require(window.loading() && renderLease.expired(),
+            "render inputs retire before the preview completion is delivered");
+    loaded(window);
+    require(!pixelLease.expired() && window.document()->createLine(true, 173) &&
+                imageStitchingResourceUsage().reservedBytes > baseline,
+            "the loaded document retains its raster, history and reservation");
+    window.shutdown();
+    require(!window.modal()->isOpen() && pixelLease.expired() &&
+                window.document()->image().isNull() && window.document()->preview().isNull() &&
+                !window.document()->canUndo() &&
+                imageStitchingResourceUsage().reservedBytes == baseline,
+            "closing releases the document payload before its owner is destroyed");
+}
+
 void windowPinStartsEnabledAndPreservesEdits() {
     ImageSplitWindow window;
     window.presentImage(image());
@@ -124,14 +168,22 @@ void windowPinStartsEnabledAndPreservesEdits() {
     require(window.document()->createLine(true, 200), "create a split before toggling the pin");
     flush();
     auto* surface = window.editor()->window();
+    const QSize available = surface->screen()->availableGeometry().size() - QSize(40, 40);
+    require(surface->size() == QSize(1100, 660).boundedTo(available),
+            "image splitting opens at the default size within the available screen");
     auto* pin = surface->findChild<QToolButton*>(QStringLiteral("ad-modal-always-on-top"));
     require(pin && pin->isVisible() && pin->isChecked() && window.modal()->windowAlwaysOnTop() &&
                 surface->windowFlags().testFlag(Qt::WindowStaysOnTopHint),
             "splitting opens pinned with a checked title-bar pin button");
     const auto pinPosition = pin->mapTo(surface, QPoint());
-    require(pinPosition.x() > surface->width() / 2 &&
-                pinPosition.y() < window.editor()->mapTo(surface, QPoint()).y(),
-            "splitting pin is in the top-right window header");
+    require(pinPosition.y() < window.editor()->mapTo(surface, QPoint()).y(),
+            "splitting pin is in the window header");
+#ifdef Q_OS_MACOS
+    require(pinPosition.x() + pin->width() < surface->width() / 2,
+            "splitting pin is on the traffic-light side of the title");
+#else
+    require(pinPosition.x() > surface->width() / 2, "splitting pin is on the right of the title");
+#endif
     const auto geometry = surface->geometry();
     const auto state = window.document()->state();
     for (const bool pinned : {false, true}) {
@@ -280,6 +332,22 @@ void toolbarDropsOpenIndependentWindows() {
                 windows[2]->document()->image().size() == QSize(30, 20),
             "split windows retain the dropped images in order");
 
+    ImageSplitWindowCoordinator explorer;
+    SaturatedExportQueue occupied(explorer);
+    explorer.presentFiles({first, directory.filePath(QStringLiteral("missing.png")), second}, true);
+    require(explorer.windows().isEmpty(),
+            "queued split images wait for a worker before opening windows");
+    occupied.release();
+    waitUntil(
+        [&] {
+            const auto visible = explorer.windows();
+            return visible.size() == 2 && visible[0]->modal()->isOpen() &&
+                   visible[1]->modal()->isOpen();
+        },
+        "Explorer split opens one window per readable file");
+    require(explorer.windows()[0]->document()->image().size() == QSize(42, 31) &&
+                explorer.windows()[1]->document()->image().size() == QSize(36, 24),
+            "Explorer split preserves selection order after waiting for capacity");
     ScreenshotClipboardContentSnapshot corrupt;
     corrupt.encodedImages.append({QByteArrayLiteral("corrupt PNG"), QStringLiteral("image/png")});
     coordinator.presentDroppedImage(std::move(corrupt), reserveImageStitchingImport(0));
@@ -566,7 +634,7 @@ void savedPinsPreferCurrentSnapshots() {
     using Completion = std::function<void(std::optional<ScreenshotPinnedImageSnapshot>)>;
     QVector<Completion> pending;
     ImageSplitWindowServices ports;
-    ports.requestPinnedSnapshot = [&](const QString& id, Completion complete) {
+    ports.requestPinnedSnapshot = [&](const QString& id, auto, Completion complete) {
         require(id == record.id, "current split lookup keeps its requested identity");
         pending.append(std::move(complete));
     };
@@ -621,7 +689,7 @@ void currentPinRenderingMemoryIsAdmittedBeforeLoading() {
     const QImage accepted = image({3, 2}, Qt::green);
     {
         ImageSplitWindowServices ports;
-        ports.requestPinnedSnapshot = [&](const QString& id, auto complete) {
+        ports.requestPinnedSnapshot = [&](const QString& id, auto, auto complete) {
             ScreenshotPinnedImageSnapshot snapshot;
             snapshot.outputSize = accepted.size();
             if (id == QStringLiteral("styled crop")) {
@@ -1587,6 +1655,7 @@ int main(int argc, char** argv) {
                                                                        : 1,
                       arguments.contains(QStringLiteral("--smart-preview")));
     } else {
+        renderedSourceRetiresBeforePreviewAndClose();
         footerActivationsWaitForSmartSettings();
         footerActionsDiscardObsoleteRequests();
         smartInitialLoadAndReplacement();

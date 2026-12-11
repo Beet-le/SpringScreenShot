@@ -23,8 +23,8 @@
     <context>
         <name>ScreenshotAutoFilterController</name>
         <message>
-            <source>Region identification failed. Try auto filter again</source>
-            <translation>Не удалось распознать область. Повторите попытку с автофильтром</translation>
+            <source>Region identification failed. Try auto mosaic again</source>
+            <translation>Не удалось распознать область. Повторите попытку с автоматической мозаикой</translation>
         </message>
     </context>
     <context>
@@ -38,12 +38,12 @@
             <translation>Отмена</translation>
         </message>
         <message>
-            <source>Could not insert the annotation template</source>
-            <translation>Не удалось вставить шаблон разметки</translation>
+            <source>Capture UI during scrolling screenshots</source>
+            <translation>Захватывать интерфейс при скриншоте с прокруткой</translation>
         </message>
         <message>
-            <source>Could not open the selected file: %1</source>
-            <translation>Не удалось открыть выбранный файл: %1</translation>
+            <source>Could not insert the annotation template</source>
+            <translation>Не удалось вставить шаблон разметки</translation>
         </message>
         <message>
             <source>Could not read the selected files from Finder. Please try again</source>
@@ -70,6 +70,18 @@
             <translation>Finder слишком долго не возвращал выбранные файлы. Повторите попытку</translation>
         </message>
         <message>
+            <source>Hide interface</source>
+            <translation>Скрыть интерфейс</translation>
+        </message>
+        <message>
+            <source>Image too large. Processing stopped</source>
+            <translation>Изображение слишком большое. Обработка остановлена</translation>
+        </message>
+        <message>
+            <source>I’m using Remote Desktop</source>
+            <translation>Я использую удалённый рабочий стол</translation>
+        </message>
+        <message>
             <source>Live window display could not be initialized</source>
             <translation>Не удалось инициализировать показ окна в реальном времени</translation>
         </message>
@@ -94,6 +106,18 @@
             <translation>Сохранить скриншот</translation>
         </message>
         <message>
+            <source>Screenshot copied to clipboard</source>
+            <translation>Снимок скопирован в буфер обмена</translation>
+        </message>
+        <message>
+            <source>Screenshot pinned to screen</source>
+            <translation>Снимок закреплён на экране</translation>
+        </message>
+        <message>
+            <source>Screenshot saved</source>
+            <translation>Снимок сохранён</translation>
+        </message>
+        <message>
             <source>Scrolling capture stopped because the display configuration changed. Select the region again</source>
             <translation>Захват с прокруткой остановлен: конфигурация дисплеев изменилась. Выберите область заново</translation>
         </message>
@@ -104,6 +128,10 @@
         <message>
             <source>Smart selection is using window mode. Enable Accessibility access in screenshot settings to select window elements</source>
             <translation>Умное выделение сейчас работает в режиме окна. Включите доступ «Универсальный доступ» в настройках скриншотов, чтобы выбирать элементы окна</translation>
+        </message>
+        <message>
+            <source>Text copied to clipboard</source>
+            <translation>Текст скопирован в буфер обмена</translation>
         </message>
         <message>
             <source>The clipboard content could not be pinned</source>
@@ -130,12 +158,24 @@
             <translation>Очередь закрепления содержимого буфера обмена заполнена</translation>
         </message>
         <message>
+            <source>The current selection may capture the screenshot toolbar or the scrolling screenshot thumbnail preview. Exclude these elements from the scrolling screenshot? If you’re using Remote Desktop, excluding them may make them disappear from your view and prevent you from using them.</source>
+            <translation>Текущая область выделения может захватить панель инструментов скриншота или миниатюру скриншота с прокруткой. Исключить эти элементы из скриншота с прокруткой? При работе через удалённый рабочий стол эти элементы могут исчезнуть, и вы не сможете ими пользоваться.</translation>
+        </message>
+        <message>
+            <source>The display configuration changed during capture</source>
+            <translation>Во время съёмки изменилась конфигурация экранов</translation>
+        </message>
+        <message>
             <source>The dropped content could not be opened</source>
             <translation>Не удалось открыть перетащенные данные</translation>
         </message>
         <message>
             <source>The dropped content could not be queued</source>
             <translation>Не удалось поставить перетащенные данные в очередь</translation>
+        </message>
+        <message>
+            <source>The pin window could not be opened</source>
+            <translation>Не удалось открыть окно закреплённого снимка</translation>
         </message>
         <message>
             <source>The pinned window could not be restored</source>
@@ -150,12 +190,24 @@
             <translation>Не удалось сохранить результат распознавания: %1</translation>
         </message>
         <message>
+            <source>The screen could not be captured</source>
+            <translation>Не удалось захватить экран</translation>
+        </message>
+        <message>
             <source>The screenshot clipboard operation could not be started</source>
             <translation>Не удалось запустить операцию с буфером обмена для скриншота</translation>
         </message>
         <message>
+            <source>The screenshot could not be copied to the clipboard</source>
+            <translation>Не удалось скопировать снимок в буфер обмена</translation>
+        </message>
+        <message>
             <source>The screenshot could not be copied: %1</source>
             <translation>Не удалось скопировать скриншот: %1</translation>
+        </message>
+        <message>
+            <source>The screenshot could not be opened in Image editing</source>
+            <translation>Не удалось открыть снимок экрана в редакторе изображений</translation>
         </message>
         <message>
             <source>The screenshot could not be pinned</source>
@@ -164,6 +216,10 @@
         <message>
             <source>The screenshot could not be prepared for saving</source>
             <translation>Не удалось подготовить скриншот к сохранению</translation>
+        </message>
+        <message>
+            <source>The screenshot could not be saved</source>
+            <translation>Не удалось сохранить снимок</translation>
         </message>
         <message>
             <source>The screenshot could not be saved: %1</source>
@@ -182,12 +238,16 @@
             <translation>Не удалось подготовить скриншот с прокруткой</translation>
         </message>
         <message>
+            <source>The selected screenshot could not be pinned</source>
+            <translation>Не удалось закрепить выбранный снимок на экране</translation>
+        </message>
+        <message>
             <source>This screenshot cannot be pinned</source>
             <translation>Этот скриншот нельзя закрепить на экране</translation>
         </message>
         <message>
-            <source>Uploaded to cloud. Link copied to clipboard</source>
-            <translation>Загружено в облако. Ссылка скопирована в буфер обмена</translation>
+            <source>Unable to save scrolling screenshot settings</source>
+            <translation>Не удалось сохранить настройки скриншота с прокруткой</translation>
         </message>
         <message>
             <source>Uploading to cloud... %1%</source>
@@ -524,6 +584,10 @@
         <message>
             <source>Draw straight line</source>
             <translation>Нарисовать прямую линию</translation>
+        </message>
+        <message>
+            <source>Endpoint snapping</source>
+            <translation>Привязка к конечным точкам</translation>
         </message>
         <message>
             <source>Fixed-angle rotation</source>

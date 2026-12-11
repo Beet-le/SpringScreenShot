@@ -9,7 +9,7 @@ use snow_draw_engine_document::{ElementId, SpotlightConfig, WatermarkConfig};
 use snow_draw_engine_editor::{
     ActiveTool, ApplyTransactionCommand, DocumentSyncSnapshot, EditorCommand, EditorSession,
     EditorSessionSnapshot, EditorStyleDefaults, EditorViewportState, FilterStyle, HistoryState,
-    RectangleShapeStyle, SerialNumberToolbarState, ShapeStylePatch, StyleToolbarState,
+    RectangleShapeStyle, SerialNumberToolbarState, ShapeStylePatch, StyleToolbarState, TextStyle,
 };
 use snow_draw_engine_interaction::{InputEvent, InteractionOutput};
 use snow_draw_engine_model::DocumentModel;
@@ -63,6 +63,9 @@ mod shape_text_tests;
 mod speech_bubble_tests;
 #[cfg(test)]
 mod spotlight_shape_tests;
+#[cfg(test)]
+mod strip_edit_tests;
+mod style_preview;
 mod text_commands;
 mod viewports;
 
@@ -128,12 +131,21 @@ pub struct Engine {
     presentation_update_depth: u32,
     pending_viewports: BTreeSet<ViewportId>,
     pub(crate) speech_bubble_layout_origin: Option<SpeechBubbleLayoutOrigin>,
+    pub(crate) style_preview: Option<style_preview::StylePreview>,
+    in_style_preview_frame: bool,
 }
 
 impl Default for Engine {
     fn default() -> Self {
         Self::new(EngineConfig::default())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreationStyleQuery {
+    TextSelection,
+    TextDraft,
+    Arrow,
 }
 
 impl Engine {
@@ -177,6 +189,8 @@ impl Engine {
             presentation_update_depth: 0,
             pending_viewports: BTreeSet::new(),
             speech_bubble_layout_origin: None,
+            style_preview: None,
+            in_style_preview_frame: false,
         };
         engine.scene_cache.sync(&engine.model, None);
         Ok(engine)
@@ -203,6 +217,7 @@ impl Engine {
         retained_styles.update_watermark(watermark);
         retained_styles.update_spotlight(spotlight);
         replacement.model.apply_transaction(retained_styles)?;
+        self.style_preview = None;
         self.model = replacement.model;
         self.history = HistoryStore::default();
         self.speech_bubble_layout_origin = None;
@@ -251,12 +266,38 @@ impl Engine {
             presentation_update_depth: 0,
             pending_viewports: BTreeSet::new(),
             speech_bubble_layout_origin: None,
+            style_preview: None,
+            in_style_preview_frame: false,
         };
         engine.editor.reset_magnifier_wheel_input();
         engine.editor.reset_pointer_capture_state();
         engine.scene_cache.sync(&engine.model, None);
         let _ = engine.refresh_all_viewports();
         engine
+    }
+
+    pub fn reoriented_document_session(
+        &self,
+        orientation: crate::CanvasOrientation,
+    ) -> Result<Self, ErrorCode> {
+        let mut document = self.model.document().clone();
+        document.reorient(orientation);
+        let mut history = self.history.clone();
+        history.reorient(orientation)?;
+        let model = DocumentModel::from_document(document)?;
+        let mut editor = snow_draw_engine_editor::EditorSession::from_persisted_with_document(
+            self.editor.persisted(),
+            &model,
+        )?;
+        editor.set_active_tool(self.editor.active_tool())?;
+        let mut engine = Self::try_new(self.config.clone())?;
+        engine.model = model;
+        engine.editor = editor;
+        engine.history = history;
+        engine.shared_creation_color = self.shared_creation_color;
+        engine.session_config_seeded = self.session_config_seeded;
+        engine.scene_cache.sync(&engine.model, None);
+        Ok(engine)
     }
 
     pub fn clone_document_session_with_config(
@@ -387,6 +428,18 @@ impl Engine {
         Ok(self
             .editor
             .serial_number_toolbar_state(&self.model, &slot.view))
+    }
+
+    pub fn viewport_symbol_cursor_preview(
+        &self,
+        id: ViewportId,
+        position: Point<f64>,
+        modifiers: snow_draw_engine_interaction::Modifiers,
+    ) -> Result<Option<snow_draw_engine_editor::SymbolCursorPreview>, ErrorCode> {
+        let slot = self.viewport_slot(id)?;
+        Ok(self
+            .editor
+            .symbol_cursor_preview(&self.model, &slot.view, position, modifiers))
     }
 
     pub fn viewport_serial_number_cursor_preview(
@@ -583,6 +636,48 @@ impl Engine {
         self.model.watermark_config()
     }
 
+    pub fn text_creation_style(&self, scenario: crate::TextCreationScenario) -> TextStyle {
+        self.editor.text_creation_style(scenario)
+    }
+
+    pub fn creation_style_targets(
+        &self,
+        viewport: ViewportId,
+        query: CreationStyleQuery,
+    ) -> Result<u32, ErrorCode> {
+        self.ensure_viewport(viewport)?;
+        Ok(match query {
+            CreationStyleQuery::Arrow => self.editor.arrow_style_targets(&self.model),
+            CreationStyleQuery::TextSelection => self.editor.text_style_targets(&self.model, false),
+            CreationStyleQuery::TextDraft => self.editor.text_style_targets(&self.model, true),
+        })
+    }
+
+    pub fn set_text_and_arrow_creation_styles(
+        &mut self,
+        text: TextStyle,
+        arrow: crate::ArrowStyle,
+        bound: crate::BoundCreationStyles,
+    ) -> Result<MutationResult, ErrorCode> {
+        let before = self.editor.snapshot();
+        self.editor
+            .set_text_and_arrow_creation_styles(text, arrow, bound)?;
+        self.refresh_after_session_mutation(before)
+    }
+
+    pub fn remember_draft_text_style(
+        &mut self,
+        viewport: ViewportId,
+        style: &TextStyle,
+        properties: u32,
+    ) -> Result<MutationResult, ErrorCode> {
+        self.ensure_viewport(viewport)?;
+        let before = self.editor.snapshot();
+        self.editor
+            .remember_draft_text_style(&self.model, style, properties)?;
+        self.refresh_after_session_mutation(before)
+    }
+
     /// Applies a shared creation color without creating a document command or history entry.
     pub fn set_creation_color(
         &mut self,
@@ -601,10 +696,34 @@ impl Engine {
         id: ViewportId,
         config: WatermarkConfig,
     ) -> Result<MutationResult, ErrorCode> {
+        self.update_viewport_watermark_config(id, config, false)
+    }
+
+    pub fn commit_viewport_watermark_config(
+        &mut self,
+        id: ViewportId,
+        config: WatermarkConfig,
+    ) -> Result<MutationResult, ErrorCode> {
+        self.update_viewport_watermark_config(id, config, true)
+    }
+
+    fn update_viewport_watermark_config(
+        &mut self,
+        id: ViewportId,
+        config: WatermarkConfig,
+        separate_undo_step: bool,
+    ) -> Result<MutationResult, ErrorCode> {
         self.ensure_viewport(id)?;
         let before = self.editor.snapshot();
         if let Some(command) = self.editor.set_watermark_config(&self.model, config)? {
-            self.apply_editor_command(id, command)
+            if separate_undo_step {
+                self.history.break_watermark_text_coalescing();
+            }
+            let result = self.apply_editor_command(id, command);
+            if separate_undo_step {
+                self.history.break_watermark_text_coalescing();
+            }
+            result
         } else {
             self.refresh_after_session_mutation(before)
         }
@@ -651,7 +770,7 @@ fn validate_style_defaults(defaults: &StyleDefaults) -> Result<(), ErrorCode> {
     if !(0.0..=1.0).contains(&defaults.watermark.opacity)
         || defaults.watermark.gap <= 0.0
         || !(0.0..=1.0).contains(&defaults.spotlight.opacity)
-        || defaults.watermark.text.trim() != defaults.watermark.text
+        || defaults.watermark.normalized_text() != defaults.watermark.text
         || defaults.watermark.font_family.trim() != defaults.watermark.font_family
     {
         return Err(ErrorCode::InvalidArgument);
@@ -1096,6 +1215,38 @@ mod tests {
             None
         );
         assert_eq!(engine.watermark_config().template_application_time, None);
+    }
+
+    #[test]
+    fn multiline_watermark_text_is_valid_in_runtime_defaults() {
+        let mut source = Engine::new(EngineConfig::default());
+        let viewport = source.create_viewport(ViewportConfig::default()).unwrap();
+        for text in [
+            "\nFirst\nSecond\n",
+            "First\r\n",
+            "\u{2028}First",
+            "First\u{2029}",
+        ] {
+            let mut config = EngineConfig::default();
+            config.style_defaults.watermark.text = text.to_owned();
+            source
+                .commit_viewport_watermark_config(viewport, config.style_defaults.watermark.clone())
+                .unwrap();
+
+            let initialized = Engine::try_new(config.clone()).unwrap();
+            assert_eq!(source.watermark_config().text, text);
+            assert_eq!(initialized.watermark_config(), source.watermark_config());
+
+            let cloned = source.clone_document_session_with_config(config).unwrap();
+            assert_eq!(cloned.style_defaults().watermark.text, text);
+        }
+
+        let mut padded = EngineConfig::default();
+        padded.style_defaults.watermark.text = " First ".to_owned();
+        assert_eq!(
+            Engine::try_new(padded).unwrap_err(),
+            ErrorCode::InvalidArgument
+        );
     }
 
     #[test]

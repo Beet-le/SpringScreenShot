@@ -17,6 +17,7 @@
 #include <QJsonObject>
 #include <QMap>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QSet>
 #include <QUuid>
 
@@ -101,6 +102,8 @@ QString sourceText(CaptureHistorySource source) {
         return QStringLiteral("current_monitor");
     case CaptureHistorySource::FocusedWindow:
         return QStringLiteral("focused_window");
+    case CaptureHistorySource::OpenedInImageEditing:
+        return QStringLiteral("opened_in_image_editing");
     }
     return {};
 }
@@ -201,7 +204,8 @@ bool parseImage(const QJsonObject& object, const QString& file, QSize* size, qin
         !integer(object.value(QStringLiteral("width")), 1, kMaximumPixelsPerImage, &width) ||
         !integer(object.value(QStringLiteral("height")), 1, kMaximumPixelsPerImage, &height) ||
         !integer(object.value(QStringLiteral("encoded_bytes")), 1, kMaximumStoredBytes, bytes) ||
-        width * height > kMaximumPixelsPerImage ||
+        !CaptureHistoryRepository::supportsImageSize(
+            QSize(static_cast<int>(width), static_cast<int>(height))) ||
         *pixels > kMaximumPixelsPerRecord - width * height) {
         return false;
     }
@@ -267,7 +271,7 @@ bool parseRecord(const QJsonObject& object, StoredRecord* stored) {
     for (const auto source :
          {CaptureHistorySource::CopiedToClipboard, CaptureHistorySource::SavedToFile,
           CaptureHistorySource::PinnedToScreen, CaptureHistorySource::CurrentMonitor,
-          CaptureHistorySource::FocusedWindow}) {
+          CaptureHistorySource::FocusedWindow, CaptureHistorySource::OpenedInImageEditing}) {
         if (object.value(QStringLiteral("source")).toString() == sourceText(source)) {
             record.source = source;
             sourceFound = true;
@@ -498,7 +502,7 @@ bool encodeDraft(const CaptureHistoryDraft& draft, qint64 quota, EncodedDraft* r
     const auto addImage = [&](const QSize& size, const QString& name,
                               const std::function<QByteArray()>& encode) -> qint64 {
         const qint64 count = static_cast<qint64>(size.width()) * size.height();
-        if (size.isEmpty() || count > kMaximumPixelsPerImage ||
+        if (!CaptureHistoryRepository::supportsImageSize(size) ||
             pixels > kMaximumPixelsPerRecord - count) {
             return 0;
         }
@@ -598,6 +602,10 @@ void sortRecords(QVector<StoredRecord>& records) {
     });
 }
 } // namespace
+
+bool CaptureHistoryRepository::supportsImageSize(QSize size) {
+    return !size.isEmpty() && qint64(size.width()) * size.height() <= kMaximumPixelsPerImage;
+}
 
 class CaptureHistoryRepositoryImpl final : public CaptureHistoryRepository {
   public:
@@ -812,11 +820,8 @@ class CaptureHistoryRepositoryImpl final : public CaptureHistoryRepository {
         const auto stored = find(record);
         if (!stored || !record.result)
             return std::nullopt;
-        observe(CaptureHistoryOperation::PayloadRead);
-        const QString path = QDir(recordPath(record.id)).filePath(*stored->resultFileName);
-        QFile file(path);
-        if (!containedPath(m_root, path) || !file.open(QIODevice::ReadOnly) ||
-            file.size() != record.result->encodedBytes) {
+        QFile file;
+        if (!openStoredResult(*stored, file)) {
             readFailed(record);
             return std::nullopt;
         }
@@ -826,6 +831,48 @@ class CaptureHistoryRepositoryImpl final : public CaptureHistoryRepository {
             return std::nullopt;
         }
         return png;
+    }
+
+    StorageResult
+    copyResultPngPreservingRecord(const CaptureHistoryRecord& record, const QString& destination,
+                                  const std::function<bool()>& cancelled) const override {
+        const auto stopped = [&] { return cancelled && cancelled(); };
+        if (stopped())
+            return {};
+
+        QFile input;
+        {
+            std::shared_lock access(m_relocationMutex);
+            const auto stored = find(record);
+            if (!stored || !openStoredResult(*stored, input))
+                return {};
+        }
+
+        QFile output(destination);
+        if (!output.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+            return StorageResult::failure(output.errorString());
+        auto removeIncomplete = qScopeGuard([&] { output.remove(); });
+        QByteArray buffer(kMiB, Qt::Uninitialized);
+        auto remaining = record.result->encodedBytes;
+        while (remaining > 0 && !stopped()) {
+            const auto count = input.read(buffer.data(), std::min(remaining, kMiB));
+            if (count <= 0)
+                return {};
+            if (output.write(buffer.constData(), count) != count)
+                return StorageResult::failure(output.errorString());
+            remaining -= count;
+        }
+        if (stopped() || remaining != 0 || input.size() != record.result->encodedBytes)
+            return {};
+        input.close();
+        if (!output.flush())
+            return StorageResult::failure(output.errorString());
+        output.close();
+        if (!image_codec::validatePngFile(destination, record.result->imageSize, cancelled) ||
+            stopped())
+            return {};
+        removeIncomplete.dismiss();
+        return StorageResult::ok();
     }
 
     void reportReadFailure(const CaptureHistoryRecord& record, const QString& reason) override {
@@ -936,6 +983,17 @@ class CaptureHistoryRepositoryImpl final : public CaptureHistoryRepository {
             return std::nullopt;
         }
         return m_snapshot.records[*index];
+    }
+
+    // Caller holds the relocation lock while resolving and opening the managed file.
+    bool openStoredResult(const StoredRecord& stored, QFile& file) const {
+        if (!stored.record.result || !stored.resultFileName)
+            return false;
+        observe(CaptureHistoryOperation::PayloadRead);
+        const QString path = QDir(recordPath(stored.record.id)).filePath(*stored.resultFileName);
+        file.setFileName(path);
+        return containedPath(m_root, path) && file.open(QIODevice::ReadOnly) &&
+               file.size() == stored.record.result->encodedBytes;
     }
 
     void readFailed(const CaptureHistoryRecord& record) const {

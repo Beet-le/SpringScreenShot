@@ -4,7 +4,7 @@ use snow_memory::RasterBuffer;
 #[cfg(test)]
 mod tests;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
@@ -19,33 +19,59 @@ use ffmpeg_next as ffmpeg;
 use snow_core::cancellation::CancellationToken;
 use snow_recording_effects::RecordedEffects;
 use snow_recording_model::{
-    BundleAssetKind, FinalizedTimeline, FixedFrameTimeline, InputStoreReader, PlaybackSpeed,
-    RecordingBundleFooter, RenderMetadata, VideoIndexReader, read_bundle_render_metadata,
-    read_recording_bundle_footer,
+    BundleAssetKind, BundleAudioReader, FinalizedTimeline, InputStoreReader, PlaybackSpeed,
+    RecordingBundleFooter, RenderMetadata, VideoEncodingSpeed, VideoIndexReader,
+    read_bundle_render_metadata, read_recording_bundle_footer,
 };
 
+use crate::clip::{ClipExportOptions, ClipExportPlan, ClipExportPreset, ClipSource, ClipVolume};
 use crate::error::Result;
+use crate::presets::AppliedPreset;
 use crate::{
     ExportResult, ExportRuntimeReport, ExportStage, RecordingExportError, StreamingEncoder,
     StreamingEncoderConfig,
 };
 
 const SETTINGS_MAGIC: &[u8] = b"SNOWOUTPUT\0\x01";
+const SETTINGS_WITH_PRESET_MAGIC: &[u8] = b"SNOWOUTPUT\0\x02";
 const SETTINGS_LIMIT: u64 = 4 * 1024 * 1024;
 
 pub fn write_deferred_output_settings(path: &Path, config: &StreamingEncoderConfig) -> Result<()> {
+    write_deferred_output_profile(path, config, None)
+}
+
+pub fn write_deferred_output_profile(
+    path: &Path,
+    config: &StreamingEncoderConfig,
+    export_preset: Option<VideoEncodingSpeed>,
+) -> Result<()> {
     config
         .validate()
         .map_err(RecordingExportError::InvalidConfig)?;
     let mut output = std::io::BufWriter::new(File::create(path)?);
-    output.write_all(SETTINGS_MAGIC)?;
+    let magic = if export_preset.is_some() {
+        SETTINGS_WITH_PRESET_MAGIC
+    } else {
+        SETTINGS_MAGIC
+    };
+    output.write_all(magic)?;
     bincode::serialize_into(&mut output, config).map_err(|e| decode(e.to_string()))?;
+    if let Some(preset) = export_preset {
+        bincode::serialize_into(&mut output, &preset).map_err(|e| decode(e.to_string()))?;
+    }
     output.flush()?;
     Ok(())
 }
 
 pub fn read_deferred_output_settings(path: &Path) -> Result<StreamingEncoderConfig> {
     let footer = read_recording_bundle_footer(path)?;
+    Ok(read_bundle_profile(path, &footer)?.0)
+}
+
+pub(crate) fn read_bundle_profile(
+    path: &Path,
+    footer: &RecordingBundleFooter,
+) -> Result<(StreamingEncoderConfig, Option<VideoEncodingSpeed>)> {
     let asset = footer
         .asset(BundleAssetKind::OutputSettings, None)
         .ok_or_else(|| decode("recording output settings are missing"))?;
@@ -57,18 +83,24 @@ pub fn read_deferred_output_settings(path: &Path) -> Result<StreamingEncoderConf
     let mut input = input.take(asset.len);
     let mut magic = [0; 12];
     input.read_exact(&mut magic)?;
-    if magic != SETTINGS_MAGIC {
+    let with_preset = magic == SETTINGS_WITH_PRESET_MAGIC;
+    if !with_preset && magic != SETTINGS_MAGIC {
         return Err(decode("unsupported recording output settings"));
     }
     let config: StreamingEncoderConfig = bincode::DefaultOptions::new()
         .with_fixint_encoding()
         .with_limit(SETTINGS_LIMIT)
-        .deserialize_from(input)
+        .deserialize_from(&mut input)
         .map_err(|e| decode(e.to_string()))?;
     config
         .validate()
         .map_err(RecordingExportError::InvalidConfig)?;
-    Ok(config)
+    let export_preset = if with_preset {
+        Some(bincode::deserialize_from(&mut input).map_err(|e| decode(e.to_string()))?)
+    } else {
+        None
+    };
+    Ok((config, export_preset))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +121,7 @@ pub struct DeferredRenderProgress {
     pub duration_ms: u64,
     pub eta_ms: Option<u64>,
     pub error: Option<String>,
+    pub source_changed: bool,
     pub output_path: Option<PathBuf>,
 }
 
@@ -124,6 +157,68 @@ impl DeferredRenderTask {
             .map_err(RecordingExportError::InvalidConfig)?;
         let metadata = read_bundle_render_metadata(&path)?
             .ok_or_else(|| decode("render metadata is missing"))?;
+        Self::spawn(
+            metadata.timeline.frame_count(),
+            metadata.timeline.duration_ms(),
+            active,
+            move |token, progress| {
+                #[cfg(test)]
+                wait_for_render_gate(token, gate)?;
+                let result = render_bundle(
+                    &path,
+                    config,
+                    metadata,
+                    token,
+                    |stage, done, total, started| {
+                        update_render_progress(progress, stage, done, total, started)
+                    },
+                )?;
+                let _ = std::fs::remove_file(&path);
+                Ok(result)
+            },
+        )
+    }
+
+    pub fn start_upgrade(plan: ClipExportPlan) -> Result<Self> {
+        let path = plan.source.path.clone();
+        let duration_ms = plan.source.playback_duration_us / 1000;
+        Self::spawn(
+            100,
+            duration_ms,
+            Arc::new(AtomicBool::new(false)),
+            move |token, progress| {
+                let started = Instant::now();
+                plan.upgrade_original(token, |percent| {
+                    update_render_progress(
+                        progress,
+                        if percent >= 95.0 {
+                            ExportStage::Finalize
+                        } else {
+                            ExportStage::VideoEncode
+                        },
+                        percent as u64,
+                        100,
+                        started,
+                    )
+                })?;
+                Ok(ExportResult {
+                    output_path: path,
+                    format: crate::ExportFormat::Mp4,
+                    duration_ms,
+                    runtime_report: Default::default(),
+                })
+            },
+        )
+    }
+
+    fn spawn(
+        total_frames: u64,
+        duration_ms: u64,
+        active: Arc<AtomicBool>,
+        work: impl FnOnce(&CancellationToken, &Mutex<DeferredRenderProgress>) -> Result<ExportResult>
+        + Send
+        + 'static,
+    ) -> Result<Self> {
         if active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -138,10 +233,11 @@ impl DeferredRenderTask {
             stage: ExportStage::Plan,
             percent: 0.0,
             completed_frames: 0,
-            total_frames: metadata.timeline.frame_count(),
-            duration_ms: metadata.timeline.duration_ms(),
+            total_frames,
+            duration_ms,
             eta_ms: None,
             error: None,
+            source_changed: false,
             output_path: None,
         }));
         let worker_progress = Arc::clone(&progress);
@@ -153,32 +249,13 @@ impl DeferredRenderTask {
                 snow_core::qos::apply_current_thread();
                 let _lease = RenderLease(worker_active);
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    #[cfg(test)]
-                    wait_for_render_gate(&worker_cancel, gate)?;
-                    render_bundle(
-                        &path,
-                        config,
-                        metadata,
-                        &worker_cancel,
-                        |stage, completed, total, started| {
-                            update_render_progress(
-                                &worker_progress,
-                                stage,
-                                completed,
-                                total,
-                                started,
-                            );
-                        },
-                    )
+                    work(&worker_cancel, &worker_progress)
                 }))
                 .unwrap_or_else(|_| {
                     Err(RecordingExportError::Export(
                         "render worker panicked".into(),
                     ))
                 });
-                if result.is_ok() {
-                    let _ = std::fs::remove_file(&path);
-                }
                 finish_render_progress(&worker_progress, &result);
                 result
             });
@@ -263,6 +340,7 @@ fn finish_render_progress(progress: &Mutex<DeferredRenderProgress>, result: &Res
         }
         Err(error) => {
             state.state = DeferredRenderState::Failed;
+            state.source_changed = matches!(error, RecordingExportError::SourceChanged);
             state.error = Some(error.to_string());
         }
     }
@@ -310,13 +388,14 @@ pub(crate) fn render_bundle(
     cancellation: &CancellationToken,
     progress: impl FnMut(ExportStage, u64, u64, Instant),
 ) -> Result<ExportResult> {
-    let range = snow_recording_model::TrimRange::new(
-        0,
-        metadata.timeline.duration_ms() * 1000,
-        metadata.timeline.duration_ms() * 1000,
-    )
-    .map_err(RecordingExportError::InvalidConfig)?;
-    render_bundle_range(path, config, metadata, range, cancellation, progress)
+    let source = Arc::new(ClipSource::from_bundle(
+        path,
+        metadata,
+        Some(config.clone()),
+    )?);
+    let range = source.range(0, source.frame_count())?;
+    ClipExportPlan::from_config(source, range, config, &ClipExportOptions::default())?
+        .render(cancellation, progress)
 }
 
 /// A non-destructive render attempt. Source ownership belongs to the clip/caller.
@@ -347,67 +426,69 @@ pub fn render_bundle_range_with_speed(
     range: snow_recording_model::TrimRange,
     speed: PlaybackSpeed,
     cancellation: &CancellationToken,
-    mut progress: impl FnMut(ExportStage, u64, u64, Instant),
+    progress: impl FnMut(ExportStage, u64, u64, Instant),
 ) -> Result<ExportResult> {
+    let source = Arc::new(ClipSource::from_bundle_with_config(
+        path,
+        metadata,
+        config.clone(),
+    )?);
+    let plan = ClipExportPlan::from_config(
+        source,
+        range,
+        config,
+        &ClipExportOptions {
+            speed,
+            export_preset: ClipExportPreset::Disabled,
+            ..Default::default()
+        },
+    )?;
+    plan.render(cancellation, progress)
+}
+
+pub(crate) fn render_planned_video(
+    plan: &ClipExportPlan,
+    metadata: &RenderMetadata,
+    cancellation: &CancellationToken,
+    mut progress: impl FnMut(ExportStage, u64, u64, Instant),
+) -> Result<(ExportResult, Option<AppliedPreset>)> {
+    let config = &plan.config;
+    let path = &plan.source.path;
+    let speed = plan.speed;
     check_cancel(cancellation)?;
-    if let Ok(output) = config.output_path.canonicalize()
-        && output == path.canonicalize()?
-    {
-        return Err(RecordingExportError::InvalidConfig(
-            "render destination must differ from the recording source".into(),
-        ));
-    }
     crate::ffmpeg_util::ensure_ffmpeg_initialized()?;
     let footer = read_recording_bundle_footer(path)?;
-    let source = snow_recording_model::SourceDescription::deferred(&footer.manifest, &metadata)?;
-    let source_hdr = source.media.color == snow_media::ColorDescription::HDR10;
+    let source_hdr = plan.source.hdr;
     let output_hdr = crate::preserves_hdr_output(source_hdr, config.format, config.codec);
-    let fixed_rate_retime = speed.percent() != 100 && !config.format.is_animated_image();
-    snow_recording_model::TrimRange::new(
-        range.start_us,
-        range.end_us,
-        source.timeline.duration_ms() * 1000,
-    )
-    .map_err(RecordingExportError::InvalidConfig)?;
-    let first =
-        (u128::from(range.start_us) * u128::from(source.timeline.fps())).div_ceil(1_000_000) as u64;
-    let last = ((u128::from(range.end_us) * u128::from(source.timeline.fps())).div_ceil(1_000_000)
-        as u64)
-        .saturating_sub(1)
-        .min(source.timeline.frame_count() - 1);
-    let origin_ms = source
-        .timeline
-        .frame(first)
-        .ok_or_else(|| decode("empty trim range"))?
-        .timestamp_ms;
-    let timing =
-        FixedFrameTimeline::new(source.timeline.duration_ms() * 1000, source.timeline.fps())
-            .and_then(|timeline| timeline.retime(range, speed))
-            .map_err(RecordingExportError::InvalidConfig)?;
+    let canvas = plan.source.canvas();
+    let fixed_rate_retime = speed != PlaybackSpeed::default() && !config.format.is_animated_image();
+    let timing = plan.timing;
+    let source_fps = metadata.timeline.fps();
+    let clock = timing
+        .source_clock(config.fps)
+        .map_err(RecordingExportError::InvalidConfig)?;
+    let origin_ms = clock
+        .at(0, 1000)
+        .map_err(RecordingExportError::InvalidConfig)?;
     let output_duration_us = timing
         .duration_us()
         .map_err(RecordingExportError::InvalidConfig)?;
-    let timeline =
-        FinalizedTimeline::new((output_duration_us / 1000).max(1), source.timeline.fps())
-            .map_err(RecordingExportError::InvalidConfig)?;
-    let total = timing
-        .frame_count()
+    let timeline = FinalizedTimeline::new((output_duration_us / 1000).max(1), config.fps)
         .map_err(RecordingExportError::InvalidConfig)?;
-    let audio_samples = if speed.percent() == 100 {
-        range.sample_count(48_000)
-    } else {
-        timing
-            .sample_count(48_000)
-            .map_err(RecordingExportError::InvalidConfig)?
-    };
-    if config.fps != timeline.fps()
-        || (config.width, config.height)
-            != (metadata.render.output_width, metadata.render.output_height)
-    {
+    let total = timing
+        .frame_count_at(config.fps)
+        .map_err(RecordingExportError::InvalidConfig)?;
+    let audio_samples = plan.audio.output_count;
+    if config.width > canvas.0 || config.height > canvas.1 {
         return Err(RecordingExportError::InvalidConfig(
-            "render output disagrees with finalized timeline/canvas".into(),
+            "render exceeds the recorded canvas".into(),
         ));
     }
+    let resizing = canvas != (config.width, config.height);
+    let resize = (resizing && !output_hdr).then(|| {
+        crate::resize::RecordingResizePlan::new(canvas.0, canvas.1, config.width, config.height)
+    });
+    let mut scaled = RasterBuffer::new();
     let started = Instant::now();
     progress(ExportStage::Plan, 0, total, started);
     #[cfg(feature = "bench-timing")]
@@ -420,27 +501,23 @@ pub fn render_bundle_range_with_speed(
         .map(snow_recording_effects::keyboard_rasterizer::create)
         .transpose()
         .map_err(RecordingExportError::Export)?;
-    let mut effects = RecordedEffects::new(
-        metadata.render.clone(),
-        (source.logical_width, source.logical_height),
-        rasterizer,
-    )
-    .map_err(RecordingExportError::Export)?
-    .with_timeline(timeline)
-    .with_playback_origin(origin_ms);
+    let mut effects = RecordedEffects::new(metadata.render.clone(), canvas, rasterizer)
+        .map_err(RecordingExportError::Export)?
+        .with_timeline(timeline)
+        .with_playback_origin(origin_ms);
     let mut inputs = InputStoreReader::from_bundle(path)?
         .ok_or_else(|| decode("recording input timeline is missing"))?;
     let mut encoder_config = config.clone();
-    let software_threads = deferred_software_threads(
-        &config,
-        crate::codec::auto_thread_count_from_physical_cores(),
-    );
+    let cores = crate::codec::auto_thread_count_from_physical_cores();
+    let resize_pool = resize.as_ref().and_then(|plan| plan.offline_pool(cores));
+    let software_threads = deferred_software_threads(config, cores);
     if let Some(threads) = software_threads
         && !encoder_config.prefer_hardware_h264
     {
         encoder_config.encode_threads = threads;
     }
-    let mut builder = StreamingEncoder::builder(encoder_config).offline_output();
+    let mut builder =
+        StreamingEncoder::builder(encoder_config).offline_output_with_preset(plan.render_preset());
     if let Some(threads) = software_threads {
         builder = builder.software_fallback_threads(threads);
     }
@@ -449,29 +526,35 @@ pub fn render_bundle_range_with_speed(
     }
     let mut encoder = builder.create()?;
     encoder.configure_conversion_threads(deferred_conversion_threads(
-        &config,
+        config,
         software_threads,
         output_hdr,
+        cores,
     ))?;
     let mut video = SequentialVideoSource::open(
         path,
-        source.timeline,
+        metadata.timeline,
         source_hdr,
-        (source.coded_width, source.coded_height),
-        (config.width, config.height),
+        (metadata.coded_width, metadata.coded_height),
+        canvas,
         cancellation,
     )?;
-    video.seek_to(first, cancellation)?;
+    video.seek_to(
+        clock
+            .at(0, source_fps)
+            .map_err(RecordingExportError::InvalidConfig)?,
+        cancellation,
+    )?;
     let mut webcam = crate::webcam::WebcamReplay::open(path, cancellation)?;
-    let mut audio = ExportAudioReplay::open(path, &footer, &config, range, speed)?;
+    let mut audio = ExportAudioReplay::open(plan, &footer, config)?;
     // Allocate only when composition needs storage. A wholly held output never
     // needs a second canvas, and HDR composition never uses an RGBA canvas.
     let mut rgba = RasterBuffer::default();
     let mut hdr_conversion = if output_hdr {
         let mut conversion = ffmpeg::software::scaling::Context::get(
             ffmpeg::format::Pixel::RGB48LE,
-            config.width,
-            config.height,
+            canvas.0,
+            canvas.1,
             encoder.input_pixel_format(),
             config.width,
             config.height,
@@ -483,15 +566,13 @@ pub fn render_bundle_range_with_speed(
     } else {
         None
     };
-    let mut hdr_rgb = output_hdr.then(|| {
-        ffmpeg::frame::Video::new(ffmpeg::format::Pixel::RGB48LE, config.width, config.height)
-    });
+    let mut hdr_rgb = output_hdr
+        .then(|| ffmpeg::frame::Video::new(ffmpeg::format::Pixel::RGB48LE, canvas.0, canvas.1));
     let mut hdr_encoded = output_hdr.then(|| {
         ffmpeg::frame::Video::new(encoder.input_pixel_format(), config.width, config.height)
     });
-    let mut previous_hdr = output_hdr.then(|| {
-        ffmpeg::frame::Video::new(ffmpeg::format::Pixel::RGB48LE, config.width, config.height)
-    });
+    let mut previous_hdr = output_hdr
+        .then(|| ffmpeg::frame::Video::new(ffmpeg::format::Pixel::RGB48LE, canvas.0, canvas.1));
     let mut hdr_valid = false;
     #[cfg(feature = "bench-timing")]
     let mut hdr_conversions = 0u64;
@@ -505,6 +586,7 @@ pub fn render_bundle_range_with_speed(
     let mut previous_progress_width = None;
     let mut previous_effect_identity = None;
     let mut previous_effects_idle = false;
+    let original_grid = speed == PlaybackSpeed::default() && config.fps == source_fps;
     #[cfg(feature = "bench-timing")]
     let mut skipped_compositions = 0u64;
     for index in 0..total {
@@ -518,32 +600,16 @@ pub fn render_bundle_range_with_speed(
                 index as f64 / (total - 1) as f64
             },
         };
-        let source_index = if speed.percent() == 100 {
-            first + index
-        } else {
-            first
-                .saturating_add((u128::from(index) * u128::from(speed.percent()) / 100) as u64)
-                .min(last)
-        };
+        let source_index = clock
+            .at(index, source_fps)
+            .map_err(RecordingExportError::InvalidConfig)?;
         let frame = snow_recording_model::RenderFrame {
-            timestamp_ms: if speed.percent() == 100 {
-                source
-                    .timeline
-                    .frame(source_index)
-                    .ok_or_else(|| decode("trim exceeds source frames"))?
-                    .timestamp_ms
-            } else {
-                // Keep the source origin and output slot in one rational expression;
-                // independently rounded microseconds can miss a boundary observation.
-                (((u128::from(first) * 100 + u128::from(index) * u128::from(speed.percent()))
-                    * 1_000_000
-                    / (u128::from(config.fps) * 100))
-                    .min(u128::from(range.end_us - 1))
-                    / 1000) as u64
-            },
+            timestamp_ms: clock
+                .at(index, 1000)
+                .map_err(RecordingExportError::InvalidConfig)?,
             ..output_frame
         };
-        let playback_ms = if speed.percent() == 100 {
+        let playback_ms = if original_grid {
             frame.timestamp_ms.saturating_sub(origin_ms)
         } else {
             output_frame.timestamp_ms
@@ -569,7 +635,7 @@ pub fn render_bundle_range_with_speed(
         })?;
         let progress_width = match metadata.render.playback_overlay {
             snow_recording_model::PlaybackOverlay::ProgressBar { .. } => Some(
-                snow_recording_effects::playback::progress_bar_width(config.width, frame.progress),
+                snow_recording_effects::playback::progress_bar_width(canvas.0, frame.progress),
             ),
             _ => None,
         };
@@ -581,7 +647,7 @@ pub fn render_bundle_range_with_speed(
             effects.observation_revision(),
             snow_recording_effects::playback::playback_content_key(
                 metadata.render.playback_overlay,
-                config.width,
+                canvas.0,
                 snow_recording_model::RenderFrame {
                     timestamp_ms: playback_ms,
                     ..frame
@@ -656,7 +722,7 @@ pub fn render_bundle_range_with_speed(
                 stage_times[3] += stage_started.elapsed();
             }
         } else {
-            rgba.resize(config.width as usize * config.height as usize * 4, 0);
+            rgba.resize(canvas.0 as usize * canvas.1 as usize * 4, 0);
             video.copy_rgba(&mut rgba)?;
             effects
                 .apply_rgba_at_playback_time(&mut rgba, frame, playback_ms)
@@ -680,7 +746,13 @@ pub fn render_bundle_range_with_speed(
             }
             #[cfg(feature = "bench-timing")]
             let stage_started = Instant::now();
-            rgba = encoder.push_raster_rgba_frame_at_pts(frame.pts, rgba)?;
+            if let Some(resize) = &resize {
+                scaled.resize(config.width as usize * config.height as usize * 4, 0);
+                resize.resize_with_pool(&rgba, &mut scaled, resize_pool.as_ref());
+                scaled = encoder.push_raster_rgba_frame_at_pts(frame.pts, scaled)?;
+            } else {
+                rgba = encoder.push_raster_rgba_frame_at_pts(frame.pts, rgba)?;
+            }
             #[cfg(feature = "bench-timing")]
             {
                 stage_times[3] += stage_started.elapsed();
@@ -694,6 +766,7 @@ pub fn render_bundle_range_with_speed(
             (((u128::from(frame.pts + 1) * 48_000) / u128::from(config.fps))
                 .min(u128::from(audio_samples))) as u64,
             &mut encoder,
+            plan.volume,
             cancellation,
         )?;
         #[cfg(feature = "bench-timing")]
@@ -714,7 +787,8 @@ pub fn render_bundle_range_with_speed(
     progress(ExportStage::Finalize, total, total, started);
     #[cfg(feature = "bench-timing")]
     let stage_started = Instant::now();
-    audio.emit_until(audio_samples, &mut encoder, cancellation)?;
+    audio.emit_until(audio_samples, &mut encoder, plan.volume, cancellation)?;
+    let applied = encoder.applied_preset.clone();
     let report = encoder.finish_at_duration_us_with_end_pts_cancelable(
         output_duration_us,
         total,
@@ -755,19 +829,22 @@ pub fn render_bundle_range_with_speed(
     };
     #[cfg(not(feature = "bench-timing"))]
     let durations = crate::ExportStageDurationsMs::default();
-    Ok(ExportResult {
-        output_path: config.output_path,
-        duration_ms: timeline.duration_ms(),
-        format: config.format,
-        runtime_report: ExportRuntimeReport {
-            video_decoder: Some(video.decoder_name),
-            video_encoder: Some(report.video_encoder),
-            audio_encoder: report.audio_encoder,
-            used_hardware_encode: report.used_hardware_video_encoder,
-            stage_durations_ms: durations,
-            ..Default::default()
+    Ok((
+        ExportResult {
+            output_path: config.output_path.clone(),
+            duration_ms: timeline.duration_ms(),
+            format: config.format,
+            runtime_report: ExportRuntimeReport {
+                video_decoder: Some(video.decoder_name),
+                video_encoder: Some(report.video_encoder),
+                audio_encoder: report.audio_encoder,
+                used_hardware_encode: report.used_hardware_video_encoder,
+                stage_durations_ms: durations,
+                ..Default::default()
+            },
         },
-    })
+        applied,
+    ))
 }
 
 fn deferred_software_threads(config: &StreamingEncoderConfig, physical: usize) -> Option<u8> {
@@ -791,14 +868,33 @@ fn deferred_conversion_threads(
     config: &StreamingEncoderConfig,
     software_threads: Option<u8>,
     output_hdr: bool,
+    cores: usize,
 ) -> u8 {
     // Share the measured automatic 4K/60 domain with the encoder policy. HDR
     // retains its P010 scaler; low-core machines retain the serial converter.
     if !output_hdr && config.fps == 60 && software_threads.is_some_and(|threads| threads >= 4) {
         4
     } else {
-        0
+        crate::frame_converter::offline_conversion_threads(config, output_hdr, cores)
     }
+}
+
+fn offline_screen_decode_threads(coded: (u32, u32), pictures: u64, cores: usize) -> u8 {
+    let pixels = u64::from(coded.0) * u64::from(coded.1);
+    // Small or sparsely updated sources have little decode work to overlap.
+    if !cfg!(any(
+        windows,
+        all(target_os = "macos", target_arch = "aarch64")
+    )) || cores < 6
+        || pictures < 8
+        || pixels < 256 * 256
+    {
+        return 1;
+    }
+    // Keep aggregate worker picture area within the existing four-worker 4K budget.
+    // Two workers were sufficient for smaller moving sources.
+    let max_workers = if pixels < 512 * 288 { 2 } else { 4 };
+    ((4 * 4096 * 2160) / pixels).clamp(1, max_workers) as u8
 }
 
 fn reusable_effect_frame(effects: &mut RecordedEffects, at_ms: u64) -> bool {
@@ -953,8 +1049,23 @@ impl SequentialVideoSource {
     ) -> Result<Self> {
         let index = VideoIndexReader::from_bundle(path)?
             .ok_or_else(|| decode("clean source video index is missing"))?;
-        Self::open_indexed(path, index, timeline, hdr, coded, output, cancellation)
+        let decode_threads = offline_screen_decode_threads(
+            coded,
+            index.remaining(),
+            crate::codec::auto_thread_count_from_physical_cores(),
+        );
+        Self::open_indexed(
+            path,
+            index,
+            timeline,
+            hdr,
+            coded,
+            output,
+            cancellation,
+            decode_threads,
+        )
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_indexed(
         path: &Path,
         mut index: VideoIndexReader,
@@ -963,6 +1074,7 @@ impl SequentialVideoSource {
         coded: (u32, u32),
         output: (u32, u32),
         cancellation: &CancellationToken,
+        decode_threads: u8,
     ) -> Result<Self> {
         check_cancel(cancellation)?;
         let input =
@@ -989,8 +1101,16 @@ impl SequentialVideoSource {
                 .rescale(stream.time_base(), (1, 1_000_000));
         index.seek_before(0)?;
         let time_base = stream.time_base();
-        let decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
-            .map_err(|e| decode(e.to_string()))?
+        let mut context = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+            .map_err(|e| decode(e.to_string()))?;
+        if decode_threads > 1 {
+            crate::codec::configure_codec_threads(
+                &mut context,
+                decode_threads,
+                ffmpeg::codec::threading::Type::Frame,
+            );
+        }
+        let decoder = context
             .decoder()
             .video()
             .map_err(|e| decode(e.to_string()))?;
@@ -1212,8 +1332,8 @@ impl SequentialVideoSource {
 }
 
 struct PcmTrack {
-    file: BufReader<File>,
-    remaining: u64,
+    file: BundleAudioReader,
+    position: u64,
     id: String,
     channels: usize,
     bytes: Vec<u8>,
@@ -1230,23 +1350,17 @@ enum ExportAudioReplay {
 
 impl ExportAudioReplay {
     fn open(
-        path: &Path,
+        plan: &ClipExportPlan,
         footer: &RecordingBundleFooter,
         config: &StreamingEncoderConfig,
-        range: snow_recording_model::TrimRange,
-        speed: PlaybackSpeed,
     ) -> Result<Self> {
-        if speed.percent() == 100 || config.audio.is_empty() {
-            let mut original = AudioReplay::open(path, footer, config)?;
-            original.skip_samples(range.sample_offset(48_000))?;
+        if plan.speed == PlaybackSpeed::default() || config.audio.is_empty() {
+            let mut original = AudioReplay::open(&plan.source.path, footer, config)?;
+            original.skip_samples(plan.audio.source_start);
             return Ok(Self::Original(original));
         }
-        let mut source = crate::clip::ClipSource::open(path, None)?;
-        source.config.audio = config.audio.clone();
         Ok(Self::Retimed {
-            reader: Box::new(crate::tempo::RetimedAudioReader::open(
-                &source, range, speed,
-            )?),
+            reader: Box::new(crate::tempo::RetimedAudioReader::for_export(plan)?),
             output: config.audio.clone(),
         })
     }
@@ -1255,25 +1369,13 @@ impl ExportAudioReplay {
         &mut self,
         end: u64,
         encoder: &mut StreamingEncoder,
+        volume: ClipVolume,
         cancellation: &CancellationToken,
     ) -> Result<()> {
         match self {
-            Self::Original(original) => original.emit_until(end, encoder, cancellation),
+            Self::Original(original) => original.emit_until(end, encoder, volume, cancellation),
             Self::Retimed { reader, output } => {
-                while reader.position() < end.min(reader.total_samples()) {
-                    check_cancel(cancellation)?;
-                    let position = reader.position();
-                    let count = (end.min(reader.total_samples()) - position).min(960) as usize;
-                    let tracks = reader.read(count, cancellation)?;
-                    for (track, samples) in output.iter().zip(tracks) {
-                        encoder.push_audio_track_pcm_i16_at_frame(
-                            &track.track_id,
-                            position,
-                            samples,
-                        )?;
-                    }
-                }
-                Ok(())
+                reader.encode_until(end, output, encoder, cancellation, volume)
             }
         }
     }
@@ -1286,15 +1388,12 @@ struct AudioReplay {
     mixed: Vec<i16>,
 }
 impl AudioReplay {
-    fn skip_samples(&mut self, samples: u64) -> Result<()> {
+    fn skip_samples(&mut self, samples: u64) {
         for source in &mut self.sources {
-            let bytes = samples
+            source.position = samples
                 .saturating_mul(source.channels as u64 * 2)
-                .min(source.remaining);
-            source.file.seek(SeekFrom::Current(bytes as i64))?;
-            source.remaining -= bytes;
+                .min(source.file.len());
         }
-        Ok(())
     }
     fn open(
         path: &Path,
@@ -1308,13 +1407,11 @@ impl AudioReplay {
                     return Err(decode("deferred PCM must be 48 kHz stereo"));
                 }
                 let asset = footer
-                    .asset(BundleAssetKind::AudioTrack, Some(&track.asset_id))
+                    .audio_track(&track.asset_id)
                     .ok_or_else(|| decode("source PCM asset missing"))?;
-                let mut file = File::open(path)?;
-                file.seek(SeekFrom::Start(asset.offset))?;
                 sources.push(PcmTrack {
-                    file: BufReader::with_capacity(crate::clip::audio::PCM_READ_BUFFER_BYTES, file),
-                    remaining: asset.len,
+                    file: BundleAudioReader::open(path, asset)?,
+                    position: 0,
                     id: track.track_id.clone(),
                     channels: usize::from(track.channels),
                     bytes: Vec::new(),
@@ -1333,6 +1430,7 @@ impl AudioReplay {
         &mut self,
         end: u64,
         encoder: &mut StreamingEncoder,
+        volume: ClipVolume,
         cancellation: &CancellationToken,
     ) -> Result<()> {
         while self.next < end && !self.output.is_empty() {
@@ -1341,9 +1439,12 @@ impl AudioReplay {
             for source in &mut self.sources {
                 source.bytes.resize(count * source.channels * 2, 0);
                 source.bytes.fill(0);
-                let read = (source.remaining as usize).min(source.bytes.len());
-                source.file.read_exact(&mut source.bytes[..read])?;
-                source.remaining -= read as u64;
+                let read =
+                    (source.file.len() - source.position).min(source.bytes.len() as u64) as usize;
+                source
+                    .file
+                    .read_exact_at(source.position, &mut source.bytes[..read])?;
+                source.position += read as u64;
                 source.samples.clear();
                 source.samples.extend(
                     source
@@ -1362,6 +1463,7 @@ impl AudioReplay {
                         }
                     }
                 }
+                volume.apply(&mut self.mixed);
                 encoder.push_audio_track_pcm_i16_at_frame(
                     &track.track_id,
                     self.next,

@@ -7,6 +7,7 @@
 #include <QRectF>
 #include <QSize>
 #include <QSizeF>
+#include <QTransform>
 
 #include <memory>
 #include <functional>
@@ -18,6 +19,16 @@
 namespace snow_canvas_runtime {
 struct Access;
 }
+
+enum class SnowCanvasStripResult { Applied, IntersectsFilter, Failed };
+
+struct SnowCanvasImageStripEdit {
+    enum class Axis { Rows, Columns };
+    Axis axis;
+    double dividingLine;
+    double offset;
+    QRectF imageBoundsAfter;
+};
 
 class SnowCanvasRuntime {
   public:
@@ -34,11 +45,18 @@ class SnowCanvasRuntime {
     bool isValid() const;
     bool reset();
     bool cloneDocumentSessionFrom(const SnowCanvasRuntime& source);
+    // Rebase editable content and both history stacks with the same quarter turn / reflection.
+    // The host commits its matching geometry only after the replacement is ready.
+    bool reorientDocument(const QTransform& transform, const std::function<bool()>& commitGeometry);
+    bool usesImageSampling() const;
     QByteArray serializeDocumentSession() const;
     // Restorable committed document/configuration without undo/redo or input drafts.
     // Cost and size depend only on current content, never on accumulated history.
     // Retains the persisted-session limit of 16 MiB for current content.
     QByteArray serializeDocumentSnapshot() const;
+    // Ask the IME to commit and finish any style or selection gesture at its current value
+    // before freezing a user-requested image. Passive snapshots leave edits active.
+    bool prepareForImageExport();
     // Canonical current-document JSON bytes, not a hash or a restorable session.
     // Excludes history, editor defaults, revisions and unused trailing element slots.
     QByteArray documentCheckpoint() const;
@@ -54,6 +72,8 @@ class SnowCanvasRuntime {
     bool setAutomaticallySelectNewlyCreatedElements(bool enabled);
     bool setAutomaticSelectionExcludedTools(const QSet<SnowCanvasTool>& tools);
     bool setQuickSelectionDisabledTools(const QSet<SnowCanvasTool>& tools);
+    // Applies preferences to future creations and reapplies them on document replacement.
+    bool setTextAndArrowCreationStyles(const SnowCanvasStyleDefaults& defaults);
     // Applies only to creation defaults. Clearing the policy retains their current colors.
     bool setSharedCreationColor(const std::optional<QColor>& color);
     QByteArray applyAnnotationTransaction(const QByteArray& payload);
@@ -64,6 +84,13 @@ class SnowCanvasRuntime {
     // direction: -1 previews undo, 0 reads the current state, +1 previews redo.
     quint64 hostHistoryState(int direction = 0) const;
     bool commitHostHistoryState(quint64 state);
+    // Install the prepared host raster after the engine succeeds and before observers run.
+    SnowCanvasStripResult commitHostStripEdit(quint64 state, const SnowCanvasImageStripEdit& edit,
+                                              const QList<SnowCanvasBaseImageSource>& sources,
+                                              const std::function<void()>& installRaster);
+    bool travelHostStripHistory(bool redo, quint64 destination,
+                                const QList<SnowCanvasBaseImageSource>& sources,
+                                const std::function<void()>& installRaster);
     quint64 documentRevision() const;
     // Includes hidden elements and watermark content, but excludes creation styles and history.
     bool hasDocumentContent() const;

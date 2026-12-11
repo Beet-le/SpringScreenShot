@@ -75,6 +75,7 @@ class ScreenshotOverlayWindow final : public QWidget {
     void setScreenshotGuideLines(const QPointF& cursorPosition, const QColor& cursorColor,
                                  const QColor& monitorCenterColor);
     void setSelectionCenterGuideLineColor(const QColor& color);
+    void setSelectionGridGuide(const QRectF& bounds, const QColor& color);
     [[nodiscard]] QRectF screenshotSelection() const;
     void clearScreenshotGuideLines();
     void setScreenshotSelection(const QRectF& selection, bool handlesVisible, int cornerRadius,
@@ -105,21 +106,25 @@ class ScreenshotOverlayWindow final : public QWidget {
     void setCanvasClearBackgroundEnabled(bool enabled);
     [[nodiscard]] QJsonObject scrollingDiagnostics() const;
     void setScrollingCaptureMode(bool enabled);
+    [[nodiscard]] QRect initialScrollingThumbnailGeometry(const QRect& localSelection,
+                                                          ScreenshotScrollingRecognitionMode mode,
+                                                          const QSize& viewportSize) const;
     void beginScrollingThumbnail(
         const QRect& localSelection,
         ScreenshotScrollingRecognitionMode mode = ScreenshotScrollingRecognitionMode::Vertical,
         const QSize& captureViewportSize = {});
     void updateScrollingThumbnail(const QImage& previewImage, const QSize& sourceSize,
-                                  ScreenshotScrollingStitchChange change, int addedRows,
-                                  bool replacePreview = false, int replacedPreviewRows = 0);
+                                  ScreenshotScrollingStitchChange change,
+                                  ScreenshotScrollingTrimRange trim, bool replacePreview = false,
+                                  int replacedPreviewRows = 0);
     void reanchorScrollingThumbnail(const QRect& localSelection);
     void clearScrollingThumbnail();
     [[nodiscard]] QWidget* scrollingThumbnailWindow() const;
     [[nodiscard]] ScreenshotScrollingTrimRange scrollingThumbnailTrim() const;
-    void setScrollingTrimModel(std::shared_ptr<ScreenshotScrollingTrimRange> trim);
+    void setScrollingTrimRange(ScreenshotScrollingTrimRange trim);
     void setScrollingResultPreview(const QImage& image, const QRectF& canvasRect,
                                    bool showStatus = true,
-                                   std::optional<Qt::Orientation> cropGuide = std::nullopt);
+                                   const ScreenshotScrollingCropGuides& cropGuides = {});
     // Repaint the cleared surface before the controller resumes capture.
     void clearScrollingResultPreview();
 #if defined(SNOW_SHOT_BENCH_INTERNALS)
@@ -154,7 +159,9 @@ class ScreenshotOverlayWindow final : public QWidget {
     void restoreNativeSurface();
 
   signals:
-    void scrollingThumbnailHoverChanged(const QRect& sourceRect, bool cropping);
+    void scrollingThumbnailHoverChanged(const QRect& sourceRect,
+                                        std::optional<int> draggedBoundary);
+    void scrollingThumbnailTrimBoundaryMoved(ScreenshotScrollingTrimEdge edge, int position);
 
   protected:
     bool event(QEvent* event) override;

@@ -1,4 +1,14 @@
 use super::*;
+use snow_draw_engine_document::{CanvasFilterType, filter_rect_proxy};
+
+const RECTANGLE_FILTER_OUTLINE_WIDTH_PX: f64 = 1.0;
+// Ant Design neutral gray (#8c8c8c).
+const RECTANGLE_FILTER_OUTLINE_COLOR: ColorRgba8 = ColorRgba8 {
+    r: 0x8c,
+    g: 0x8c,
+    b: 0x8c,
+    a: 0xff,
+};
 
 pub(crate) fn compose_overlay_items(
     snap_config: SnapConfig,
@@ -7,6 +17,34 @@ pub(crate) fn compose_overlay_items(
 ) -> Vec<OverlayDisplayItem> {
     let mut items = Vec::new();
     let zoom = frame_view.camera.zoom;
+
+    let draft_filter = match &presentation.creation_preview {
+        Some(ElementCreationPreview::Filter(filter))
+            if filter.filter_type != CanvasFilterType::RestoreBackground =>
+        {
+            Some(filter_rect_proxy(filter))
+        }
+        _ => None,
+    };
+    for rect in presentation
+        .selected_filter_rects
+        .iter()
+        .copied()
+        .chain(draft_filter)
+        .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
+    {
+        items.push(OverlayDisplayItem::Rectangle(ui_rect_item(
+            UiShapeKind::RectangleFilterOutline,
+            RectangleData {
+                fill: TRANSPARENT,
+                fill_style: FillStyle::Solid,
+                stroke: RECTANGLE_FILTER_OUTLINE_COLOR,
+                stroke_width: RECTANGLE_FILTER_OUTLINE_WIDTH_PX / zoom.max(0.0001),
+                corner_radii: CornerRadii::default(),
+                ..rect
+            },
+        )));
+    }
 
     for element in &presentation.marquee_candidate_elements {
         items.push(OverlayDisplayItem::Rectangle(ui_rect_item(
@@ -21,7 +59,7 @@ pub(crate) fn compose_overlay_items(
         }
         items.push(OverlayDisplayItem::Rectangle(ui_rect_item(
             UiShapeKind::SelectionCandidateFrame,
-            selection_outline_for_arrow_bounds(arrow_bounds(&arrow.arrow), zoom),
+            selection_member_frame_for_arrow(arrow, zoom),
         )));
     }
 
@@ -96,7 +134,7 @@ pub(crate) fn compose_overlay_items(
                     selected_elements: &presentation.selection_elements,
                     text_rect_ids: &presentation.text_rect_ids,
                     selected_item_count,
-                    selected_arrow_count: presentation.selection_arrows.len(),
+                    selected_arrows: &presentation.selection_arrows,
                     single_rect: presentation.selected_single_rect.as_ref(),
                     single_text_rect: presentation.selected_single_text_rect.as_ref(),
                     zoom,
@@ -206,7 +244,7 @@ pub(crate) fn compose_overlay_items(
         }
     }
 
-    if let Some(point) = presentation.free_draw_endpoint {
+    if let Some(point) = presentation.endpoint_snap_marker {
         items.push(OverlayDisplayItem::Rectangle(
             binding_snapped_midpoint_dot_item(point, zoom),
         ));
@@ -262,7 +300,7 @@ struct SelectionOverlayRequest<'a> {
     selected_elements: &'a [SelectionRectState],
     text_rect_ids: &'a [ElementId],
     selected_item_count: usize,
-    selected_arrow_count: usize,
+    selected_arrows: &'a [SelectionArrowState],
     single_rect: Option<&'a RectangleData>,
     single_text_rect: Option<&'a RectangleData>,
     zoom: f64,
@@ -277,7 +315,7 @@ fn append_selection_overlay_items(
         selected_elements,
         text_rect_ids,
         selected_item_count,
-        selected_arrow_count,
+        selected_arrows,
         single_rect,
         single_text_rect,
         zoom,
@@ -292,16 +330,13 @@ fn append_selection_overlay_items(
         }
     }
 
-    let frame_padding = if selected_item_count == 1 && single_text_rect.is_some() {
-        text_selection_frame_padding(zoom)
-    } else {
-        selection_frame_padding_for_members(zoom, selected_elements.len(), selected_arrow_count)
-    };
-    let corner_handle_outset = selection_corner_handle_outset_for_members(
-        zoom,
-        selected_elements.len(),
-        selected_arrow_count,
+    let style = SelectionFrameStyle::for_members(
+        selected_elements,
+        selected_arrows,
+        single_text_rect.is_some(),
     );
+    let frame_padding = style.padding(zoom);
+    let corner_handle_outset = style.corner_handle_outset(zoom);
     let frame = selection_outline_bounds(bounds, zoom, frame_padding);
     out.push(OverlayDisplayItem::Rectangle(ui_rect_item(
         if selected_item_count > 1 {
@@ -374,7 +409,7 @@ fn append_selected_arrow_candidate_overlay_items(
         }
         out.push(OverlayDisplayItem::Rectangle(ui_rect_item(
             UiShapeKind::SelectionCandidateFrame,
-            selection_outline_for_arrow_bounds(arrow_bounds(&arrow.arrow), zoom),
+            selection_member_frame_for_arrow(arrow, zoom),
         )));
     }
 }
@@ -390,8 +425,12 @@ fn append_selected_arrow_overlay_items(
         if arrow_is_degenerate(&arrow.arrow) {
             continue;
         }
-        let bounds = arrow_bounds(&arrow.arrow);
-        outlined_arrows.push(selection_outline_for_arrow_bounds(bounds, zoom));
+        let frame = selection_member_frame_for_arrow(arrow, zoom);
+        outlined_arrows.push(frame);
+        let bounds = snow_draw_engine_document::rect_bounds(&RectangleData {
+            stroke_width: 0.0,
+            ..frame
+        });
         multi_bounds = Some(match multi_bounds {
             Some(current) => DrawRect::new(
                 current.min_x.min(bounds.min_x),
@@ -641,6 +680,56 @@ mod tests {
     }
 
     #[test]
+    fn rectangle_filter_outline_tracks_rotated_bounds_at_each_zoom() {
+        use snow_draw_engine_document::FilterData;
+
+        let filter = FilterData {
+            center: Point::new(60.0, 40.0),
+            width: 80.0,
+            height: 30.0,
+            rotation: 0.4,
+            opacity: 0.0,
+            ..FilterData::default()
+        };
+        let mut presentation = EditorPresentationState {
+            creation_preview: Some(ElementCreationPreview::Filter(filter)),
+            ..EditorPresentationState::default()
+        };
+        for zoom in [0.5, 2.0] {
+            let mut view = frame_view();
+            view.camera.zoom = zoom;
+            let draft = compose_overlay_items(SnapConfig::default(), &presentation, view);
+            assert_eq!(draft.len(), 1);
+            let outline = overlay_rect(&draft, 0);
+            assert_eq!(outline.kind, UiShapeKind::RectangleFilterOutline);
+            assert_eq!((outline.center_x, outline.center_y), (60.0, 40.0));
+            assert_eq!(
+                (outline.width, outline.height, outline.rotation),
+                (80.0, 30.0, 0.4)
+            );
+            assert_eq!(outline.stroke_width * zoom, 1.0);
+            assert_eq!(outline.fill, TRANSPARENT);
+
+            let selected = EditorPresentationState {
+                selected_filter_rects: vec![filter_rect_proxy(&filter)],
+                ..EditorPresentationState::default()
+            };
+            assert_eq!(
+                compose_overlay_items(SnapConfig::default(), &selected, view),
+                draft
+            );
+        }
+
+        presentation.creation_preview = Some(ElementCreationPreview::Filter(FilterData {
+            filter_type: CanvasFilterType::RestoreBackground,
+            ..filter
+        }));
+        assert!(
+            compose_overlay_items(SnapConfig::default(), &presentation, frame_view()).is_empty()
+        );
+    }
+
+    #[test]
     fn magnifier_creation_hover_and_selection_share_the_source_contour() {
         use snow_draw_engine_document::{HighlightShape, MagnifierData};
         use snow_draw_engine_editor::SelectionMagnifierState;
@@ -771,6 +860,70 @@ mod tests {
             overlay_rect(&items, 2).kind,
             UiShapeKind::SelectionMultiFrame
         );
+    }
+
+    #[test]
+    fn fixed_symbols_use_shape_selection_frames_and_handles() {
+        use snow_draw_engine_document::{SymbolType, new_symbol_mark};
+
+        for kind in [SymbolType::CheckMark, SymbolType::Cross] {
+            for rotation in [0.0, 0.6] {
+                let width = 80.0;
+                let symbol = SelectionArrowState {
+                    id: element_id(1),
+                    arrow: new_symbol_mark(
+                        kind,
+                        Point::default(),
+                        width,
+                        rotation,
+                        ColorRgba8::default(),
+                        14.0,
+                    )
+                    .unwrap(),
+                };
+                let bounds = symbol.bounds();
+                let shape = RectangleData {
+                    center: bounds.center,
+                    rotation: bounds.rotation,
+                    highlight_shape: snow_draw_engine_document::HighlightShape::Ellipse,
+                    ..rect(bounds.width, bounds.height)
+                };
+                let member = SelectionRectState {
+                    id: element_id(1),
+                    rect: shape,
+                };
+                let selected_shape = EditorPresentationState {
+                    selection_bounds: Some(bounds),
+                    selected_single_rect: Some(shape),
+                    selection_elements: vec![member],
+                    ..Default::default()
+                };
+                let selected_symbol = EditorPresentationState {
+                    selection_bounds: Some(bounds),
+                    selection_arrows: vec![symbol.clone()],
+                    ..Default::default()
+                };
+                let candidate_shape = EditorPresentationState {
+                    marquee_candidate_elements: vec![member],
+                    ..Default::default()
+                };
+                let candidate_symbol = EditorPresentationState {
+                    marquee_candidate_arrows: vec![symbol],
+                    ..Default::default()
+                };
+                for zoom in [0.5, 1.0, 2.0] {
+                    let mut view = frame_view();
+                    view.camera.zoom = zoom;
+                    let overlays = |presentation| {
+                        compose_overlay_items(SnapConfig::default(), presentation, view)
+                    };
+                    let items = overlays(&selected_symbol);
+                    assert_eq!(items, overlays(&selected_shape));
+                    assert_eq!(items.len(), 6); // Frame, four corners, rotation handle.
+                    assert_eq!(overlays(&candidate_symbol), overlays(&candidate_shape));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1263,10 +1416,10 @@ mod tests {
     }
 
     #[test]
-    fn selected_ellipse_and_diamond_hide_corner_radius_handles() {
-        for shape in [
-            snow_draw_engine_document::HighlightShape::Ellipse,
-            snow_draw_engine_document::HighlightShape::Diamond,
+    fn selected_ellipse_hides_corner_radius_handles_and_diamond_shows_them() {
+        for (shape, expected_handles) in [
+            (snow_draw_engine_document::HighlightShape::Ellipse, 0),
+            (snow_draw_engine_document::HighlightShape::Diamond, 4),
         ] {
             let mut selected_rect = rect(100.0, 40.0);
             selected_rect.highlight_shape = shape;
@@ -1287,11 +1440,17 @@ mod tests {
 
             let items = compose_overlay_items(SnapConfig::default(), &presentation, frame_view());
 
-            assert!(!items.iter().any(|item| matches!(
-                item,
-                OverlayDisplayItem::Rectangle(rect)
-                    if rect.kind == UiShapeKind::SelectionCornerRadiusHandle
-            )));
+            assert_eq!(
+                items
+                    .iter()
+                    .filter(|item| matches!(
+                        item,
+                        OverlayDisplayItem::Rectangle(rect)
+                            if rect.kind == UiShapeKind::SelectionCornerRadiusHandle
+                    ))
+                    .count(),
+                expected_handles
+            );
         }
     }
 

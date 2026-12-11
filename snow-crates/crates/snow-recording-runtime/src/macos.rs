@@ -24,6 +24,7 @@ use snow_recording_export::{
 };
 use std::{
     path::PathBuf,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -43,6 +44,7 @@ pub struct NativeRecordingConfig {
     pub execution: ExportExecutionMode,
     pub audio: Option<AudioStreamConfig>,
     pub audio_mode: crate::RecordingAudioMode,
+    pub audio_bitrate_kbps: u16,
     pub effects: NativeEffectsConfig,
     pub webcam: Option<snow_webcam::Config>,
 }
@@ -90,12 +92,13 @@ pub struct NativeRecordingSession {
     last_composition: Option<CompositionRevision>,
     cpu_pixels: snow_memory::RasterBuffer,
     accepted_transform: Option<DesktopTransform>,
+    accepted_follow_sample: Option<snow_media::follow_mouse::FollowSample>,
     geometry_changes: Vec<(u64, DesktopTransform)>,
     interruptions: Vec<(u64, String)>,
     cpu_readbacks: u64,
     audio_ends: [Option<Instant>; 2],
     logical_output: Option<PixelSize>,
-    stop_boundary: Option<std::sync::Arc<std::sync::Mutex<Option<Instant>>>>,
+    stop_boundary: Option<std::sync::Arc<OnceLock<Instant>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,7 +243,11 @@ impl NativeRecordingSession {
                     } else {
                         crate::RecordingAudioMode::Mixed
                     };
-                    mode.tracks(audio.system.enabled, audio.microphone.enabled, 192)
+                    mode.tracks(
+                        audio.system.enabled,
+                        audio.microphone.enabled,
+                        config.audio_bitrate_kbps,
+                    )
                 })
                 .unwrap_or_default(),
         };
@@ -281,9 +288,25 @@ impl NativeRecordingSession {
             .audio
             .as_ref()
             .map(|a| LiveAudioMixer::new(a.system.enabled, a.microphone.enabled));
-        let effects = Effects::new(config.effects.clone(), config.output, config.capture.cursor)?;
+        let mouse_effects_fps = crate::mouse_position::effective_fps(
+            config.effects.mouse_effects_fps,
+            config.capture.fps,
+            config.fps,
+        );
+        let effects = Effects::new(
+            config.effects.clone(),
+            config.output,
+            config.capture.cursor,
+            mouse_effects_fps,
+        )?;
         // Startup (including audio-device initialization) is outside the recording timeline.
         let clock = RecordingClock::new(Instant::now());
+        if let Some(audio) = &audio {
+            audio.follow_recording_clock(&clock);
+        }
+        if let Some(effects) = &effects {
+            effects.reset_mouse_sampling(Some(clock.started_at()));
+        }
         let webcam_capture =
             crate::webcam::CaptureLease::with_options(config.webcam.as_ref(), config.fps);
         Ok(Self {
@@ -313,6 +336,7 @@ impl NativeRecordingSession {
             native,
             interrupted: false,
             accepted_transform: None,
+            accepted_follow_sample: None,
             geometry_changes: Vec::new(),
             interruptions: Vec::new(),
             cpu_readbacks: 0,
@@ -322,6 +346,7 @@ impl NativeRecordingSession {
         })
     }
     pub(crate) fn preserve_failure(&mut self, error: ScreenRecorderError) -> ScreenRecorderError {
+        self.effects.take();
         if self.config.capture.cancellation.is_canceled() {
             return ScreenRecorderError::ExportCanceled;
         }
@@ -340,13 +365,11 @@ impl NativeRecordingSession {
             if let Some(webcam) = &self.config.webcam {
                 webcam.source.set_recording_active(false);
             }
-            if let Some(audio) = &self.audio {
-                audio.pause();
-            }
             if let Some(mixer) = &mut self.mixer {
                 mixer.reset_alignment(None);
             }
             if let Some(effects) = &mut self.effects {
+                effects.reset_mouse_sampling(None);
                 effects.reset(self.clock.active_elapsed_ms(at));
             }
             self.capture.release_capture_access();
@@ -358,33 +381,35 @@ impl NativeRecordingSession {
     }
     pub(super) fn resume_at(&mut self, at: Instant) {
         self.clock.controller().mark_resume(at);
-        self.resume_capture();
+        self.resume_capture(at);
     }
-    pub(super) fn resume_capture(&mut self) {
+    pub(super) fn resume_capture(&mut self, at: Instant) {
         if self.paused {
             self.paused = false;
             if let Some(webcam) = &self.config.webcam {
                 webcam.source.set_recording_active(true);
             }
-            if let Some(audio) = &self.audio {
-                audio.resume();
+            if let Some(effects) = &self.effects {
+                effects.reset_mouse_sampling(Some(at));
             }
         }
     }
+    fn accept_audio_event(&mut self, event: AudioEvent) -> Result<()> {
+        if let AudioEvent::Error(error) = event {
+            return Err(ScreenRecorderError::Audio(error));
+        }
+        if (!self.paused || matches!(event, AudioEvent::Packet(_)))
+            && let Some(gap) = audio_discontinuity(&event, &self.clock, &mut self.audio_ends)?
+        {
+            self.media.discontinuities.push(gap);
+        }
+        process_audio_event(event, &self.clock, self.mixer.as_mut());
+        Ok(())
+    }
+
     fn drain_audio(&mut self, flush: bool) -> Result<()> {
-        if let Some(audio) = &self.audio {
-            while let Ok(event) = audio.try_recv() {
-                if let AudioEvent::Error(error) = event {
-                    return Err(ScreenRecorderError::Audio(error));
-                }
-                if !self.paused
-                    && let Some(discontinuity) =
-                        audio_discontinuity(&event, &self.clock, &mut self.audio_ends)?
-                {
-                    self.media.discontinuities.push(discontinuity);
-                }
-                process_audio_event(event, &self.clock, self.paused, self.mixer.as_mut());
-            }
+        while let Some(event) = self.audio.as_ref().and_then(|audio| audio.try_recv().ok()) {
+            self.accept_audio_event(event)?;
         }
         if let Some(mixer) = &mut self.mixer {
             mixer.emit_ready(
@@ -416,7 +441,9 @@ impl NativeRecordingSession {
             }) => {
                 self.video_schedule.clear();
                 if let Some(effects) = &mut self.effects {
-                    effects.reset(self.clock.active_elapsed_ms(Instant::now()));
+                    let at = Instant::now();
+                    effects.reset_mouse_sampling(Some(at));
+                    effects.reset(self.clock.active_elapsed_ms(at));
                 }
                 self.geometry_changes.push((generation, transform));
                 self.media
@@ -472,12 +499,10 @@ impl NativeRecordingSession {
         };
         let now = Instant::now();
         if !self.clock.is_active_at(now)
-            || self.stop_boundary.as_ref().is_some_and(|boundary| {
-                boundary
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_some_and(|stop| now >= stop)
-            })
+            || self
+                .stop_boundary
+                .as_ref()
+                .is_some_and(|boundary| boundary.get().copied().is_some_and(|stop| now >= stop))
         {
             return Ok(NativeRecordingEvent::Idle);
         }
@@ -497,12 +522,11 @@ impl NativeRecordingSession {
         } = scheduled;
         self.interrupted = false;
         let pts = slot.pts;
-        let timestamp_ms = slot.at.as_millis().min(u128::from(u64::MAX)) as u64;
         let size = frame.image.size();
         let destination = aspect_fit(size, self.logical_output.unwrap_or(self.config.output))
             .map_err(|e| ScreenRecorderError::InvalidConfig(e.to_string()))?;
         let (tiles, interruption) = if let Some(effects) = &mut self.effects {
-            effects.draw(&self.clock, frame.transform, destination, timestamp_ms)?
+            effects.draw(&self.clock, frame.transform, destination, slot.at)?
         } else {
             (Vec::new(), None)
         };
@@ -707,25 +731,34 @@ impl NativeRecordingSession {
         }
         self.last_composition = Some(composition);
         self.accepted_transform = Some(frame.transform);
+        self.accepted_follow_sample = frame.follow_sample;
         Ok(NativeRecordingEvent::Frame { pts })
     }
-    fn prepare_finish(&mut self) -> Result<u64> {
+    fn prepare_finish(&mut self, stop: Instant) -> Result<u64> {
+        self.effects.take();
         if self.config.capture.cancellation.is_canceled() {
             return Err(native_error(MacError::Canceled));
         }
-        let stop = Instant::now();
         self.clock.controller().mark_pause(stop);
         self.capture.release_capture_access();
         self.video_schedule.clear();
+        let mut audio_error = None;
         if let Some(audio) = self.audio.take() {
-            for event in audio.stop_and_drain() {
+            for event in audio.stop_and_drain_at(stop) {
                 if let AudioEvent::Error(error) = event {
-                    return Err(ScreenRecorderError::Audio(error));
+                    audio_error.get_or_insert(error);
+                } else {
+                    self.accept_audio_event(event)?;
                 }
-                process_audio_event(event, &self.clock, self.paused, self.mixer.as_mut());
             }
         }
+        if self.config.capture.cancellation.is_canceled() {
+            return Err(native_error(MacError::Canceled));
+        }
         self.drain_audio(true)?;
+        if let Some(error) = audio_error {
+            return Err(ScreenRecorderError::Audio(error));
+        }
         let duration_ms = u64::try_from(
             self.clock
                 .active_elapsed_duration(stop)
@@ -739,10 +772,13 @@ impl NativeRecordingSession {
             .map_err(ScreenRecorderError::InvalidConfig)?;
         Ok(duration_ms)
     }
-    pub fn finish(mut self) -> Result<NativeRecordingReport> {
+    pub fn finish(self) -> Result<NativeRecordingReport> {
+        self.finish_at(Instant::now())
+    }
+    pub(super) fn finish_at(mut self, stop: Instant) -> Result<NativeRecordingReport> {
         self._webcam_capture.stop();
         let end = self
-            .prepare_finish()
+            .prepare_finish(stop)
             .map_err(|error| self.preserve_failure(error))?;
         let encoder = finish_recording_output(
             self.encoder,
@@ -761,10 +797,7 @@ impl NativeRecordingSession {
     pub(super) fn source_clock(&self) -> RecordingClock {
         self.clock.clone()
     }
-    pub(super) fn set_stop_boundary(
-        &mut self,
-        boundary: std::sync::Arc<std::sync::Mutex<Option<Instant>>>,
-    ) {
+    pub(super) fn set_stop_boundary(&mut self, boundary: std::sync::Arc<OnceLock<Instant>>) {
         self.stop_boundary = Some(boundary);
     }
     pub(super) fn source_transform(&self) -> DesktopTransform {

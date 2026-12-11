@@ -9,6 +9,67 @@ mod bracket_snap_tests;
 #[path = "snapping/line_endpoint_tests.rs"]
 mod line_endpoint_tests;
 
+const ENDPOINT_SNAP_RADIUS_PX: u32 = 8;
+
+#[derive(Clone, Copy)]
+pub(crate) enum EndpointSnapKind {
+    Brush,
+    Line,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EndpointSnap {
+    pub(crate) id: ElementId,
+    pub(crate) point: Point<f64>,
+    pub(crate) at_start: bool,
+}
+
+impl EndpointSnap {
+    pub(crate) fn is_current_line_endpoint(&self, document: &DocumentModel) -> bool {
+        document
+            .element(self.id)
+            .is_ok_and(|element| element.meta.visible)
+            && document.arrow(self.id).is_ok_and(|line| {
+                line.is_line()
+                    && !snow_draw_engine_document::arrow_is_degenerate(line)
+                    && self.point
+                        == if self.at_start {
+                            line.start()
+                        } else {
+                            line.end()
+                        }
+            })
+    }
+}
+
+pub(crate) struct LineSnapRay {
+    origin: Point<f64>,
+    direction: Point<f64>,
+}
+
+impl LineSnapRay {
+    pub(crate) fn new(origin: Point<f64>, projected: Point<f64>) -> Self {
+        let length = point_distance(origin, projected);
+        let direction = if length > 0.0 {
+            Point::new(
+                (projected.x - origin.x) / length,
+                (projected.y - origin.y) / length,
+            )
+        } else {
+            Point::default()
+        };
+        Self { origin, direction }
+    }
+
+    pub(crate) fn contains(&self, point: Point<f64>) -> bool {
+        let dx = point.x - self.origin.x;
+        let dy = point.y - self.origin.y;
+        let along = dx * self.direction.x + dy * self.direction.y;
+        let across = dx * self.direction.y - dy * self.direction.x;
+        along > 0.0 && across.abs() <= 1e-6
+    }
+}
+
 /// Actual binding-target geometry, independent of compound selection/layout bounds.
 pub(crate) struct BindableElementOverride {
     pub(crate) id: ElementId,
@@ -30,43 +91,74 @@ impl EditSelectionState {
 }
 
 impl Editor {
-    pub(crate) fn snap_point_to_external_guides(
+    pub(crate) fn set_endpoint_snap_marker(&mut self, target: Option<EndpointSnap>) {
+        if self.state.ui.endpoint_snap_marker != target {
+            self.state.ui.endpoint_snap_marker = target;
+            self.bump_overlay_state_revision();
+        }
+    }
+
+    fn object_snap_targets(
         &self,
+        document: &DocumentModel,
         source: Point<f64>,
-        mut snapped: Point<f64>,
-        mut guides: Vec<SnapGuide>,
-    ) -> (Point<f64>, Vec<SnapGuide>) {
+        modifiers: Modifiers,
+    ) -> (Point<Option<f64>>, Vec<SnapGuide>) {
+        let mut snapped = Point::default();
+        let mut guides = Vec::new();
+        let threshold = self.zoom_adjusted_snap_distance();
+        if self.element_snapping_mode(modifiers) == SnappingMode::Object
+            && self.config.snap.enable_point_snaps
+        {
+            let snap = document.snap_point(&snow_draw_engine_core::SnapQuery {
+                point: source,
+                threshold,
+                include_grid: false,
+                grid_size: self.config.grid.size,
+            });
+            for guide in &snap.guides {
+                match guide.axis {
+                    SnapGuideAxis::Vertical => snapped.x = Some(snap.point.x),
+                    SnapGuideAxis::Horizontal => snapped.y = Some(snap.point.y),
+                }
+            }
+            guides = snap.guides;
+        }
         let targets = self.view.get().snap_guide_targets;
-        for (axis, lines, coordinate) in [
-            (SnapGuideAxis::Vertical, &targets.vertical_xs[..], source.x),
+        for (axis, lines, coordinate, target) in [
+            (
+                SnapGuideAxis::Vertical,
+                &targets.vertical_xs[..],
+                source.x,
+                &mut snapped.x,
+            ),
             (
                 SnapGuideAxis::Horizontal,
                 &targets.horizontal_ys[..],
                 source.y,
+                &mut snapped.y,
             ),
         ] {
             let nearest = lines
                 .iter()
                 .flatten()
-                .map(|line| *line - coordinate)
-                .filter(|offset| offset.abs() <= self.zoom_adjusted_snap_distance())
-                .min_by(|left, right| left.abs().total_cmp(&right.abs()));
-            if let Some(offset) = nearest {
-                let object_present = guides.iter().any(|guide| guide.axis == axis);
-                let object_offset = if axis == SnapGuideAxis::Vertical {
-                    snapped.x - source.x
-                } else {
-                    snapped.y - source.y
-                };
-                if !object_present || offset.abs() <= object_offset.abs() {
-                    guides.retain(|guide| guide.axis != axis);
-                    if axis == SnapGuideAxis::Vertical {
-                        snapped.x = coordinate + offset;
-                    } else {
-                        snapped.y = coordinate + offset;
-                    }
-                }
+                .copied()
+                .filter(|line| (line - coordinate).abs() <= threshold)
+                .min_by(|left, right| {
+                    (left - coordinate)
+                        .abs()
+                        .total_cmp(&(right - coordinate).abs())
+                });
+            if let Some(line) = nearest
+                && target
+                    .is_none_or(|object| (line - coordinate).abs() <= (object - coordinate).abs())
+            {
+                *target = Some(line);
+                guides.retain(|guide| guide.axis != axis);
             }
+        }
+        if !self.config.snap.show_guides {
+            guides.clear();
         }
         (snapped, guides)
     }
@@ -105,36 +197,77 @@ impl Editor {
         LINE_CONFIRM_THRESHOLD_PX / self.camera().zoom.max(0.0001)
     }
 
-    pub(crate) fn nearby_line_endpoint(
+    pub(crate) fn nearby_endpoint(
         &self,
         document: &DocumentModel,
         point: Point<f64>,
-        excluded_line: Option<ElementId>,
-    ) -> Option<Point<f64>> {
-        let diameter = (2.0 * LINE_CONFIRM_THRESHOLD_PX) as u32;
+        kind: EndpointSnapKind,
+        excluded: Option<ElementId>,
+        accepts: impl Fn(Point<f64>) -> bool,
+    ) -> Option<EndpointSnap> {
+        let diameter = 2 * ENDPOINT_SNAP_RADIUS_PX;
+        let zoom = self.camera().zoom.max(1e-6);
         let candidates = document.visible_element_ids(snow_draw_engine_core::ViewportQuery {
             camera: Camera {
                 center: point,
-                zoom: self.camera().zoom.max(0.0001),
+                zoom,
             },
             surface: SurfaceSize {
                 width: diameter,
                 height: diameter,
             },
         });
-        let threshold = self.line_confirm_threshold();
-        candidates
+        let threshold = f64::from(ENDPOINT_SNAP_RADIUS_PX) / zoom;
+        let mut best = None;
+        let mut best_distance = f64::INFINITY;
+        for id in candidates
             .into_iter()
-            // Favor the topmost line when endpoints are equally close.
             .rev()
-            .filter(|id| Some(*id) != excluded_line)
-            .filter_map(|id| document.arrow(id).ok())
-            .filter(|line| line.is_line() && !snow_draw_engine_document::arrow_is_degenerate(line))
-            .flat_map(|line| [line.start(), line.end()])
-            .map(|endpoint| (endpoint, point_distance(point, endpoint)))
-            .filter(|(_, distance)| *distance <= threshold)
-            .min_by(|(_, left), (_, right)| left.total_cmp(right))
-            .map(|(endpoint, _)| endpoint)
+            .filter(|id| Some(*id) != excluded)
+        {
+            let Ok(element) = document.element(id) else {
+                continue;
+            };
+            if !element.meta.visible {
+                continue;
+            }
+            let endpoints = match kind {
+                EndpointSnapKind::Brush if !element.meta.locked => {
+                    let Ok(stroke) = document.free_draw(id) else {
+                        continue;
+                    };
+                    if stroke.closed {
+                        continue;
+                    }
+                    let Some([start, end]) = stroke.global_endpoints() else {
+                        continue;
+                    };
+                    [(false, end), (true, start)]
+                }
+                EndpointSnapKind::Line => {
+                    let Ok(line) = document.arrow(id) else {
+                        continue;
+                    };
+                    if !line.is_line() || snow_draw_engine_document::arrow_is_degenerate(line) {
+                        continue;
+                    }
+                    [(true, line.start()), (false, line.end())]
+                }
+                EndpointSnapKind::Brush => continue,
+            };
+            for (at_start, endpoint) in endpoints {
+                let distance = point_distance(point, endpoint);
+                if distance <= threshold && distance < best_distance && accepts(endpoint) {
+                    best = Some(EndpointSnap {
+                        id,
+                        point: endpoint,
+                        at_start,
+                    });
+                    best_distance = distance;
+                }
+            }
+        }
+        best
     }
 
     pub(crate) fn arrow_engine_context(&self, modifiers: Modifiers) -> EngineContext {
@@ -256,37 +389,35 @@ impl Editor {
         current: Point<f64>,
         modifiers: Modifiers,
     ) -> (Point<f64>, Vec<SnapGuide>) {
-        match self.effective_snapping_mode(modifiers) {
-            SnappingMode::Grid => (
-                GRID_SNAP_SERVICE.snap_point(current, self.config.grid.size),
-                Vec::new(),
+        let (targets, guides) = self.creation_snap_targets(document, current, modifiers);
+        (
+            Point::new(
+                targets.x.unwrap_or(current.x),
+                targets.y.unwrap_or(current.y),
             ),
-            SnappingMode::Object => {
-                let (point, guides) = if self.element_snapping_mode(modifiers)
-                    == SnappingMode::Object
-                    && self.config.snap.enable_point_snaps
-                {
-                    let snap = document.snap_point(&snow_draw_engine_core::SnapQuery {
-                        point: current,
-                        threshold: self.zoom_adjusted_snap_distance(),
-                        include_grid: false,
-                        grid_size: self.config.grid.size,
-                    });
-                    (snap.point, snap.guides)
-                } else {
-                    (current, Vec::new())
-                };
-                let (point, guides) = self.snap_point_to_external_guides(current, point, guides);
+            guides,
+        )
+    }
+
+    fn creation_snap_targets(
+        &self,
+        document: &DocumentModel,
+        current: Point<f64>,
+        modifiers: Modifiers,
+    ) -> (Point<Option<f64>>, Vec<SnapGuide>) {
+        match self.effective_snapping_mode(modifiers) {
+            SnappingMode::Grid => {
+                let point = GRID_SNAP_SERVICE.snap_point(current, self.config.grid.size);
                 (
-                    point,
-                    if self.config.snap.show_guides {
-                        guides
-                    } else {
-                        Vec::new()
+                    Point {
+                        x: Some(point.x),
+                        y: Some(point.y),
                     },
+                    Vec::new(),
                 )
             }
-            SnappingMode::None => (current, Vec::new()),
+            SnappingMode::Object => self.object_snap_targets(document, current, modifiers),
+            SnappingMode::None => (Point::default(), Vec::new()),
         }
     }
 
@@ -329,7 +460,7 @@ impl Editor {
         style.stroke = self.creation_stroke(style.stroke);
         style.fill = self.creation_fill(style.fill);
         let constrained_current = if modifiers.shift {
-            square_constrained_rectangle_end(start, current)
+            aspect_constrained_rectangle_end(start, current, 1.0)
         } else {
             current
         };
@@ -423,8 +554,15 @@ impl Editor {
             // Rebuild from the constrained dragged edge rather than the raw
             // pointer. A single-axis snap drives both square dimensions, so
             // inward and outward snaps preserve the constraint equally.
-            let constrained_snap =
-                constrained_rectangle_snap_end(start, constrained_current, &snap_result);
+            let constrained_snap = constrained_rectangle_snap_end(
+                start,
+                constrained_current,
+                Point {
+                    x: (snap_result.dx != 0.0).then_some(constrained_current.x + snap_result.dx),
+                    y: (snap_result.dy != 0.0).then_some(constrained_current.y + snap_result.dy),
+                },
+                1.0,
+            );
             let snapped_current = if modifiers.shift {
                 constrained_snap.end
             } else {
@@ -661,16 +799,12 @@ struct ConstrainedRectangleSnap {
 fn constrained_rectangle_snap_end(
     start: Point<f64>,
     constrained_end: Point<f64>,
-    snap: &ObjectSnapResult,
+    targets: Point<Option<f64>>,
+    ratio: f64,
 ) -> ConstrainedRectangleSnap {
-    let snapped_x = constrained_end.x + snap.dx;
-    let snapped_y = constrained_end.y + snap.dy;
-    let x_side = (snapped_x - start.x).abs();
-    let y_side = (snapped_y - start.y).abs();
-    let snap_x = snap.dx != 0.0;
-    let snap_y = snap.dy != 0.0;
-
-    if snap_x && snap_y {
+    if let (Some(snapped_x), Some(snapped_y)) = (targets.x, targets.y) {
+        let x_side = (snapped_x - start.x).abs();
+        let y_side = (snapped_y - start.y).abs() * ratio;
         let side_tolerance = 1e-9 * x_side.max(y_side).max(1.0);
         if (x_side - y_side).abs() <= side_tolerance {
             return ConstrainedRectangleSnap {
@@ -679,16 +813,16 @@ fn constrained_rectangle_snap_end(
                 snap_y: true,
             };
         }
-        if snap.dx.abs() <= snap.dy.abs() {
-            return constrained_rectangle_snap_from_x(start, constrained_end, snapped_x);
+        if (snapped_x - constrained_end.x).abs() <= (snapped_y - constrained_end.y).abs() {
+            return constrained_rectangle_snap_from_x(start, constrained_end, snapped_x, ratio);
         }
-        return constrained_rectangle_snap_from_y(start, constrained_end, snapped_y);
+        return constrained_rectangle_snap_from_y(start, constrained_end, snapped_y, ratio);
     }
-    if snap_x {
-        return constrained_rectangle_snap_from_x(start, constrained_end, snapped_x);
+    if let Some(snapped_x) = targets.x {
+        return constrained_rectangle_snap_from_x(start, constrained_end, snapped_x, ratio);
     }
-    if snap_y {
-        return constrained_rectangle_snap_from_y(start, constrained_end, snapped_y);
+    if let Some(snapped_y) = targets.y {
+        return constrained_rectangle_snap_from_y(start, constrained_end, snapped_y, ratio);
     }
     ConstrainedRectangleSnap {
         end: constrained_end,
@@ -701,12 +835,13 @@ fn constrained_rectangle_snap_from_x(
     start: Point<f64>,
     constrained_end: Point<f64>,
     snapped_x: f64,
+    ratio: f64,
 ) -> ConstrainedRectangleSnap {
     let side = (snapped_x - start.x).abs();
     ConstrainedRectangleSnap {
         end: Point::new(
             snapped_x,
-            start.y + (constrained_end.y - start.y).signum() * side,
+            start.y + (constrained_end.y - start.y).signum() * (side / ratio),
         ),
         snap_x: true,
         snap_y: false,
@@ -717,11 +852,12 @@ fn constrained_rectangle_snap_from_y(
     start: Point<f64>,
     constrained_end: Point<f64>,
     snapped_y: f64,
+    ratio: f64,
 ) -> ConstrainedRectangleSnap {
     let side = (snapped_y - start.y).abs();
     ConstrainedRectangleSnap {
         end: Point::new(
-            start.x + (constrained_end.x - start.x).signum() * side,
+            start.x + (constrained_end.x - start.x).signum() * (side * ratio),
             snapped_y,
         ),
         snap_x: false,
@@ -881,7 +1017,7 @@ fn preview_rectangle(
 ) -> Option<RectangleData> {
     let (center, width, height) = if scale_from_center {
         let constrained_end = if lock_aspect_ratio {
-            square_constrained_rectangle_end(start, end)
+            aspect_constrained_rectangle_end(start, end, 1.0)
         } else {
             end
         };
@@ -892,7 +1028,7 @@ fn preview_rectangle(
         )
     } else {
         let end = if lock_aspect_ratio {
-            square_constrained_rectangle_end(start, end)
+            aspect_constrained_rectangle_end(start, end, 1.0)
         } else {
             end
         };

@@ -4,6 +4,7 @@ use std::ptr::null_mut;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::snapshot_diagnostics::{self as diagnostics, Stage};
 use anyhow::Context;
 use windows::Win32::Foundation::{HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -18,6 +19,7 @@ use windows::core::{PCWSTR, w};
 use crate::backend::{CaptureBackendKind, CaptureBlitRegion, CaptureMode, CaptureSampleMetadata};
 use crate::convert;
 use crate::error::{CaptureError, CaptureResult};
+use crate::first_frame::Acquisition;
 use crate::frame::CapturePixelFormat;
 use crate::frame::Frame;
 use crate::monitor::MonitorId;
@@ -346,31 +348,27 @@ fn scan_dirty_row_flags_parallel(
 ) -> usize {
     let src_addr = src_base as usize;
     let history_addr = history_base as usize;
-    let mut dirty_rows = 0usize;
-    convert::with_conversion_pool(GDI_PARALLEL_ROW_SCAN_MAX_WORKERS, || {
-        use rayon::prelude::*;
-        dirty_rows = flags
-            .par_iter_mut()
-            .enumerate()
-            .map(|(row, flag)| {
-                let src_row = (src_addr + row * src_stride) as *const u8;
-                let history_row = (history_addr + row * history_stride) as *mut u8;
-                let changed = unsafe { !compare_row(src_row, history_row.cast_const(), row_bytes) };
-                *flag = if changed { 1u8 } else { 0u8 };
-                if !changed {
-                    return 0usize;
-                }
+    let scan = |(row, flag): (usize, &mut u8)| {
+        let src_row = (src_addr + row * src_stride) as *const u8;
+        let history_row = (history_addr + row * history_stride) as *mut u8;
+        let changed = unsafe { !compare_row(src_row, history_row.cast_const(), row_bytes) };
+        *flag = if changed { 1u8 } else { 0u8 };
+        if !changed {
+            return 0usize;
+        }
 
-                if copy_changed_rows_to_history {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(src_row, history_row, row_bytes);
-                    }
-                }
-                1usize
-            })
-            .sum::<usize>();
-    });
-    dirty_rows
+        if copy_changed_rows_to_history {
+            unsafe {
+                std::ptr::copy_nonoverlapping(src_row, history_row, row_bytes);
+            }
+        }
+        1usize
+    };
+    convert::try_install_conversion_pool(GDI_PARALLEL_ROW_SCAN_MAX_WORKERS, || {
+        use rayon::prelude::*;
+        flags.par_iter_mut().enumerate().map(scan).sum()
+    })
+    .unwrap_or_else(|| flags.iter_mut().enumerate().map(scan).sum())
 }
 
 fn scan_dirty_row_spans_parallel(
@@ -389,36 +387,17 @@ fn scan_dirty_row_spans_parallel(
     debug_assert!(width <= u32::MAX as usize);
     let src_addr = src_base as usize;
     let history_addr = history_base as usize;
-    let mut totals = (0usize, 0usize);
-    convert::with_conversion_pool(GDI_PARALLEL_ROW_SCAN_MAX_WORKERS, || {
-        use rayon::prelude::*;
-        totals = spans
-            .par_iter_mut()
-            .enumerate()
-            .map(|(row, span)| {
-                let src_row = (src_addr + row * src_stride) as *const u8;
-                let history_row = (history_addr + row * history_stride) as *mut u8;
+    let scan = |(row, span): (usize, &mut DirtyRowSpan)| {
+        let src_row = (src_addr + row * src_stride) as *const u8;
+        let history_row = (history_addr + row * history_stride) as *mut u8;
 
-                let dirty_span = match scan_mode {
-                    ParallelSpanScanMode::CompareThenDiff => {
-                        let changed =
-                            unsafe { !compare_row(src_row, history_row.cast_const(), row_bytes) };
-                        if !changed {
-                            None
-                        } else {
-                            unsafe {
-                                row_diff_span_pixels_with_kernel(
-                                    row_diff_bounds,
-                                    src_row,
-                                    history_row.cast_const(),
-                                    row_bytes,
-                                    width,
-                                )
-                            }
-                            .or(Some((0usize, width)))
-                        }
-                    }
-                    ParallelSpanScanMode::SingleScanDiff => unsafe {
+        let dirty_span = match scan_mode {
+            ParallelSpanScanMode::CompareThenDiff => {
+                let changed = unsafe { !compare_row(src_row, history_row.cast_const(), row_bytes) };
+                if !changed {
+                    None
+                } else {
+                    unsafe {
                         row_diff_span_pixels_with_kernel(
                             row_diff_bounds,
                             src_row,
@@ -426,43 +405,60 @@ fn scan_dirty_row_spans_parallel(
                             row_bytes,
                             width,
                         )
-                    },
-                };
-
-                let Some((start_col, end_col)) = dirty_span else {
-                    *span = DirtyRowSpan::default();
-                    return (0usize, 0usize);
-                };
-
-                let span_width = end_col.saturating_sub(start_col);
-                *span = DirtyRowSpan {
-                    start_col: start_col as u32,
-                    width: span_width as u32,
-                };
-
-                if copy_changed_rows_to_history {
-                    let span_start_bytes = start_col * BGRA_BYTES_PER_PIXEL;
-                    let copy_bytes = span_width * BGRA_BYTES_PER_PIXEL;
-                    if copy_bytes > 0 {
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                src_row.add(span_start_bytes),
-                                history_row.add(span_start_bytes),
-                                copy_bytes,
-                            );
-                        }
                     }
+                    .or(Some((0usize, width)))
                 }
+            }
+            ParallelSpanScanMode::SingleScanDiff => unsafe {
+                row_diff_span_pixels_with_kernel(
+                    row_diff_bounds,
+                    src_row,
+                    history_row.cast_const(),
+                    row_bytes,
+                    width,
+                )
+            },
+        };
 
-                (1usize, span_width)
-            })
-            .reduce(
-                || (0usize, 0usize),
-                |lhs, rhs| (lhs.0.saturating_add(rhs.0), lhs.1.saturating_add(rhs.1)),
-            );
-    });
+        let Some((start_col, end_col)) = dirty_span else {
+            *span = DirtyRowSpan::default();
+            return (0usize, 0usize);
+        };
 
-    totals
+        let span_width = end_col.saturating_sub(start_col);
+        *span = DirtyRowSpan {
+            start_col: start_col as u32,
+            width: span_width as u32,
+        };
+
+        if copy_changed_rows_to_history {
+            let span_start_bytes = start_col * BGRA_BYTES_PER_PIXEL;
+            let copy_bytes = span_width * BGRA_BYTES_PER_PIXEL;
+            if copy_bytes > 0 {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src_row.add(span_start_bytes),
+                        history_row.add(span_start_bytes),
+                        copy_bytes,
+                    );
+                }
+            }
+        }
+
+        (1usize, span_width)
+    };
+    let combine = |lhs: (usize, usize), rhs: (usize, usize)| {
+        (lhs.0.saturating_add(rhs.0), lhs.1.saturating_add(rhs.1))
+    };
+    convert::try_install_conversion_pool(GDI_PARALLEL_ROW_SCAN_MAX_WORKERS, || {
+        use rayon::prelude::*;
+        spans
+            .par_iter_mut()
+            .enumerate()
+            .map(scan)
+            .reduce(|| (0, 0), combine)
+    })
+    .unwrap_or_else(|| spans.iter_mut().enumerate().map(scan).fold((0, 0), combine))
 }
 
 #[cfg(any(not(target_arch = "aarch64"), test))]
@@ -1190,6 +1186,7 @@ fn build_window_capture_attempts(
 }
 
 struct GdiResources {
+    acquisition: Acquisition,
     screen_color_transform: Option<crate::color_effect::ScreenColorTransform>,
     pending_screen_color_transform: Option<crate::color_effect::PendingScreenColorTransform>,
     screen_dc: HDC,
@@ -1255,6 +1252,7 @@ impl GdiResources {
     }
 
     fn new_for_monitor(handle: HMONITOR) -> CaptureResult<Self> {
+        diagnostics::set_stage(Stage::Initialization);
         let screen_dc = create_monitor_screen_dc(handle)?;
         Self::new_with_screen_dc(screen_dc, true)
     }
@@ -1275,6 +1273,7 @@ impl GdiResources {
         }
 
         Ok(Self {
+            acquisition: Acquisition::default(),
             screen_color_transform: None,
             pending_screen_color_transform: None,
             screen_dc,
@@ -2046,6 +2045,7 @@ impl GdiResources {
         mode: CaptureMode,
         destination_has_history: bool,
     ) -> CaptureResult<Frame> {
+        diagnostics::set_stage(Stage::Conversion);
         self.resolve_pending_screen_color_transform();
         let width_u32 = u32::try_from(width).map_err(|_| CaptureError::BufferOverflow)?;
         let height_u32 = u32::try_from(height).map_err(|_| CaptureError::BufferOverflow)?;
@@ -2159,25 +2159,32 @@ impl GdiResources {
         destination_has_history: bool,
     ) -> CaptureResult<Frame> {
         let surface_prepare_begin = stage_checkpoint();
-        self.ensure_surface(geometry.width, geometry.height)?;
+        diagnostics::set_stage(Stage::Initialization);
+        self.acquisition
+            .clone()
+            .blocking_call(|| self.ensure_surface(geometry.width, geometry.height))?;
         stage_record_since("gdi.surface_prepare", surface_prepare_begin);
 
+        diagnostics::set_stage(Stage::FirstFrame);
         let bitblt_begin = stage_checkpoint();
-        unsafe {
-            BitBlt(
-                self.mem_dc,
-                0,
-                0,
-                geometry.width,
-                geometry.height,
-                Some(self.screen_dc),
-                geometry.left,
-                geometry.top,
-                SRCCOPY,
-            )
-        }
-        .context("BitBlt failed during GDI monitor capture")
-        .map_err(CaptureError::platform)?;
+        self.acquisition.clone().blocking_call(|| {
+            unsafe {
+                BitBlt(
+                    self.mem_dc,
+                    0,
+                    0,
+                    geometry.width,
+                    geometry.height,
+                    Some(self.screen_dc),
+                    geometry.left,
+                    geometry.top,
+                    SRCCOPY,
+                )
+            }
+            .context("BitBlt failed during GDI monitor capture")
+            .map_err(CaptureError::platform)
+        })?;
+        self.acquisition.acquired_native_frame()?;
         stage_record_since("gdi.sys.bitblt", bitblt_begin);
         self.read_surface_to_rgba(
             geometry.width,
@@ -2220,24 +2227,32 @@ impl GdiResources {
 
         let copy_w_i32 = i32::try_from(copy_width).map_err(|_| CaptureError::BufferOverflow)?;
         let copy_h_i32 = i32::try_from(copy_height).map_err(|_| CaptureError::BufferOverflow)?;
-        self.ensure_surface(copy_w_i32, copy_h_i32)?;
+        diagnostics::set_stage(Stage::Initialization);
+        self.acquisition
+            .clone()
+            .blocking_call(|| self.ensure_surface(copy_w_i32, copy_h_i32))?;
 
-        unsafe {
-            BitBlt(
-                self.mem_dc,
-                0,
-                0,
-                copy_w_i32,
-                copy_h_i32,
-                Some(self.screen_dc),
-                source_x,
-                source_y,
-                SRCCOPY,
-            )
-        }
-        .context("BitBlt failed during GDI region capture")
-        .map_err(CaptureError::platform)?;
+        diagnostics::set_stage(Stage::FirstFrame);
+        self.acquisition.clone().blocking_call(|| {
+            unsafe {
+                BitBlt(
+                    self.mem_dc,
+                    0,
+                    0,
+                    copy_w_i32,
+                    copy_h_i32,
+                    Some(self.screen_dc),
+                    source_x,
+                    source_y,
+                    SRCCOPY,
+                )
+            }
+            .context("BitBlt failed during GDI region capture")
+            .map_err(CaptureError::platform)
+        })?;
+        self.acquisition.acquired_native_frame()?;
 
+        diagnostics::set_stage(Stage::Conversion);
         self.resolve_pending_screen_color_transform();
 
         let copy_w = usize::try_from(copy_width).map_err(|_| CaptureError::BufferOverflow)?;
@@ -2455,14 +2470,23 @@ impl GdiResources {
         preferred_path: Option<WindowCapturePath>,
         destination_has_history: bool,
     ) -> CaptureResult<(Frame, WindowCapturePath)> {
-        self.ensure_surface(width, height)?;
+        diagnostics::set_stage(Stage::Initialization);
+        self.acquisition
+            .clone()
+            .blocking_call(|| self.ensure_surface(width, height))?;
 
         let (attempts, attempt_count) = build_window_capture_attempts(mode, preferred_path);
 
         let mut last_error: Option<CaptureError> = None;
         for &path in &attempts[..attempt_count] {
-            match self.try_capture_window_path(hwnd, width, height, path) {
+            diagnostics::set_stage(Stage::FirstFrame);
+            match self
+                .acquisition
+                .clone()
+                .blocking_call(|| self.try_capture_window_path(hwnd, width, height, path))
+            {
                 Ok(()) => {
+                    self.acquisition.acquired_native_frame()?;
                     let frame = self.read_surface_to_rgba(
                         width,
                         height,
@@ -2472,9 +2496,10 @@ impl GdiResources {
                     )?;
                     return Ok((frame, path));
                 }
-                Err(error) => {
+                Err(error) if error.allows_backend_fallback() => {
                     last_error = Some(error);
                 }
+                Err(error) => return Err(error),
             }
         }
 
@@ -2649,7 +2674,9 @@ impl WindowsMonitorCapturer {
             };
         let transform = self.resources.screen_color_transform;
         let pending = self.resources.pending_screen_color_transform.clone();
+        let acquisition = self.resources.acquisition.clone();
         self.resources = resources;
+        self.resources.acquisition = acquisition;
         self.resources.screen_color_transform = transform;
         self.resources.pending_screen_color_transform = pending;
         self.resources.output_pixel_format = self.output_pixel_format;
@@ -2675,6 +2702,10 @@ impl WindowsMonitorCapturer {
 }
 
 impl crate::backend::MonitorCapturer for WindowsMonitorCapturer {
+    fn set_acquisition(&mut self, acquisition: Acquisition) {
+        self.resources.acquisition = acquisition;
+    }
+
     fn set_pending_screen_color_transform(
         &mut self,
         snapshot: Option<crate::color_effect::PendingScreenColorTransform>,
@@ -2919,6 +2950,10 @@ impl WindowsWindowCapturer {
 }
 
 impl MonitorCapturer for WindowsWindowCapturer {
+    fn set_acquisition(&mut self, acquisition: Acquisition) {
+        self.resources.acquisition = acquisition;
+    }
+
     fn backend_kind(&self) -> CaptureBackendKind {
         CaptureBackendKind::Gdi
     }
@@ -2971,6 +3006,7 @@ impl MonitorCapturer for WindowsWindowCapturer {
         let (mut frame, used_path) = match first_attempt {
             Ok(result) => result,
             Err(_) if used_cached_rect => {
+                diagnostics::set_stage(Stage::Capture);
                 rect = self.refresh_window_rect(true)?;
                 let retry_width = rect.right.saturating_sub(rect.left);
                 let retry_height = rect.bottom.saturating_sub(rect.top);

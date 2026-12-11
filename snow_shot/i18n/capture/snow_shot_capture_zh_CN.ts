@@ -23,8 +23,8 @@
     <context>
         <name>ScreenshotAutoFilterController</name>
         <message>
-            <source>Region identification failed. Try auto filter again</source>
-            <translation>区域识别失败。请再次尝试自动滤镜</translation>
+            <source>Region identification failed. Try auto mosaic again</source>
+            <translation>区域识别失败。请再次尝试自动马赛克</translation>
         </message>
     </context>
     <context>
@@ -38,12 +38,12 @@
             <translation>取消</translation>
         </message>
         <message>
-            <source>Could not insert the annotation template</source>
-            <translation>无法插入标注模板</translation>
+            <source>Capture UI during scrolling screenshots</source>
+            <translation>滚动截图时捕获界面</translation>
         </message>
         <message>
-            <source>Could not open the selected file: %1</source>
-            <translation>无法打开所选文件：%1</translation>
+            <source>Could not insert the annotation template</source>
+            <translation>无法插入标注模板</translation>
         </message>
         <message>
             <source>Could not read the selected files from Finder. Please try again</source>
@@ -70,6 +70,18 @@
             <translation>读取访达中选中文件的请求超时，请重试</translation>
         </message>
         <message>
+            <source>Hide interface</source>
+            <translation>隐藏界面</translation>
+        </message>
+        <message>
+            <source>Image too large. Processing stopped</source>
+            <translation>尺寸过大，已停止处理</translation>
+        </message>
+        <message>
+            <source>I’m using Remote Desktop</source>
+            <translation>我正在使用远程桌面</translation>
+        </message>
+        <message>
             <source>Live window display could not be initialized</source>
             <translation>无法初始化窗口实时显示</translation>
         </message>
@@ -94,6 +106,18 @@
             <translation>保存截图</translation>
         </message>
         <message>
+            <source>Screenshot copied to clipboard</source>
+            <translation>截图已复制到剪贴板</translation>
+        </message>
+        <message>
+            <source>Screenshot pinned to screen</source>
+            <translation>截图已固定到屏幕</translation>
+        </message>
+        <message>
+            <source>Screenshot saved</source>
+            <translation>截图已保存</translation>
+        </message>
+        <message>
             <source>Scrolling capture stopped because the display configuration changed. Select the region again</source>
             <translation>显示器配置已更改，滚动截图已停止。请重新选择区域</translation>
         </message>
@@ -104,6 +128,10 @@
         <message>
             <source>Smart selection is using window mode. Enable Accessibility access in screenshot settings to select window elements</source>
             <translation>智能选择正在使用窗口模式。请在截图设置中启用辅助功能权限，以选择窗口元素</translation>
+        </message>
+        <message>
+            <source>Text copied to clipboard</source>
+            <translation>文本已复制到剪贴板</translation>
         </message>
         <message>
             <source>The clipboard content could not be pinned</source>
@@ -130,12 +158,24 @@
             <translation>将剪贴板内容固定到屏幕的队列已满</translation>
         </message>
         <message>
+            <source>The current selection may capture the screenshot toolbar or the scrolling screenshot thumbnail preview. Exclude these elements from the scrolling screenshot? If you’re using Remote Desktop, excluding them may make them disappear from your view and prevent you from using them.</source>
+            <translation>当前选区可能会捕获截图工具栏或滚动截图的缩略图预览。要从滚动截图中排除这些元素吗？如果你正在使用远程桌面，排除后可能无法看到或使用这些元素。</translation>
+        </message>
+        <message>
+            <source>The display configuration changed during capture</source>
+            <translation>截图期间显示器配置发生了变化</translation>
+        </message>
+        <message>
             <source>The dropped content could not be opened</source>
             <translation>无法打开拖放的内容</translation>
         </message>
         <message>
             <source>The dropped content could not be queued</source>
             <translation>无法将拖放的内容加入队列</translation>
+        </message>
+        <message>
+            <source>The pin window could not be opened</source>
+            <translation>无法打开固定截图窗口</translation>
         </message>
         <message>
             <source>The pinned window could not be restored</source>
@@ -150,12 +190,24 @@
             <translation>无法保存识别结果：%1</translation>
         </message>
         <message>
+            <source>The screen could not be captured</source>
+            <translation>无法捕获屏幕</translation>
+        </message>
+        <message>
             <source>The screenshot clipboard operation could not be started</source>
             <translation>无法启动截图剪贴板操作</translation>
         </message>
         <message>
+            <source>The screenshot could not be copied to the clipboard</source>
+            <translation>无法将截图复制到剪贴板</translation>
+        </message>
+        <message>
             <source>The screenshot could not be copied: %1</source>
             <translation>无法复制截图：%1</translation>
+        </message>
+        <message>
+            <source>The screenshot could not be opened in Image editing</source>
+            <translation>无法在图像编辑中打开截图</translation>
         </message>
         <message>
             <source>The screenshot could not be pinned</source>
@@ -164,6 +216,10 @@
         <message>
             <source>The screenshot could not be prepared for saving</source>
             <translation>无法准备要保存的截图</translation>
+        </message>
+        <message>
+            <source>The screenshot could not be saved</source>
+            <translation>无法保存截图</translation>
         </message>
         <message>
             <source>The screenshot could not be saved: %1</source>
@@ -182,12 +238,16 @@
             <translation>无法准备滚动截图</translation>
         </message>
         <message>
+            <source>The selected screenshot could not be pinned</source>
+            <translation>无法将所选截图固定到屏幕</translation>
+        </message>
+        <message>
             <source>This screenshot cannot be pinned</source>
             <translation>此截图无法固定到屏幕</translation>
         </message>
         <message>
-            <source>Uploaded to cloud. Link copied to clipboard</source>
-            <translation>已上传到云端，链接已复制到剪贴板</translation>
+            <source>Unable to save scrolling screenshot settings</source>
+            <translation>无法保存滚动截图设置</translation>
         </message>
         <message>
             <source>Uploading to cloud... %1%</source>
@@ -524,6 +584,10 @@
         <message>
             <source>Draw straight line</source>
             <translation>绘制直线</translation>
+        </message>
+        <message>
+            <source>Endpoint snapping</source>
+            <translation>端点吸附</translation>
         </message>
         <message>
             <source>Fixed-angle rotation</source>

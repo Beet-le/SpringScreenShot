@@ -297,11 +297,6 @@ fn compose_scene_candidates(
             ElementCreationPreview::SpeechBubble(value) => {
                 items.push(scene_item_from_speech_bubble(id, value));
             }
-            ElementCreationPreview::Magnifier(value)
-                if bounds_visible(snow_draw_engine_document::magnifier_bounds(value), viewport) =>
-            {
-                items.push(scene_item_from_magnifier(id, *value));
-            }
             ElementCreationPreview::Rectangle(rect)
                 if !rect.is_spotlight() && bounds_visible(rect_bounds(*rect), viewport) =>
             {
@@ -949,7 +944,7 @@ fn compose_arrow_text(
         };
         text.center = snow_draw_engine_document::angle_label_anchor(arrow, text.layout)
             .unwrap_or_else(|| snow_draw_engine_document::arrow_text_anchor(arrow));
-        text.rotation = 0.0;
+        arrow.label_axes.orient_label(&mut text);
         if let Ok(committed) = model.arrow(arrow_id)
             && committed.opacity > 0.0
             && arrow.opacity != committed.opacity

@@ -6,6 +6,7 @@
 #include "snow_shot/proxyconfiguration.h"
 #include "snow_shot/selectiontransitionanimation.h"
 #include "snow_shot/storage/floatingtoolbarsettings.h"
+#include "snow_shot/storage/radialmenusettings.h"
 #include "snow_shot/app/edition.h"
 #include "snow_shot/clouduploadconfiguration.h"
 #if SNOW_SHOT_ENABLE_API_CONFIGURATION
@@ -123,6 +124,7 @@ enum class SchemaDefaultKind : quint8 {
 enum class SchemaDefaultFactory : quint8 {
     CloudUpload,
     FloatingToolbar,
+    RadialMenu,
     MoviesDirectory,
     PicturesDirectory,
     DrawingToolbar,
@@ -281,6 +283,7 @@ constexpr SchemaString kActionToolbarItemIdsData[] = {u"barcode-recognition",
                                                       u"print",
                                                       u"airdrop",
                                                       u"save-as-file",
+                                                      u"image-editing",
                                                       u"upload-to-cloud",
                                                       u"separator",
                                                       u"cancel",
@@ -349,7 +352,7 @@ constexpr SchemaString defaultActionToolbarPositionsGroup2[] = {u"pin-window-to-
 constexpr SchemaString defaultActionToolbarPositionsGroup3[] = {u"text-recognition"};
 constexpr SchemaString defaultActionToolbarPositionsGroup4[] = {u"scrolling-screenshot"};
 constexpr SchemaString defaultActionToolbarPositionsGroup5[] = {
-    u"upload-to-cloud", u"airdrop", u"print", u"quick-save", u"save-as-file"};
+    u"image-editing", u"upload-to-cloud", u"airdrop", u"print", u"quick-save", u"save-as-file"};
 constexpr SchemaString defaultActionToolbarPositionsGroup6[] = {u"separator"};
 constexpr SchemaString defaultActionToolbarPositionsGroup7[] = {u"cancel"};
 constexpr SchemaString defaultActionToolbarPositionsGroup8[] = {u"copy"};
@@ -394,6 +397,7 @@ constexpr SchemaString kPinnedActionToolbarItemIdsData[] = {u"barcode-recognitio
                                                             u"airdrop",
                                                             u"quick-save",
                                                             u"save-as-file",
+                                                            u"image-editing",
                                                             u"upload-to-cloud",
                                                             u"copy",
                                                             u"confirm",
@@ -408,7 +412,7 @@ constexpr SchemaString defaultPinnedActionToolbarPositionsGroup1[] = {u"text-rec
 constexpr SchemaString defaultPinnedActionToolbarPositionsGroup2[] = {u"text-translation"};
 constexpr SchemaString defaultPinnedActionToolbarPositionsGroup3[] = {u"separator"};
 constexpr SchemaString defaultPinnedActionToolbarPositionsGroup4[] = {
-    u"upload-to-cloud", u"airdrop", u"print", u"quick-save", u"save-as-file"};
+    u"image-editing", u"upload-to-cloud", u"airdrop", u"print", u"quick-save", u"save-as-file"};
 constexpr SchemaString defaultPinnedActionToolbarPositionsGroup5[] = {u"copy"};
 constexpr SchemaString defaultPinnedActionToolbarPositionsGroup6[] = {u"confirm-separator"};
 constexpr SchemaString defaultPinnedActionToolbarPositionsGroup7[] = {u"confirm"};
@@ -487,12 +491,16 @@ constexpr SchemaString kFloatingToolbarDropBehaviors[] = {u"pin_to_screen", u"im
                                                           u"image_splitting", u"image_editing"};
 constexpr SchemaAllowedValues kFloatingToolbarDropBehaviorValues = {
     kFloatingToolbarDropBehaviors, std::size(kFloatingToolbarDropBehaviors)};
-constexpr int kConfigurationSchemaVersion = 11;
+constexpr int kConfigurationSchemaVersion = 13;
 constexpr ConfigurationIntegerRange kSchemaRange1{kConfigurationSchemaVersion,
                                                   kConfigurationSchemaVersion, 1};
 constexpr SchemaString kSchemaStrings4[] = {u"system", u"light", u"dark"};
 constexpr SchemaAllowedValues kSchemaAllowed1 = {kSchemaStrings4, std::size(kSchemaStrings4)};
 constexpr ConfigurationIntegerRange kSchemaRange2{12, 32, 1};
+#if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+constexpr ConfigurationIntegerRange kTranslationTextFontSizeRange{
+    0, TranslationPageSettings::maximumTextFontSize, 1};
+#endif
 constexpr SchemaAllowedValues kSchemaAllowed2 = {nullptr, 0, SchemaAllowedProvider::SkinPositions};
 constexpr SchemaString kSchemaStrings5[] = {u"overlay", u"contain"};
 constexpr SchemaAllowedValues kSchemaAllowed3 = {kSchemaStrings5, std::size(kSchemaStrings5)};
@@ -516,7 +524,8 @@ constexpr SchemaString kSchemaStrings11[] = {u"manual", u"check", u"download", u
                                                                   std::size(kSchemaStrings11)};
 constexpr SchemaString kSchemaStrings12[] = {u"none", u"system", u"manual"};
 constexpr SchemaAllowedValues kSchemaAllowed10 = {kSchemaStrings12, std::size(kSchemaStrings12)};
-constexpr SchemaString kSchemaStrings13[] = {u"extra_small", u"small", u"medium"};
+constexpr SchemaString kSchemaStrings13[] = {u"extra_small", u"small", u"medium", u"russian_v5",
+                                             u"korean_v5"};
 constexpr SchemaAllowedValues kSchemaAllowed11 = {kSchemaStrings13, std::size(kSchemaStrings13)};
 constexpr SchemaString kSchemaStrings15[] = {u"accuracy_first", u"speed_first"};
 constexpr SchemaAllowedValues kSchemaAllowed13 = {kSchemaStrings15, std::size(kSchemaStrings15)};
@@ -548,10 +557,26 @@ constexpr SchemaString kDefaultShutterSoundTargets[] = {u"direct_capture"};
 constexpr SchemaString kShutterSoundTargets[] = {u"direct_capture", u"normal_screenshot"};
 constexpr SchemaAllowedValues kShutterSoundTargetsAllowed = {kShutterSoundTargets,
                                                              std::size(kShutterSoundTargets)};
+constexpr SchemaString kMenuDefaults[] = {u"pin_to_screen"};
+constexpr SchemaString kMenuActions[] = {u"pin_to_screen", u"pin_to_screen_and_annotate",
+                                         u"stitch_images", u"split_images",
+                                         u"edit_images",   u"compress_images"};
+constexpr SchemaAllowedValues kAllowedMenuActions{kMenuActions, std::size(kMenuActions)};
+constexpr SchemaString kSilentScenarioValues[] = {u"global_shortcuts", u"global_mouse",
+                                                  u"auto_execute_after_text_recognition"};
+constexpr SchemaAllowedValues kSilentScenarios = {kSilentScenarioValues,
+                                                  std::size(kSilentScenarioValues)};
+constexpr SchemaString kSilentActionValues[] = {u"copy_to_clipboard", u"pin_to_screen",
+                                                u"text_recognition_copy", u"quick_save"};
+constexpr SchemaAllowedValues kSilentActions = {kSilentActionValues,
+                                                std::size(kSilentActionValues)};
 constexpr SchemaString kDefaultFullscreenDisableScope[] = {u"global_shortcuts"};
 constexpr SchemaString kFullscreenDisableScopeValues[] = {u"global_shortcuts", u"global_mouse"};
 constexpr SchemaAllowedValues kFullscreenDisableScopeAllowed = {
     kFullscreenDisableScopeValues, std::size(kFullscreenDisableScopeValues)};
+constexpr SchemaString kIgnoredPinExportProcessingValues[] = {u"opacity", u"scale", u"transform"};
+constexpr SchemaAllowedValues kIgnoredPinExportProcessingAllowed = {
+    kIgnoredPinExportProcessingValues, std::size(kIgnoredPinExportProcessingValues)};
 constexpr SchemaAllowedValues kSchemaAllowed20 = {kSchemaStrings24, std::size(kSchemaStrings24)};
 [[maybe_unused]] constexpr SchemaProperty kSchemaProperties0[] = {{u"activation_key", u"windows"},
                                                                   {u"mouse_button", u"left_drag"}};
@@ -564,9 +589,17 @@ constexpr SchemaString kSchemaStrings25[] = {u"4k", u"2k", u"1080p", u"720p", u"
 constexpr SchemaAllowedValues kSchemaAllowed21 = {kSchemaStrings25, std::size(kSchemaStrings25)};
 constexpr SchemaString kSchemaStrings26[] = {u"1080p", u"720p", u"480p"};
 constexpr SchemaAllowedValues kSchemaAllowed22 = {kSchemaStrings26, std::size(kSchemaStrings26)};
-constexpr SchemaString kSchemaStrings27[] = {u"mp4", u"gif", u"apng", u"webp"};
+constexpr SchemaString kSchemaStrings27[] = {u"mp4", u"m4a", u"gif", u"apng", u"webp"};
 constexpr SchemaAllowedValues kSchemaAllowed23 = {kSchemaStrings27, std::size(kSchemaStrings27)};
+constexpr SchemaString kRecordingFormatChoices[] = {u"mp4",  u"m4a",  u"gif",
+                                                    u"apng", u"webp", u"choose_at_export"};
+constexpr SchemaAllowedValues kRecordingFormatAllowed = {kRecordingFormatChoices,
+                                                         std::size(kRecordingFormatChoices)};
+constexpr SchemaString kRecordingAudioQualities[] = {u"medium", u"high", u"highest"};
+constexpr SchemaAllowedValues kRecordingAudioQualityAllowed = {kRecordingAudioQualities,
+                                                               std::size(kRecordingAudioQualities)};
 constexpr ConfigurationIntegerRange kSchemaRange6{100, 2000, 100};
+constexpr ConfigurationIntegerRange kMouseEffectsFrameRateRange{30, 120, 1};
 constexpr ConfigurationIntegerRange kSchemaRange7{32, 128, 8};
 constexpr ConfigurationIntegerRange kSchemaRange8{0, 7, 1};
 constexpr ConfigurationIntegerRange kSchemaRange9{50, 500, 1};
@@ -575,12 +608,17 @@ constexpr SchemaString kSchemaStrings28[] = {u"square", u"circle"};
 constexpr SchemaAllowedValues kSchemaAllowed24 = {kSchemaStrings28, std::size(kSchemaStrings28)};
 constexpr SchemaString kSchemaStrings29[] = {u"progress_bar", u"playback_time"};
 constexpr SchemaAllowedValues kSchemaAllowed25 = {kSchemaStrings29, std::size(kSchemaStrings29)};
+constexpr ConfigurationIntegerRange kRecordingProgressBarSizeRange{3, 32, 1};
 constexpr ConfigurationIntegerRange kSchemaRange11{8, 128, 1};
 constexpr SchemaString kSchemaStrings30[] = {u"h264_hw", u"h265_hw", u"h264", u"h265"};
 constexpr SchemaAllowedValues kSchemaAllowed26 = {kSchemaStrings30, std::size(kSchemaStrings30)};
 constexpr SchemaString kSchemaStrings31[] = {u"ultrafast", u"veryfast", u"medium", u"veryslow",
                                              u"placebo"};
 constexpr SchemaAllowedValues kSchemaAllowed27 = {kSchemaStrings31, std::size(kSchemaStrings31)};
+constexpr SchemaString kExportPresetValues[] = {u"disabled", u"ultrafast", u"veryfast",
+                                                u"medium",   u"veryslow",  u"placebo"};
+constexpr SchemaAllowedValues kExportPresets = {kExportPresetValues,
+                                                std::size(kExportPresetValues)};
 constexpr SchemaString kSchemaStrings32[] = {u"dxgi", u"wgc", u"gdi"};
 constexpr SchemaAllowedValues kSchemaAllowed28 = {kSchemaStrings32, std::size(kSchemaStrings32)};
 constexpr ConfigurationIntegerRange kSchemaRange12{0, 10, 1};
@@ -634,6 +672,7 @@ constexpr SchemaString kSchemaStrings65[] = {u"C"};
 [[maybe_unused]] constexpr SchemaString kSchemaStrings67[] = {u"Ctrl+Q"};
 constexpr SchemaString kSchemaStrings68[] = {u"Ctrl+R"};
 constexpr SchemaString kSchemaStrings69[] = {u"Ctrl+D"};
+constexpr SchemaString kOcrCopyShortcutDefault[] = {u"Shift+D"};
 [[maybe_unused]] constexpr SchemaString kSchemaStrings70[] = {u"Ctrl+T"};
 constexpr SchemaString kSchemaStrings71[] = {u"L"};
 constexpr SchemaString kSchemaStrings72[] = {u"Ctrl+Shift+S"};
@@ -692,6 +731,7 @@ constexpr SchemaAllowedValues kSchemaAllowed41 = {kSchemaStrings109, std::size(k
 constexpr SchemaString kSchemaStrings110[] = {u"hex", u"hex_without_hash", u"rgb", u"hsl"};
 constexpr SchemaAllowedValues kSchemaAllowed42 = {kSchemaStrings110, std::size(kSchemaStrings110)};
 constexpr ConfigurationIntegerRange kSchemaRange14{100, 2000, 1};
+constexpr ConfigurationIntegerRange kPinBorderWidthRange{1, 6, 1};
 constexpr ConfigurationIntegerRange kSchemaRange15{8, 96, 1};
 constexpr SchemaString kSchemaStrings111[] = {u"mouse_position", u"top_left",     u"top_right",
                                               u"bottom_left",    u"bottom_right", u"center"};
@@ -755,6 +795,7 @@ constexpr SchemaString kSchemaStrings119[] = {u"quick.screenshot",
                                               u"quick.screen-record",
                                               u"quick.screen-record-copy",
                                               u"quick.open-screen-recording-folder",
+                                              u"quick.radial-menu",
                                               u"quick.global-canvas",
                                               u"quick.stitch-selected-images",
                                               u"quick.split-selected-images",
@@ -792,6 +833,7 @@ constexpr SchemaString kSchemaStrings120[] = {u"quick.screenshot",
                                               u"quick.screen-record",
                                               u"quick.screen-record-copy",
                                               u"quick.open-screen-recording-folder",
+                                              u"quick.radial-menu",
                                               u"quick.global-canvas",
                                               u"quick.stitch-selected-images",
                                               u"quick.split-selected-images",
@@ -838,6 +880,9 @@ constexpr SchemaString kHiDpiImageScalingValues[] = {u"disabled", u"auto", u"125
                                                      u"275",      u"300",  u"325", u"350"};
 constexpr SchemaAllowedValues kHiDpiImageScalingAllowed = {kHiDpiImageScalingValues,
                                                            std::size(kHiDpiImageScalingValues)};
+constexpr SchemaString kPinnedImageScalingEffects[] = {u"smooth", u"sharp"};
+constexpr SchemaAllowedValues kPinnedImageScalingEffectsAllowed{
+    kPinnedImageScalingEffects, std::size(kPinnedImageScalingEffects)};
 
 constexpr SchemaString kSchemaStrings127[] = {u"follow_mouse_movement", u"follow_mouse_position"};
 constexpr SchemaAllowedValues kSchemaAllowed58 = {kSchemaStrings127, std::size(kSchemaStrings127)};
@@ -872,6 +917,9 @@ constexpr SchemaAllowedValues kSchemaAllowed70 = {kSchemaStrings139, std::size(k
 constexpr SchemaString kSchemaStrings140[] = {u"auto", u"dxgi", u"wgc", u"gdi"};
 constexpr SchemaAllowedValues kSchemaAllowed71 = {kSchemaStrings140, std::size(kSchemaStrings140)};
 constexpr SchemaString kSchemaStrings141[] = {u"msaa", u"uia"};
+constexpr SchemaString kHistoryViewModes[] = {u"list", u"grid"};
+constexpr SchemaAllowedValues kHistoryViewModeValues = {kHistoryViewModes,
+                                                        std::size(kHistoryViewModes)};
 constexpr SchemaAllowedValues kSchemaAllowed72 = {kSchemaStrings141, std::size(kSchemaStrings141)};
 constexpr ConfigurationIntegerRange kSchemaRange24{CaptureHistoryPolicy::MinimumRetentionDays,
                                                    CaptureHistoryPolicy::MaximumRetentionDays, 1};
@@ -905,6 +953,8 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
      &kSchemaAllowed0},
     {u"floating_toolbar/placement", emptyObjectDefault(), ConfigurationValueKind::Structured},
     {u"floating_toolbar/layout", factoryDefault(SchemaDefaultFactory::FloatingToolbar),
+     ConfigurationValueKind::Structured},
+    {u"radial_menu/layout", factoryDefault(SchemaDefaultFactory::RadialMenu),
      ConfigurationValueKind::Structured},
 #if SNOW_SHOT_ENABLE_API_CONFIGURATION
     {u"api_configuration/server_url", stringDefault({}), ConfigurationValueKind::String},
@@ -957,8 +1007,9 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
 #endif
     {u"system/context_menu_mode", stringDefault(u"image_files"), ConfigurationValueKind::String,
      nullptr, &kSchemaAllowed7},
-    {u"system/annotation_mode_when_opening_for_editing", booleanDefault(true),
-     ConfigurationValueKind::Boolean},
+    {u"system/context_menu_merge", booleanDefault(false), ConfigurationValueKind::Boolean},
+    {u"system/context_menu_options", stringsDefault(kMenuDefaults),
+     ConfigurationValueKind::StringList, nullptr, &kAllowedMenuActions},
     {u"system/launch_as_administrator", booleanDefault(false), ConfigurationValueKind::Boolean},
     {u"mcp/enabled", booleanDefault(false), ConfigurationValueKind::Boolean},
 #ifdef Q_OS_MACOS
@@ -1032,12 +1083,18 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
      ConfigurationValueKind::Integer},
     {u"interface/pinned_window_management_page_size", integerDefault(10),
      ConfigurationValueKind::Integer},
+    {u"interface/screenshot_history_view_mode", stringDefault(u"list"),
+     ConfigurationValueKind::String, nullptr, &kHistoryViewModeValues},
+    {u"interface/pinned_window_management_view_mode", stringDefault(u"list"),
+     ConfigurationValueKind::String, nullptr, &kHistoryViewModeValues},
     {u"interface/main_window_geometry", emptyObjectDefault(), ConfigurationValueKind::Structured},
 #if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
     {u"interface/translation_window_geometry", emptyObjectDefault(),
      ConfigurationValueKind::Structured},
     {u"interface/translation_window_size", emptyObjectDefault(),
      ConfigurationValueKind::Structured},
+    {u"interface/translation_text_font_size", integerDefault(0), ConfigurationValueKind::Integer,
+     &kTranslationTextFontSizeRange},
 #endif
     {u"text_recognition/save_recognition_result_as_image", booleanDefault(true),
      ConfigurationValueKind::Boolean},
@@ -1091,6 +1148,8 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
      ConfigurationValueKind::StringList, nullptr, nullptr, 2},
     {u"global_shortcuts/switch_window_group", emptyArrayDefault(),
      ConfigurationValueKind::StringList, nullptr, nullptr, 2},
+    {u"global_shortcuts/radial_menu", emptyArrayDefault(), ConfigurationValueKind::StringList,
+     nullptr, nullptr, 2},
     {u"global_shortcuts/global_canvas", emptyArrayDefault(), ConfigurationValueKind::StringList,
      nullptr, nullptr, 2},
     {u"global_shortcuts/stitch_selected_images", emptyArrayDefault(),
@@ -1132,6 +1191,12 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
     {u"global_shortcuts/fullscreen_disable_scope", stringsDefault(kDefaultFullscreenDisableScope),
      ConfigurationValueKind::StringList, nullptr, &kFullscreenDisableScopeAllowed},
 
+    {u"silent_execution/applies_to", emptyArrayDefault(), ConfigurationValueKind::StringList,
+     nullptr, &kSilentScenarios},
+    {u"silent_execution/minimal_mode", booleanDefault(true), ConfigurationValueKind::Boolean},
+    {u"silent_execution/excluded_actions", emptyArrayDefault(), ConfigurationValueKind::StringList,
+     nullptr, &kSilentActions},
+
     {u"global_mouse/screenshot", emptyObjectDefault(), ConfigurationValueKind::Structured},
 #ifdef Q_OS_MACOS
     {u"global_mouse/screenshot_copy", emptyObjectDefault(), ConfigurationValueKind::Structured},
@@ -1163,6 +1228,7 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
      ConfigurationValueKind::Structured},
     {u"global_mouse/screenshot_save", emptyObjectDefault(), ConfigurationValueKind::Structured},
     {u"global_mouse/screen_recording", emptyObjectDefault(), ConfigurationValueKind::Structured},
+    {u"global_mouse/radial_menu", emptyObjectDefault(), ConfigurationValueKind::Structured},
     {u"screen_recording/area_history", emptyArrayDefault(), ConfigurationValueKind::Structured},
     {u"screen_recording/enable_microphone", booleanDefault(false), ConfigurationValueKind::Boolean},
     {u"screen_recording/enable_system_audio", booleanDefault(true),
@@ -1175,7 +1241,7 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
      ConfigurationValueKind::Boolean},
     {u"screen_recording/clarity", stringDefault(u"1080p"), ConfigurationValueKind::String, nullptr,
      &kSchemaAllowed21},
-    {u"screen_recording/frame_rate", integerDefault(30), ConfigurationValueKind::Integer},
+    {u"screen_recording/frame_rate", integerDefault(24), ConfigurationValueKind::Integer},
     {u"screen_recording/animated_image_clarity", stringDefault(u"720p"),
      ConfigurationValueKind::String, nullptr, &kSchemaAllowed22},
     {u"screen_recording/animated_image_frame_rate", integerDefault(10),
@@ -1183,7 +1249,9 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
     {u"screen_recording/loop_animated_images", booleanDefault(true),
      ConfigurationValueKind::Boolean},
     {u"screen_recording/output_format", stringDefault(u"mp4"), ConfigurationValueKind::String,
-     nullptr, &kSchemaAllowed23},
+     nullptr, &kRecordingFormatAllowed},
+    {u"screen_recording/last_trim_export_format", stringDefault(u"mp4"),
+     ConfigurationValueKind::String, nullptr, &kSchemaAllowed23},
     {u"screen_recording/mouse_trail_color", stringDefault(u"#00000000"),
      ConfigurationValueKind::String},
     {u"screen_recording/mouse_click_color", stringDefault(u"#00000000"),
@@ -1209,6 +1277,8 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
      ConfigurationValueKind::Boolean},
     {u"screen_recording/follow_mouse_reduce_jitter", booleanDefault(true),
      ConfigurationValueKind::Boolean},
+    {u"screen_recording/follow_mouse_optimize_full_screen", booleanDefault(true),
+     ConfigurationValueKind::Boolean},
     {u"screen_recording/enable_webcam", booleanDefault(false), ConfigurationValueKind::Boolean},
     {u"screen_recording/webcam_orientation", integerDefault(0), ConfigurationValueKind::Integer,
      &kSchemaRange8},
@@ -1224,6 +1294,8 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
      ConfigurationValueKind::Boolean},
     {u"screen_recording/post_processing_effect", stringDefault(u"progress_bar"),
      ConfigurationValueKind::String, nullptr, &kSchemaAllowed25},
+    {u"screen_recording/progress_bar_size", integerDefault(12), ConfigurationValueKind::Integer,
+     &kRecordingProgressBarSizeRange},
     {u"screen_recording/progress_bar_color", stringDefault(u"#1677FFFF"),
      ConfigurationValueKind::String},
     {u"screen_recording/show_cursor", booleanDefault(true), ConfigurationValueKind::Boolean},
@@ -1239,10 +1311,16 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
      ConfigurationValueKind::Integer, &kSchemaRange11},
     {u"screen_recording/encoder", stringDefault(u"h264"), ConfigurationValueKind::String, nullptr,
      &kSchemaAllowed26},
+    {u"screen_recording/audio_quality", stringDefault(u"high"), ConfigurationValueKind::String,
+     nullptr, &kRecordingAudioQualityAllowed},
     {u"screen_recording/video_quality", integerDefault(80), ConfigurationValueKind::Integer,
      &kSchemaRange3},
+    {u"screen_recording/mouse_effects_frame_rate", integerDefault(60),
+     ConfigurationValueKind::Integer, &kMouseEffectsFrameRateRange},
     {u"screen_recording/encoding_preset", stringDefault(u"veryfast"),
      ConfigurationValueKind::String, nullptr, &kSchemaAllowed27},
+    {u"screen_recording/export_encoding_preset", stringDefault(u"disabled"),
+     ConfigurationValueKind::String, nullptr, &kExportPresets},
 
 #ifdef Q_OS_WIN
     {u"screen_recording/api_mode", stringDefault(u"wgc"), ConfigurationValueKind::String, nullptr,
@@ -1298,6 +1376,12 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
     {u"drawing/pen_filter_style", emptyObjectDefault(), ConfigurationValueKind::Structured},
     {u"drawing/brush_eraser_style", emptyObjectDefault(), ConfigurationValueKind::Structured},
     {u"drawing/text_style", emptyObjectDefault(), ConfigurationValueKind::Structured},
+    {u"drawing/serial_number_text_style", emptyObjectDefault(), ConfigurationValueKind::Structured},
+    {u"drawing/speech_bubble_text_style", emptyObjectDefault(), ConfigurationValueKind::Structured},
+    {u"drawing/shape_text_style", emptyObjectDefault(), ConfigurationValueKind::Structured},
+    {u"drawing/arrow_text_style", emptyObjectDefault(), ConfigurationValueKind::Structured},
+    {u"drawing/serial_number_arrow_style", emptyObjectDefault(),
+     ConfigurationValueKind::Structured},
     {u"drawing/serial_number_style", emptyObjectDefault(), ConfigurationValueKind::Structured},
     {u"drawing/watermark_style", emptyObjectDefault(), ConfigurationValueKind::Structured},
     {u"drawing/watermark_content", objectDefault(kSchemaProperties3),
@@ -1377,6 +1461,10 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
      ConfigurationValueKind::StringList, nullptr, nullptr, 2},
     {u"screenshot_shortcuts/duplicate_latest_region", stringsDefault(kSchemaStrings59),
      ConfigurationValueKind::StringList, nullptr, nullptr, 2},
+    {u"screenshot_shortcuts/add_screenshot_region", emptyArrayDefault(),
+     ConfigurationValueKind::StringList, nullptr, nullptr, 2},
+    {u"screenshot_shortcuts/subtract_screenshot_region", emptyArrayDefault(),
+     ConfigurationValueKind::StringList, nullptr, nullptr, 2},
     {u"screenshot_shortcuts/toggle_cursor_visibility", stringsDefault(kSchemaStrings61),
      ConfigurationValueKind::StringList, nullptr, nullptr, 2},
     {u"screenshot_shortcuts/recapture", stringsDefault(kSchemaStrings62),
@@ -1399,7 +1487,7 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
      ConfigurationValueKind::StringList, nullptr, nullptr, 2},
     {u"screenshot_shortcuts/text_recognition", stringsDefault(kSchemaStrings69),
      ConfigurationValueKind::StringList, nullptr, nullptr, 2},
-    {u"screenshot_shortcuts/text_recognition_copy", emptyArrayDefault(),
+    {u"screenshot_shortcuts/text_recognition_copy", stringsDefault(kOcrCopyShortcutDefault),
      ConfigurationValueKind::StringList, nullptr, nullptr, 2},
 #if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
     {u"screenshot_shortcuts/text_translation", stringsDefault(kSchemaStrings70),
@@ -1413,6 +1501,8 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
      ConfigurationValueKind::StringList, nullptr, nullptr, 2},
     {u"screenshot_shortcuts/save_as_file", stringsDefault(kSchemaStrings74),
      ConfigurationValueKind::StringList, nullptr, nullptr, 2},
+    {u"screenshot_shortcuts/image_editing", emptyArrayDefault(), ConfigurationValueKind::StringList,
+     nullptr, nullptr, 2},
     {u"screenshot_shortcuts/pin_to_screen", stringsDefault(kSchemaStrings75),
      ConfigurationValueKind::StringList, nullptr, nullptr, 2},
     {u"screenshot_shortcuts/pin_window_to_screen", stringsDefault(kSchemaStrings76),
@@ -1425,7 +1515,17 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
      ConfigurationValueKind::StringList, nullptr, nullptr, 2},
     {u"screenshot_shortcuts/redo", stringsDefault(kSchemaStrings80),
      ConfigurationValueKind::StringList, nullptr, nullptr, 2},
-    {u"context_menu_shortcuts/edit_with_snow_shot", emptyArrayDefault(),
+    {u"context_menu_shortcuts/pin_to_screen", emptyArrayDefault(),
+     ConfigurationValueKind::ShortcutList, nullptr, nullptr, 1},
+    {u"context_menu_shortcuts/pin_to_screen_and_annotate", emptyArrayDefault(),
+     ConfigurationValueKind::ShortcutList, nullptr, nullptr, 1},
+    {u"context_menu_shortcuts/stitch_images", emptyArrayDefault(),
+     ConfigurationValueKind::ShortcutList, nullptr, nullptr, 1},
+    {u"context_menu_shortcuts/split_images", emptyArrayDefault(),
+     ConfigurationValueKind::ShortcutList, nullptr, nullptr, 1},
+    {u"context_menu_shortcuts/edit_images", emptyArrayDefault(),
+     ConfigurationValueKind::ShortcutList, nullptr, nullptr, 1},
+    {u"context_menu_shortcuts/compress_images", emptyArrayDefault(),
      ConfigurationValueKind::ShortcutList, nullptr, nullptr, 1},
     {u"screen_recording_shortcuts/previous_recording_area", stringsDefault(kSchemaStrings59),
      ConfigurationValueKind::StringList, nullptr, nullptr, 2},
@@ -1590,6 +1690,8 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
      ConfigurationValueKind::String},
     {u"screenshot_ui/selection_center_guide_line_color", stringDefault(u"#4096FFFF"),
      ConfigurationValueKind::String},
+    {u"screenshot_ui/selection_grid_guide_line_color", stringDefault(u"#4096FF00"),
+     ConfigurationValueKind::String},
     {u"screenshot_ui/monitor_center_guide_line_color", stringDefault(u"#FF0000FF"),
      ConfigurationValueKind::String},
     {u"screenshot_ui/color_picker_center_guide_line_color", stringDefault(u"#00000000"),
@@ -1604,8 +1706,12 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
     {u"pin_to_screen/text_color", stringDefault(u"system"), ConfigurationValueKind::String},
     {u"pin_to_screen/text_background_color", stringDefault(u"system"),
      ConfigurationValueKind::String},
+    {u"pin_to_screen/image_scaling_effect", stringDefault(u"smooth"),
+     ConfigurationValueKind::String, nullptr, &kPinnedImageScalingEffectsAllowed},
     {u"pin_to_screen/show_border_by_default", booleanDefault(true),
      ConfigurationValueKind::Boolean},
+    {u"pin_to_screen/border_width", integerDefault(1), ConfigurationValueKind::Integer,
+     &kPinBorderWidthRange},
     {u"pin_to_screen/show_shadow_by_default", booleanDefault(false),
      ConfigurationValueKind::Boolean},
     {u"pin_to_screen/shadow_color", stringDefault(u"#BFBFBFFF"), ConfigurationValueKind::String},
@@ -1624,8 +1730,8 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
      &kSchemaRange16},
     {u"pin_to_screen/mouse_wheel_zoom_step", integerDefault(10), ConfigurationValueKind::Integer,
      &kSchemaRange16},
-    {u"pin_to_screen/double_click_action", stringDefault(u"thumbnail_mode"),
-     ConfigurationValueKind::String, nullptr, &kSchemaAllowed44},
+    {u"pin_to_screen/double_click_action", stringDefault(u"close"), ConfigurationValueKind::String,
+     nullptr, &kSchemaAllowed44},
     {u"pin_to_screen/middle_mouse_button_action", stringDefault(u"reset_zoom"),
      ConfigurationValueKind::String, nullptr, &kSchemaAllowed44},
     {u"pin_to_screen/show_window_buttons", booleanDefault(true), ConfigurationValueKind::Boolean},
@@ -1648,6 +1754,8 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
     {u"pin_to_screen/duplicate_content_action", stringDefault(u"shake_window"),
      ConfigurationValueKind::String, nullptr, &kSchemaAllowed46},
     {u"pin_to_screen/auto_resize_window", booleanDefault(true), ConfigurationValueKind::Boolean},
+    {u"pin_to_screen/ignore_image_processing_on_export", emptyArrayDefault(),
+     ConfigurationValueKind::StringList, nullptr, &kIgnoredPinExportProcessingAllowed},
     {u"tray/enabled", booleanDefault(true), ConfigurationValueKind::Boolean},
     {u"tray/use_system_icon_color", booleanDefault(false), ConfigurationValueKind::Boolean},
     {u"tray/icon", stringDefault(u"default"), ConfigurationValueKind::String, nullptr,
@@ -1674,6 +1782,8 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
     {u"screenshot_selection/smart_selection", stringDefault(u"window_sub_element"),
      ConfigurationValueKind::String, nullptr, &kSchemaAllowed53},
     {u"screenshot_selection/background_opacity_percent", integerDefault(0),
+     ConfigurationValueKind::Integer, &kSchemaRange3},
+    {u"screenshot_selection/background_blur_percent", integerDefault(0),
      ConfigurationValueKind::Integer, &kSchemaRange3},
     {u"screenshot_selection/layout_compaction_enabled", booleanDefault(false),
      ConfigurationValueKind::Boolean},
@@ -1702,6 +1812,8 @@ constexpr SchemaEntryDescriptor kEntryDescriptors[] = {
      ConfigurationValueKind::Boolean},
     {u"screenshot/shutter_sound_notification", stringsDefault(kDefaultShutterSoundTargets),
      ConfigurationValueKind::StringList, nullptr, &kShutterSoundTargetsAllowed},
+    {u"screenshot/play_shutter_sound_on_export", booleanDefault(false),
+     ConfigurationValueKind::Boolean},
 #if SNOW_SHOT_ENABLE_QR_RECOGNITION
     {u"screenshot/auto_recognize_qr_code", booleanDefault(true), ConfigurationValueKind::Boolean},
 #endif
@@ -1817,6 +1929,8 @@ QJsonValue materializeFactory(SchemaDefaultFactory factory) {
         return QJsonObject{
             {QStringLiteral("positions"), jsonArray(defaultFloatingToolbarLayout().positions)},
             {QStringLiteral("hidden"), jsonArray(defaultFloatingToolbarLayout().hidden)}};
+    case SchemaDefaultFactory::RadialMenu:
+        return radialMenuLayoutToJson(defaultRadialMenuLayout());
     case SchemaDefaultFactory::MoviesDirectory:
         return defaultOutputDirectory(QStandardPaths::MoviesLocation);
     case SchemaDefaultFactory::PicturesDirectory:
@@ -2270,6 +2384,7 @@ bool isRgbaColorKey(const QString& key) {
            key == QStringLiteral("screenshot_ui/selection_mask_color") ||
            key == QStringLiteral("screenshot_ui/cursor_guide_line_color") ||
            key == QStringLiteral("screenshot_ui/selection_center_guide_line_color") ||
+           key == QStringLiteral("screenshot_ui/selection_grid_guide_line_color") ||
            key == QStringLiteral("screenshot_ui/monitor_center_guide_line_color") ||
            key == QStringLiteral("screenshot_ui/color_picker_center_guide_line_color") ||
            key == QStringLiteral("pin_to_screen/border_color") ||
@@ -2546,6 +2661,23 @@ normalizeToolbarLayout(const QJsonValue& value, const QStringList& itemIds,
             hiddenSet.contains(QStringLiteral("save-as-file"))) {
             hidden.push_back(QStringLiteral("airdrop"));
             hiddenSet.insert(QStringLiteral("airdrop"));
+        }
+    }
+    const QString imageEditing = QStringLiteral("image-editing");
+    const QString saveAsFile = QStringLiteral("save-as-file");
+    if (known.contains(imageEditing) && !positioned.contains(imageEditing) &&
+        !hiddenSet.contains(imageEditing)) {
+        for (QStringList& position : positions) {
+            if (position.contains(saveAsFile)) {
+                // The popover displays the saved stack in reverse.
+                position.prepend(imageEditing);
+                positioned.insert(imageEditing);
+                break;
+            }
+        }
+        if (hiddenSet.contains(saveAsFile)) {
+            hidden.push_back(imageEditing);
+            hiddenSet.insert(imageEditing);
         }
     }
     if (migrateScreenshotLayout && !positions.isEmpty() &&
@@ -2848,7 +2980,7 @@ ConfigurationNormalization ConfigurationSchema::normalize(const QString& key,
         const auto normalized = mouse::encode(*binding);
         return {normalized, true, normalized != value};
     }
-    if (key == QStringLiteral("context_menu_shortcuts/edit_with_snow_shot")) {
+    if (key.startsWith(u"context_menu_shortcuts/")) {
         if (!value.isArray() || value.toArray().size() > 1)
             return {};
         QJsonArray normalized;
@@ -2976,6 +3108,12 @@ ConfigurationNormalization ConfigurationSchema::normalize(const QString& key,
             {QStringLiteral("y"), y}};
         return {result, true, result != input};
     }
+    if (key == radialMenuLayoutKey()) {
+        if (!value.isArray())
+            return {};
+        const auto layout = radialMenuLayoutToJson(radialMenuLayoutFromJson(value.toArray()));
+        return {layout, true, layout != value};
+    }
     if (key == QStringLiteral("floating_toolbar/layout")) {
         return normalizeToolbarLayout(value, floatingToolbarItemIds(),
                                       defaultFloatingToolbarLayout().positions, false,
@@ -3043,6 +3181,15 @@ ConfigurationNormalization ConfigurationSchema::normalize(const QString& key,
     }
 #endif
 #if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+    if (key == TranslationPageSettings::textFontSizeKey) {
+        const auto size =
+            normalizeIntegerRange(value, 0, TranslationPageSettings::maximumTextFontSize);
+        if (const int pixels = size.value.toInt();
+            pixels > 0 && pixels < TranslationPageSettings::minimumTextFontSize) {
+            return {};
+        }
+        return size;
+    }
     if (key == QStringLiteral("screenshot_translation/source_language") ||
         key == QStringLiteral("screenshot_translation/target_language") ||
         key == QStringLiteral("screenshot_translation/secondary_target_language")) {
@@ -3172,8 +3319,47 @@ void repairOcrCopyShortcut(QMap<QString, QJsonValue>& values) {
 }
 } // namespace
 
-QMap<QString, QJsonValue>
-ConfigurationSchema::migrateLegacyValues(QMap<QString, QJsonValue> values) {
+QMap<QString, QJsonValue> ConfigurationSchema::migrateLegacyValues(QMap<QString, QJsonValue> values,
+                                                                   int version,
+                                                                   const QString& defaultScope) {
+    if (version > 0 && version < 13) {
+        const auto text = values.value(QStringLiteral("drawing/text_style")).toObject();
+        auto centered = text;
+        // Missing alignments take the scenario's factory alignment.
+        centered.remove(QStringLiteral("horizontal_align"));
+        centered.remove(QStringLiteral("vertical_align"));
+        const auto seed = [&](const QString& key, const QJsonObject& style) {
+            if (!values.contains(key))
+                values.insert(key, style);
+        };
+        if (values.value(QStringLiteral("drawing/text_style")).isObject()) {
+            seed(QStringLiteral("drawing/serial_number_text_style"), text);
+            seed(QStringLiteral("drawing/shape_text_style"), text);
+            seed(QStringLiteral("drawing/speech_bubble_text_style"), centered);
+            seed(QStringLiteral("drawing/arrow_text_style"), centered);
+        }
+        if (values.value(QStringLiteral("drawing/arrow_style")).isObject())
+            seed(QStringLiteral("drawing/serial_number_arrow_style"),
+                 values.value(QStringLiteral("drawing/arrow_style")).toObject());
+    }
+    if (version > 0 && version < 12) {
+        const QString modeKey = QStringLiteral("system/context_menu_mode");
+        const auto mode = normalize(modeKey, values.value(modeKey));
+        const QString scope = mode.valid ? mode.value.toString() : defaultScope;
+        const bool annotate =
+            values.take(QStringLiteral("system/annotation_mode_when_opening_for_editing"))
+                .toBool(true);
+        const QString action = annotate ? QStringLiteral("pin_to_screen_and_annotate")
+                                        : QStringLiteral("pin_to_screen");
+        const QString options = QStringLiteral("system/context_menu_options");
+        if (!values.contains(options))
+            values.insert(options, scope == u"disabled" ? QJsonArray{} : QJsonArray{action});
+        const auto oldKey = QStringLiteral("context_menu_shortcuts/edit_with_snow_shot");
+        const auto newKey = QStringLiteral("context_menu_shortcuts/") + action;
+        if (values.contains(oldKey) && !values.contains(newKey))
+            values.insert(newKey, values.value(oldKey));
+        values.remove(oldKey);
+    }
     const QString pinnedPrefix = QStringLiteral("pin_to_screen_shortcuts/");
     for (auto it = values.lowerBound(pinnedPrefix);
          it != values.end() && it.key().startsWith(pinnedPrefix); ++it) {

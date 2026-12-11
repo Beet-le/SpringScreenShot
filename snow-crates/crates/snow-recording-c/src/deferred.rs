@@ -1,12 +1,18 @@
 //! Versioned, explicitly owned deferred sources and cancellable render tasks.
+use super::clip::SnowRecordingClipOptions;
 use super::*;
+use snow_recording_export::{
+    RecordingExportError, StreamingEncoderConfig,
+    clip::{CaptureFile, ClipExportOptions, ClipExportPlan, ClipExportPreset, ClipSource},
+};
 use snow_screen_recorder::{
     DeferredRecordingOptions, DeferredRecordingSession, DeferredRecordingSource,
     DeferredRenderState, DeferredRenderTask, ExportStage, PlaybackOverlay,
 };
+use std::path::Path;
 use std::sync::Arc;
 
-const OPTIONS_VERSION: u32 = 1;
+const OPTIONS_VERSION: u32 = 3;
 const PROGRESS_VERSION: u32 = 1;
 
 #[repr(C)]
@@ -17,6 +23,8 @@ pub struct SnowRecordingDeferredOptions {
     overlay: u32,
     progress_bar_rgba: u32,
     working_directory_utf8: *const c_char,
+    progress_bar_size: u32,
+    export_preset: u32,
 }
 
 #[repr(C)]
@@ -31,8 +39,76 @@ pub struct SnowRecordingRenderProgress {
     duration_ms: u64,
 }
 
+enum RenderSource {
+    Deferred(DeferredRecordingSource),
+    Upgrade(Box<FullRecordingUpgrade>),
+}
+struct FullRecordingUpgrade {
+    capture: StreamingEncoderConfig,
+    original: Option<CaptureFile>,
+    preset: VideoEncodingSpeed,
+    prepared: Option<ClipExportPlan>,
+}
+
+impl FullRecordingUpgrade {
+    fn verify_original(&self) -> Result<(), ScreenRecorderError> {
+        self.original
+            .as_ref()
+            .ok_or(RecordingExportError::SourceChanged)?
+            .open_verified(&self.capture.output_path)?;
+        Ok(())
+    }
+
+    fn plan(&self) -> Result<ClipExportPlan, ScreenRecorderError> {
+        self.verify_original()?;
+        let source = Arc::new(ClipSource::open(
+            &self.capture.output_path,
+            Some(self.capture.clone()),
+        )?);
+        self.verify_original()?;
+        let range = source.range(0, source.frame_count())?;
+        Ok(ClipExportPlan::new(
+            source,
+            range,
+            &ClipExportOptions {
+                export_preset: ClipExportPreset::HigherEffort(self.preset),
+                ..Default::default()
+            },
+        )?)
+    }
+}
+
+impl RenderSource {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Deferred(source) => source.path(),
+            Self::Upgrade(source) => &source.capture.output_path,
+        }
+    }
+    fn render_async(&self) -> Result<DeferredRenderTask, ScreenRecorderError> {
+        match self {
+            Self::Deferred(source) => source.render_async(),
+            Self::Upgrade(source) => {
+                let plan = match &source.prepared {
+                    Some(plan) => plan.clone(),
+                    None => source.plan()?,
+                };
+                Ok(DeferredRenderTask::start_upgrade(plan)?)
+            }
+        }
+    }
+    fn discard(&self) -> Result<(), ScreenRecorderError> {
+        match self {
+            Self::Deferred(source) => source.discard(),
+            Self::Upgrade(_) => Err(ScreenRecorderError::InvalidConfig(
+                "the original recording is retained".into(),
+            )),
+        }
+    }
+}
+
 pub struct SnowRecordingSourceImpl {
-    source: DeferredRecordingSource,
+    source: RenderSource,
     active_tasks: Arc<AtomicUsize>,
 }
 
@@ -56,23 +132,35 @@ unsafe fn parse_options(
     }
     let header =
         unsafe { ptr::read_unaligned(options.cast::<SnowCaptureDirectRecordingConfigHeader>()) };
-    if header.version != OPTIONS_VERSION {
-        return Err("unsupported deferred recording options version".into());
-    }
-    if (header.struct_size as usize) < std::mem::size_of::<SnowRecordingDeferredOptions>() {
+    let required = match header.version {
+        1 => std::mem::offset_of!(SnowRecordingDeferredOptions, progress_bar_size),
+        2 => std::mem::offset_of!(SnowRecordingDeferredOptions, export_preset),
+        OPTIONS_VERSION => std::mem::size_of::<SnowRecordingDeferredOptions>(),
+        _ => return Err("unsupported deferred recording options version".into()),
+    };
+    if (header.struct_size as usize) < required {
         return Err("deferred recording options are too small".into());
     }
-    let options = unsafe { ptr::read_unaligned(options) };
+    // Read just the supplied prefix. Version 1 ends after the directory pointer.
+    let mut value: SnowRecordingDeferredOptions = unsafe { std::mem::zeroed() };
+    unsafe { ptr::copy_nonoverlapping(options.cast::<u8>(), (&raw mut value).cast(), required) };
+    let options = value;
     let playback_overlay = match options.overlay {
         0 => PlaybackOverlay::None,
         1 => PlaybackOverlay::ProgressBar {
             rgba: packed_rgba(options.progress_bar_rgba),
+            height: if options.progress_bar_size == 0 {
+                PlaybackOverlay::DEFAULT_BAR_HEIGHT
+            } else {
+                options.progress_bar_size
+            },
         },
         2 => PlaybackOverlay::PlaybackTime {
             rgba: [255, 255, 255, 255],
         },
         _ => return Err("invalid playback overlay".into()),
     };
+    playback_overlay.validate()?;
     let working_directory = if options.working_directory_utf8.is_null() {
         None
     } else {
@@ -87,6 +175,7 @@ unsafe fn parse_options(
     Ok(DeferredRecordingOptions {
         working_directory,
         playback_overlay,
+        export_preset: parse_export_preset(options.export_preset)?,
     })
 }
 
@@ -173,7 +262,7 @@ pub unsafe extern "C" fn snow_recording_session_finalize_deferred(
     match (*recording).stop() {
         Ok(source) => {
             let source = SnowRecordingSourceImpl {
-                source,
+                source: RenderSource::Deferred(source),
                 active_tasks: Arc::new(AtomicUsize::new(0)),
             };
             unsafe { *out_source = Box::into_raw(Box::new(source)) };
@@ -182,10 +271,64 @@ pub unsafe extern "C" fn snow_recording_session_finalize_deferred(
         }
         Err(error) => {
             let result = direct_result_for_error(&error);
-            set_last_error(error);
+            set_recording_error(error);
             result
         }
     }
+}
+
+/// Probe only the finalized file's immutable metadata. An I/O failure retains
+/// the request so the render dialog can retry preparation or deliver its original.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_recording_prepare_mp4_upgrade(
+    file: *const c_char,
+    capture: *const SnowRecordingClipOptions,
+    export_preset: u32,
+    out: *mut *mut SnowRecordingSourceImpl,
+) -> SnowRecordingResult {
+    if out.is_null() {
+        set_last_error("upgrade out_source is null");
+        return SnowRecordingResult::InvalidArgument;
+    }
+    unsafe { *out = ptr::null_mut() };
+    let parsed = (|| -> Result<_, String> {
+        let path = unsafe { clip::path(file) }?;
+        let capture =
+            unsafe { clip::recorded_config(&path, capture) }?.ok_or("missing capture settings")?;
+        Ok((capture, parse_export_preset(export_preset)?))
+    })();
+    let (capture, preset) = match parsed {
+        Ok(value) => value,
+        Err(error) => {
+            set_last_error(error);
+            return SnowRecordingResult::InvalidArgument;
+        }
+    };
+    clear_last_error();
+    if capture.format != ExportFormat::Mp4 {
+        return SnowRecordingResult::Ok;
+    }
+    if let Some(preset) = preset {
+        let mut upgrade = FullRecordingUpgrade {
+            original: CaptureFile::read(&capture.output_path).ok(),
+            capture,
+            preset,
+            prepared: None,
+        };
+        if let Ok(plan) = upgrade.plan() {
+            if !plan.is_preset_upgrade() {
+                return SnowRecordingResult::Ok;
+            }
+            upgrade.prepared = Some(plan);
+        }
+        unsafe {
+            *out = Box::into_raw(Box::new(SnowRecordingSourceImpl {
+                source: RenderSource::Upgrade(Box::new(upgrade)),
+                active_tasks: Arc::new(AtomicUsize::new(0)),
+            }))
+        };
+    }
+    SnowRecordingResult::Ok
 }
 
 #[unsafe(no_mangle)]
@@ -285,6 +428,29 @@ pub unsafe extern "C" fn snow_recording_source_discard(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_recording_source_verify_original(
+    source: *const SnowRecordingSourceImpl,
+) -> SnowRecordingResult {
+    let Some(RenderSource::Upgrade(upgrade)) =
+        (unsafe { source.as_ref() }).map(|source| &source.source)
+    else {
+        set_last_error("source is not a full recording upgrade");
+        return SnowRecordingResult::InvalidArgument;
+    };
+    match upgrade.verify_original() {
+        Ok(()) => {
+            clear_last_error();
+            SnowRecordingResult::Ok
+        }
+        Err(error) => {
+            let result = direct_result_for_error(&error);
+            set_last_error(error);
+            result
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn snow_recording_source_destroy(source: *mut SnowRecordingSourceImpl) {
     if !source.is_null() {
         unsafe { drop(Box::from_raw(source)) };
@@ -357,6 +523,13 @@ pub unsafe extern "C" fn snow_recording_render_task_error(
     };
     let snapshot = task.task.snapshot();
     unsafe { copy_text(snapshot.error.as_deref().unwrap_or(""), buffer, capacity) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_recording_render_task_source_changed(
+    task: *const SnowRecordingRenderTaskImpl,
+) -> u8 {
+    unsafe { task.as_ref() }.is_some_and(|task| task.task.snapshot().source_changed) as u8
 }
 
 #[unsafe(no_mangle)]
@@ -437,6 +610,8 @@ mod tests {
                 struct_size: std::mem::size_of::<SnowRecordingDeferredOptions>() as u32,
                 overlay: 2,
                 progress_bar_rgba: 0x1677ffff,
+                progress_bar_size: 0,
+                export_preset: 0,
                 working_directory_utf8: ptr::null(),
             };
             let mut session = ptr::null_mut();
@@ -561,10 +736,13 @@ mod tests {
             struct_size: std::mem::size_of::<SnowRecordingDeferredOptions>() as u32,
             overlay: 1,
             progress_bar_rgba: 0x1677ff80,
+            progress_bar_size: 29,
+            export_preset: 5,
             working_directory_utf8: directory.as_ptr(),
         };
         let parsed = unsafe { parse_options(&raw) }.unwrap();
         drop(directory);
+        assert_eq!(parsed.export_preset, Some(VideoEncodingSpeed::Placebo));
         assert_eq!(
             parsed.working_directory,
             Some(PathBuf::from("working directory"))
@@ -572,9 +750,29 @@ mod tests {
         assert!(matches!(
             parsed.playback_overlay,
             PlaybackOverlay::ProgressBar {
-                rgba: [22, 119, 255, 128]
+                rgba: [22, 119, 255, 128],
+                height: 29
             }
         ));
+        let legacy = SnowRecordingDeferredOptions {
+            version: 1,
+            struct_size: std::mem::offset_of!(SnowRecordingDeferredOptions, progress_bar_size)
+                as u32,
+            working_directory_utf8: ptr::null(),
+            ..raw
+        };
+        assert!(matches!(
+            unsafe { parse_options(&legacy) }.unwrap().playback_overlay,
+            PlaybackOverlay::ProgressBar { height: 12, .. }
+        ));
+        for size in [2, 33] {
+            let invalid = SnowRecordingDeferredOptions {
+                progress_bar_size: size,
+                working_directory_utf8: ptr::null(),
+                ..raw
+            };
+            assert!(unsafe { parse_options(&invalid) }.is_err());
+        }
         let invalid = SnowRecordingDeferredOptions {
             overlay: 99,
             working_directory_utf8: ptr::null(),

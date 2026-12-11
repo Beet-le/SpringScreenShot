@@ -16,6 +16,7 @@
 #include <QColor>
 #include <QPoint>
 #include <QByteArray>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QMap>
@@ -46,8 +47,19 @@ class ExtendedFeaturesSettings final {
 };
 #endif
 
+#if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+struct TranslationPageSettings {
+    inline static const QString textFontSizeKey =
+        QStringLiteral("interface/translation_text_font_size");
+    static constexpr int minimumTextFontSize = 12;
+    static constexpr int maximumTextFontSize = 48;
+};
+#endif
+
 class TextRecognitionSettings final {
   public:
+    [[nodiscard]] QString modelType() const;
+    bool setModelType(const QString& value) const;
     [[nodiscard]] bool saveRecognitionResultAsImage() const;
     bool setSaveRecognitionResultAsImage(bool enabled) const;
     [[nodiscard]] bool showOriginalImagePreview() const;
@@ -114,6 +126,8 @@ class ApiConfigurationSettings final {
 };
 #endif
 
+enum class HistoryViewMode { List, Grid };
+
 class InterfaceSettings final {
   public:
     [[nodiscard]] QColor themePrimaryColor() const;
@@ -152,6 +166,10 @@ class InterfaceSettings final {
     bool setScreenshotHistoryPageSize(int pageSize) const;
     [[nodiscard]] int pinnedWindowManagementPageSize() const;
     bool setPinnedWindowManagementPageSize(int pageSize) const;
+    [[nodiscard]] HistoryViewMode screenshotHistoryViewMode() const;
+    bool setScreenshotHistoryViewMode(HistoryViewMode mode) const;
+    [[nodiscard]] HistoryViewMode pinnedWindowManagementViewMode() const;
+    bool setPinnedWindowManagementViewMode(HistoryViewMode mode) const;
 };
 
 class WindowMemorySettings final {
@@ -207,6 +225,8 @@ class ShortcutSettings final {
     bool setOpenCaptureHistory(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList switchWindowGroup() const;
     bool setSwitchWindowGroup(const shortcuts::ShortcutBindingList& bindings) const;
+    [[nodiscard]] shortcuts::ShortcutBindingList radialMenu() const;
+    bool setRadialMenu(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList globalCanvas() const;
     bool setGlobalCanvas(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList stitchSelectedImages() const;
@@ -256,10 +276,22 @@ class GlobalShortcutSettings final {
     bool setFullscreenDisableScope(const QStringList& scope) const;
 };
 
+class SilentExecutionSettings final {
+  public:
+    [[nodiscard]] QStringList scenarios() const;
+    bool setScenarios(const QStringList& values) const;
+    [[nodiscard]] QStringList excludedActions() const;
+    bool setExcludedActions(const QStringList& values) const;
+    [[nodiscard]] bool minimalMode() const;
+    bool setMinimalMode(bool enabled) const;
+};
+
 class ScreenshotSettings final {
   public:
     [[nodiscard]] QStringList shutterSoundTargets() const;
     bool setShutterSoundTargets(const QStringList& targets) const;
+    [[nodiscard]] bool playShutterSoundOnExport() const;
+    bool setPlayShutterSoundOnExport(bool enabled) const;
 #if SNOW_SHOT_ENABLE_QR_RECOGNITION
     [[nodiscard]] bool autoRecognizeQrCode() const;
     bool setAutoRecognizeQrCode(bool enabled) const;
@@ -272,6 +304,8 @@ class ScreenshotSettings final {
     bool setScrollingAutoScrollIntervalMs(int milliseconds) const;
     [[nodiscard]] bool captureUiInScrollingScreenshot() const;
     bool setCaptureUiInScrollingScreenshot(bool enabled) const;
+    [[nodiscard]] bool scrollingInterfacePromptAcknowledged() const;
+    [[nodiscard]] bool acknowledgeScrollingInterfacePrompt() const;
     [[nodiscard]] bool restoreOriginalScreenColors() const;
     bool setRestoreOriginalScreenColors(bool enabled) const;
     [[nodiscard]] QString apiMode() const;
@@ -355,6 +389,9 @@ class DrawingSettings final {
 [[nodiscard]] bool setLocalShortcutValuesAtomic(const QMap<QString, QJsonValue>& values);
 [[nodiscard]] bool setLocalShortcutValuesAtomic(const QMap<QString, QJsonValue>& values,
                                                 ConfigurationWriteOrigin origin);
+[[nodiscard]] QString localShortcutConflictKey(const QMap<QString, QJsonValue>& current,
+                                               const QString& key,
+                                               const shortcuts::ShortcutBinding& binding);
 [[nodiscard]] bool localShortcutChangesValid(const QMap<QString, QJsonValue>& current,
                                              const QMap<QString, QJsonValue>& changes,
                                              bool validateUnchanged = false);
@@ -408,8 +445,6 @@ class ScreenshotShortcutSettings final {
 class DrawingShortcutSettings final {
   public:
     [[nodiscard]] static bool isReservedShortcut(const shortcuts::ShortcutBinding& shortcut);
-    [[nodiscard]] static bool isReservedShortcutAllowed(const QString& toolId,
-                                                        const shortcuts::ShortcutBinding& shortcut);
 
     [[nodiscard]] shortcuts::ShortcutBindingList select() const;
     bool setSelect(const shortcuts::ShortcutBindingList& bindings) const;
@@ -535,6 +570,8 @@ class ScreenshotUiSettings final {
     bool setCursorGuideLineColor(const QColor& color) const;
     [[nodiscard]] QColor selectionCenterGuideLineColor() const;
     bool setSelectionCenterGuideLineColor(const QColor& color) const;
+    [[nodiscard]] QColor selectionGridGuideLineColor() const;
+    bool setSelectionGridGuideLineColor(const QColor& color) const;
     [[nodiscard]] QColor monitorCenterGuideLineColor() const;
     bool setMonitorCenterGuideLineColor(const QColor& color) const;
     [[nodiscard]] QColor colorPickerCenterGuideLineColor() const;
@@ -559,6 +596,8 @@ class RecordingSettings final {
     bool setScreenRecordingClarity(const QString& clarity) const;
     [[nodiscard]] int frameRate() const;
     bool setFrameRate(int frameRate) const;
+    [[nodiscard]] int mouseEffectsFrameRate() const;
+    bool setMouseEffectsFrameRate(int frameRate) const;
     [[nodiscard]] QString animatedImageClarity() const;
     bool setAnimatedImageClarity(const QString& clarity) const;
     [[nodiscard]] int animatedImageFrameRate() const;
@@ -569,10 +608,14 @@ class RecordingSettings final {
     bool setLoopAnimatedImages(bool enabled) const;
     [[nodiscard]] QString outputFormat() const;
     bool setOutputFormat(const QString& format) const;
+    [[nodiscard]] QString lastTrimExportFormat() const;
+    bool setLastTrimExportFormat(const QString& format) const;
     [[nodiscard]] bool postProcessingEnabled() const;
     bool setPostProcessingEnabled(bool enabled) const;
     [[nodiscard]] QString postProcessingEffect() const;
     bool setPostProcessingEffect(const QString& effect) const;
+    [[nodiscard]] int progressBarSize() const;
+    bool setProgressBarSize(int size) const;
     [[nodiscard]] QColor progressBarColor() const;
     bool setProgressBarColor(const QColor& color) const;
     [[nodiscard]] int mouseTrailDurationMs() const;
@@ -593,6 +636,8 @@ class RecordingSettings final {
     bool setFollowMouseSmoothMovement(bool enabled) const;
     [[nodiscard]] bool followMouseReduceJitter() const;
     bool setFollowMouseReduceJitter(bool enabled) const;
+    [[nodiscard]] bool followMouseOptimizeFullScreen() const;
+    bool setFollowMouseOptimizeFullScreen(bool enabled) const;
     [[nodiscard]] bool webcamEnabled() const;
     bool setWebcamEnabled(bool enabled) const;
     [[nodiscard]] int webcamSize() const;
@@ -628,10 +673,14 @@ class RecordingSettings final {
     bool setShowCursor(bool show) const;
     [[nodiscard]] QString encoder() const;
     bool setEncoder(const QString& encoder) const;
+    [[nodiscard]] QString audioQuality() const;
+    bool setAudioQuality(const QString& quality) const;
     [[nodiscard]] int videoQuality() const;
     bool setVideoQuality(int quality) const;
     [[nodiscard]] QString encodingPreset() const;
     bool setEncodingPreset(const QString& preset) const;
+    [[nodiscard]] QString exportEncodingPreset() const;
+    bool setExportEncodingPreset(const QString& preset) const;
     [[nodiscard]] bool captureToolbarInRecording() const;
     bool setCaptureToolbarInRecording(bool capture) const;
     [[nodiscard]] bool autoHideToolbar() const;
@@ -705,8 +754,12 @@ struct DrawTemplate {
 
 class DrawTemplateSettings final {
   public:
+    [[nodiscard]] QJsonArray encodedTemplates() const;
+    [[nodiscard]] static QByteArray decodePayload(const QJsonObject& record);
     [[nodiscard]] QVector<DrawTemplate> templates() const;
     bool setTemplates(const QVector<DrawTemplate>& templates) const;
+    bool appendTemplate(const DrawTemplate& drawTemplate) const;
+    bool removeTemplate(qsizetype index, const QJsonObject& expected) const;
 };
 
 class PinToScreenSettings final {
@@ -722,8 +775,13 @@ class PinToScreenSettings final {
     bool setTextColor(const QColor& value) const;
     [[nodiscard]] QColor textBackgroundColor() const;
     bool setTextBackgroundColor(const QColor& value) const;
+    [[nodiscard]] QString imageScalingEffect() const;
+    bool setImageScalingEffect(const QString& value) const;
+    [[nodiscard]] Qt::TransformationMode imageUpscalingMode() const;
     [[nodiscard]] bool showBorderByDefault() const;
     bool setShowBorderByDefault(bool enabled) const;
+    [[nodiscard]] int borderWidth() const;
+    bool setBorderWidth(int value) const;
     [[nodiscard]] bool showShadowByDefault() const;
     bool setShowShadowByDefault(bool enabled) const;
     [[nodiscard]] bool showWindowButtons() const;
@@ -768,6 +826,8 @@ class PinToScreenSettings final {
     bool setAutomaticTextRecognition(bool enabled) const;
     [[nodiscard]] bool autoResizeWindow() const;
     bool setAutoResizeWindow(bool enabled) const;
+    [[nodiscard]] QStringList ignoredExportImageProcessing() const;
+    bool setIgnoredExportImageProcessing(const QStringList& options) const;
 };
 
 class TraySettings final {
@@ -794,8 +854,6 @@ class TraySettings final {
 
 class SystemSettings final {
   public:
-    [[nodiscard]] bool annotationModeWhenOpeningForEditing() const;
-    [[nodiscard]] bool setAnnotationModeWhenOpeningForEditing(bool enabled) const;
     [[nodiscard]] bool autoStartAtBoot() const;
     [[nodiscard]] bool launchAsAdministrator() const;
     [[nodiscard]] bool setLaunchAsAdministrator(bool enabled) const;

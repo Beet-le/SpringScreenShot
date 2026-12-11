@@ -1121,6 +1121,7 @@ fn run_sample(
     };
     let config = DirectRecordingConfig {
         follow_mouse: options.follow_mouse.is_some(),
+        follow_mouse_optimize_full_screen: false,
         follow_mouse_options: options.follow_mouse_options,
         keyboard_filter: Default::default(),
         webcam: options
@@ -1152,6 +1153,7 @@ fn run_sample(
             })
             .transpose()?,
         audio_mode: Default::default(),
+        audio_bitrate_kbps: 160,
         system_audio_gain_db: 0,
         microphone_gain_db: 0,
         mouse_highlight_radius: snow_recording_model::render::DEFAULT_MOUSE_HIGHLIGHT_RADIUS,
@@ -1168,6 +1170,7 @@ fn run_sample(
         format: ExportFormat::Mp4,
         capture_fps: options.fps,
         output_fps: options.fps,
+        mouse_effects_fps: 60,
         maximum_width,
         maximum_height,
         codec: options.codec,

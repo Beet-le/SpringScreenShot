@@ -23,8 +23,8 @@
     <context>
         <name>ScreenshotAutoFilterController</name>
         <message>
-            <source>Region identification failed. Try auto filter again</source>
-            <translation>Region identification failed. Try auto filter again</translation>
+            <source>Region identification failed. Try auto mosaic again</source>
+            <translation>Region identification failed. Try auto mosaic again</translation>
         </message>
     </context>
     <context>
@@ -38,12 +38,12 @@
             <translation>Cancel</translation>
         </message>
         <message>
-            <source>Could not insert the annotation template</source>
-            <translation>Could not insert the annotation template</translation>
+            <source>Capture UI during scrolling screenshots</source>
+            <translation>Capture UI during scrolling screenshots</translation>
         </message>
         <message>
-            <source>Could not open the selected file: %1</source>
-            <translation>Could not open the selected file: %1</translation>
+            <source>Could not insert the annotation template</source>
+            <translation>Could not insert the annotation template</translation>
         </message>
         <message>
             <source>Could not read the selected files from Finder. Please try again</source>
@@ -70,6 +70,18 @@
             <translation>Finder took too long to return the selected files. Please try again</translation>
         </message>
         <message>
+            <source>Hide interface</source>
+            <translation>Hide interface</translation>
+        </message>
+        <message>
+            <source>Image too large. Processing stopped</source>
+            <translation>Image too large. Processing stopped</translation>
+        </message>
+        <message>
+            <source>I’m using Remote Desktop</source>
+            <translation>I’m using Remote Desktop</translation>
+        </message>
+        <message>
             <source>Live window display could not be initialized</source>
             <translation>Live window display could not be initialized</translation>
         </message>
@@ -94,6 +106,18 @@
             <translation>Save screenshot</translation>
         </message>
         <message>
+            <source>Screenshot copied to clipboard</source>
+            <translation>Screenshot copied to clipboard</translation>
+        </message>
+        <message>
+            <source>Screenshot pinned to screen</source>
+            <translation>Screenshot pinned to screen</translation>
+        </message>
+        <message>
+            <source>Screenshot saved</source>
+            <translation>Screenshot saved</translation>
+        </message>
+        <message>
             <source>Scrolling capture stopped because the display configuration changed. Select the region again</source>
             <translation>Scrolling capture stopped because the display configuration changed. Select the region again</translation>
         </message>
@@ -104,6 +128,10 @@
         <message>
             <source>Smart selection is using window mode. Enable Accessibility access in screenshot settings to select window elements</source>
             <translation>Smart selection is using window mode. Enable Accessibility access in screenshot settings to select window elements</translation>
+        </message>
+        <message>
+            <source>Text copied to clipboard</source>
+            <translation>Text copied to clipboard</translation>
         </message>
         <message>
             <source>The clipboard content could not be pinned</source>
@@ -130,12 +158,24 @@
             <translation>The clipboard pin queue is full</translation>
         </message>
         <message>
+            <source>The current selection may capture the screenshot toolbar or the scrolling screenshot thumbnail preview. Exclude these elements from the scrolling screenshot? If you’re using Remote Desktop, excluding them may make them disappear from your view and prevent you from using them.</source>
+            <translation>The current selection may capture the screenshot toolbar or the scrolling screenshot thumbnail preview. Exclude these elements from the scrolling screenshot? If you’re using Remote Desktop, excluding them may make them disappear from your view and prevent you from using them.</translation>
+        </message>
+        <message>
+            <source>The display configuration changed during capture</source>
+            <translation>The display configuration changed during capture</translation>
+        </message>
+        <message>
             <source>The dropped content could not be opened</source>
             <translation>The dropped content could not be opened</translation>
         </message>
         <message>
             <source>The dropped content could not be queued</source>
             <translation>The dropped content could not be queued</translation>
+        </message>
+        <message>
+            <source>The pin window could not be opened</source>
+            <translation>The pin window could not be opened</translation>
         </message>
         <message>
             <source>The pinned window could not be restored</source>
@@ -150,12 +190,24 @@
             <translation>The recognition result could not be saved: %1</translation>
         </message>
         <message>
+            <source>The screen could not be captured</source>
+            <translation>The screen could not be captured</translation>
+        </message>
+        <message>
             <source>The screenshot clipboard operation could not be started</source>
             <translation>The screenshot clipboard operation could not be started</translation>
         </message>
         <message>
+            <source>The screenshot could not be copied to the clipboard</source>
+            <translation>The screenshot could not be copied to the clipboard</translation>
+        </message>
+        <message>
             <source>The screenshot could not be copied: %1</source>
             <translation>The screenshot could not be copied: %1</translation>
+        </message>
+        <message>
+            <source>The screenshot could not be opened in Image editing</source>
+            <translation>The screenshot could not be opened in Image editing</translation>
         </message>
         <message>
             <source>The screenshot could not be pinned</source>
@@ -164,6 +216,10 @@
         <message>
             <source>The screenshot could not be prepared for saving</source>
             <translation>The screenshot could not be prepared for saving</translation>
+        </message>
+        <message>
+            <source>The screenshot could not be saved</source>
+            <translation>The screenshot could not be saved</translation>
         </message>
         <message>
             <source>The screenshot could not be saved: %1</source>
@@ -182,12 +238,16 @@
             <translation>The scrolling screenshot could not be prepared</translation>
         </message>
         <message>
+            <source>The selected screenshot could not be pinned</source>
+            <translation>The selected screenshot could not be pinned</translation>
+        </message>
+        <message>
             <source>This screenshot cannot be pinned</source>
             <translation>This screenshot cannot be pinned</translation>
         </message>
         <message>
-            <source>Uploaded to cloud. Link copied to clipboard</source>
-            <translation>Uploaded to cloud. Link copied to clipboard</translation>
+            <source>Unable to save scrolling screenshot settings</source>
+            <translation>Unable to save scrolling screenshot settings</translation>
         </message>
         <message>
             <source>Uploading to cloud... %1%</source>
@@ -524,6 +584,10 @@
         <message>
             <source>Draw straight line</source>
             <translation>Draw straight line</translation>
+        </message>
+        <message>
+            <source>Endpoint snapping</source>
+            <translation>Endpoint snapping</translation>
         </message>
         <message>
             <source>Fixed-angle rotation</source>

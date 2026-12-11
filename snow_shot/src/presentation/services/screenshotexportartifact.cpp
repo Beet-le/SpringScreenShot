@@ -6,7 +6,6 @@
 
 #include "snowimageqtcodec.h"
 #include "screenshotexportmemory_p.h"
-#include "snow_shot/presentation/screenshotexportcache.h"
 #include "snow_shot/storage/settingsadapters.h"
 #include "snow_shot/storage/clipboardfilecache.h"
 #include "snow_shot/diagnostics/diagnostics.h"
@@ -179,8 +178,7 @@ std::optional<ScreenshotImageRowSource> cachedScaledOutputRows(const ScreenshotI
     return result;
 }
 
-ScreenshotImageRowSource scaledOutputRows(ScreenshotImageRowSource rows, qreal scale) {
-    const QSize size = screenshotHiDpiImageSize(rows.size, scale);
+ScreenshotImageRowSource scaledOutputRows(ScreenshotImageRowSource rows, QSize size) {
     if (!rows.isValid() || size.isEmpty())
         return {};
     if (size == rows.size)
@@ -241,7 +239,8 @@ QImage scaledOutputImage(QImage image, qreal scale,
 void ScreenshotExportSource::prepareOutputScale() {
     if (m_outputScale == 1.0)
         return;
-    if (!std::isfinite(m_outputScale) || m_outputScale <= 0.0 || m_outputScale > 1.0) {
+    if (!std::isfinite(m_outputScale) || m_outputScale <= 0.0 ||
+        (m_outputScale > 1.0 && !m_rowSourceLoader)) {
         m_imageLoader = {};
         m_imageProducer = {};
         m_rowSourceFactory = {};
@@ -251,6 +250,8 @@ void ScreenshotExportSource::prepareOutputScale() {
     const qreal scale = m_outputScale;
     if (!m_encodingCacheKey.isEmpty())
         m_encodingCacheKey += QByteArrayLiteral("/scale/") + QByteArray::number(scale, 'g', 17);
+    if (m_rowSourceLoader)
+        return;
     auto prepare = std::move(m_loadedImagePreparation);
     m_loadedImagePreparation = [prepare, scale](QImage image,
                                                 const ScreenshotExportCancellation& cancellation) {
@@ -303,15 +304,20 @@ ScreenshotExportSource::fromArtifact(std::shared_ptr<ScreenshotExportArtifact> a
     return source;
 }
 
+ScreenshotExportSource ScreenshotExportSource::fromRowSourceLoader(RowSourceLoader loader,
+                                                                   qint64 maximumImagePixels) {
+    ScreenshotExportSource source;
+    source.m_rowSourceLoader = std::move(loader);
+    source.m_maximumImagePixels = maximumImagePixels;
+    return source;
+}
+
 ScreenshotExportSource
 ScreenshotExportSource::fromImageLoader(ImageLoader loader,
                                         std::optional<ScreenshotClipboardPlacement> placement,
                                         std::optional<ScreenshotClipboardAppearance> appearance) {
-    ScreenshotExportSource source;
-    source.m_imageLoader = std::move(loader);
-    source.m_clipboardPlacement = std::move(placement);
-    source.m_clipboardAppearance = std::move(appearance);
-    return source;
+    return fromDeferredImage(std::move(loader), {}, {}, std::move(placement),
+                             std::move(appearance));
 }
 
 ScreenshotExportSource
@@ -319,7 +325,28 @@ ScreenshotExportSource::fromDeferredImage(ImageLoader loader, ImagePreparation p
                                           std::function<qint64(QSize)> workingBytes,
                                           std::optional<ScreenshotClipboardPlacement> placement,
                                           std::optional<ScreenshotClipboardAppearance> appearance) {
-    auto source = fromImageLoader(std::move(loader), std::move(placement), std::move(appearance));
+    ImageResultLoader loadResult;
+    if (loader) {
+        loadResult = [loader = std::move(loader)](QObject* receiver, auto complete) {
+            return loader(receiver, [complete = std::move(complete)](QImage image) {
+                complete({std::move(image), {}});
+            });
+        };
+    }
+    return fromDeferredImageResult(std::move(loadResult), std::move(preparation),
+                                   std::move(workingBytes), std::move(placement),
+                                   std::move(appearance));
+}
+
+ScreenshotExportSource ScreenshotExportSource::fromDeferredImageResult(
+    ImageResultLoader loader, ImagePreparation preparation,
+    std::function<qint64(QSize)> workingBytes,
+    std::optional<ScreenshotClipboardPlacement> placement,
+    std::optional<ScreenshotClipboardAppearance> appearance) {
+    ScreenshotExportSource source;
+    source.m_imageLoader = std::move(loader);
+    source.m_clipboardPlacement = std::move(placement);
+    source.m_clipboardAppearance = std::move(appearance);
     source.m_loadedImagePreparation = std::move(preparation);
     source.m_loadedImageWorkingBytes = std::move(workingBytes);
     return source;
@@ -553,43 +580,16 @@ struct ScreenshotExportArtifact::Impl final {
     std::vector<ScreenshotExportJobHandle> outputJobs;
 };
 
-// Indexes hold weak references only: retained output owns no source raster or command state.
+// Only the participating commands keep a broker alive while its encoding is in flight.
 struct ScreenshotExportArtifact::SharedEncodings final {
-    using Key = std::tuple<QByteArray, ScreenshotImageFileFormat, int, int>;
-    std::map<Key, std::weak_ptr<FileSource>> completed;
     std::map<QByteArray, std::weak_ptr<ScreenshotExportArtifact>> pending;
-
-    std::shared_ptr<FileSource> find(const Key& key) {
-        std::erase_if(completed, [](const auto& entry) { return entry.second.expired(); });
-        const auto found = completed.find(key);
-        if (found == completed.end())
-            return {};
-        auto value = found->second.lock();
-        ScreenshotExportCache::encodedBytes().touch(value.get());
-        ScreenshotExportCache::encodedFiles().touch(value.get());
-        return value;
-    }
-    void retain(Key key, const std::shared_ptr<FileSource>& value) {
-        if (const auto previous = find(key)) {
-            ScreenshotExportCache::encodedBytes().remove(previous.get());
-            ScreenshotExportCache::encodedFiles().remove(previous.get());
-        }
-        const qint64 memory =
-            value->png.isValid() ? value->png.bytes().size() : value->bytes.size();
-        if (memory > 0)
-            ScreenshotExportCache::encodedBytes().retain(value, memory);
-        else if (value->byteCount > 0)
-            ScreenshotExportCache::encodedFiles().retain(value, value->byteCount);
-        completed[std::move(key)] = value;
-        std::erase_if(completed, [](const auto& entry) { return entry.second.expired(); });
-    }
 };
 
 ScreenshotExportArtifact::SharedEncodings& ScreenshotExportArtifact::sharedEncodings() {
     Q_ASSERT(!QCoreApplication::instance() ||
              QThread::currentThread() == QCoreApplication::instance()->thread());
-    static SharedEncodings cache;
-    return cache;
+    static SharedEncodings encodings;
+    return encodings;
 }
 
 std::shared_ptr<ScreenshotExportArtifact>
@@ -827,7 +827,10 @@ void ScreenshotExportArtifact::startRowSource() {
 
 void ScreenshotExportArtifact::prepareScaledRowSource(ScreenshotImageRowSource source) {
     const qreal scale = m_impl->source.m_outputScale;
-    const QSize size = screenshotHiDpiImageSize(source.size, scale);
+    QSize size = screenshotHiDpiImageSize(source.size, scale);
+    if (scale > 1.0 && source.size.width() * scale <= std::numeric_limits<int>::max() &&
+        source.size.height() * scale <= std::numeric_limits<int>::max())
+        size = source.size * scale;
     if (source.size == size) {
         completeRowSource(std::move(source), {});
         return;
@@ -839,20 +842,22 @@ void ScreenshotExportArtifact::prepareScaledRowSource(ScreenshotImageRowSource s
         !screenshot_pinned_render::addBytes(workingBytes, resize->retainedBytes) ||
         !screenshot_pinned_render::addBytes(workingBytes, resize->scratchBytes) ||
         (*raster <= kMaximumScaledOutputCacheBytes &&
-         !screenshot_pinned_render::addBytes(workingBytes, *raster)))
-        workingBytes = std::numeric_limits<qint64>::max();
+         !screenshot_pinned_render::addBytes(workingBytes, *raster))) {
+        completeRowSource({}, QCoreApplication::translate("ScreenshotExportArtifact",
+                                                          "Image source unavailable"));
+        return;
+    }
     // Factory dimensions are only known after acquisition. Admit the complete bounded resize
     // working set before allocating pixels, including sources without a private reservation hook.
     auto rows = std::make_shared<ScreenshotImageRowSource>();
     const QPointer<ScreenshotExportArtifact> guarded(this);
     auto job = ScreenshotExportCoordinator::shared().submit(
         this, ScreenshotExportCoordinator::Priority::Foreground,
-        [source = std::move(source), rows,
-         scale](const ScreenshotExportCancellation& cancellation) {
+        [source = std::move(source), rows, size](const ScreenshotExportCancellation& cancellation) {
             *rows = scaledOutputRows(
                 withCancellation(source,
                                  [cancellation] { return cancellation.isCancellationRequested(); }),
-                scale);
+                size);
             return rows->isValid() ? ScreenshotExportTaskResult{}
                                    : ScreenshotExportTaskResult::failure(
                                          cancellation.isCancellationRequested()
@@ -961,6 +966,14 @@ void ScreenshotExportArtifact::startImage() {
                     guarded->completeImage({{}, std::move(error)});
                     return;
                 }
+                const auto limit = guarded->m_impl->source.m_maximumImagePixels;
+                if (limit && qint64(rows.size.width()) * rows.size.height() > *limit) {
+                    guarded->completeImage({{},
+                                            QCoreApplication::translate(
+                                                "ScreenshotSaveAsFileDialog",
+                                                "The image dimensions exceed the export limit")});
+                    return;
+                }
                 if (!rows.backingImage.isNull()) {
                     guarded->completeImage({std::move(rows.backingImage), {}});
                     return;
@@ -1019,14 +1032,15 @@ void ScreenshotExportArtifact::startImage() {
         return;
     }
     if (m_impl->source.m_imageLoader) {
-        const bool scheduled = m_impl->source.m_imageLoader(this, [guarded](QImage image) mutable {
-            if (guarded && !guarded->isCancelled()) {
-                if (guarded->m_impl->source.m_loadedImagePreparation && !image.isNull())
-                    guarded->prepareLoadedImage(std::move(image));
-                else
-                    guarded->completeImage({std::move(image), {}});
-            }
-        });
+        const bool scheduled =
+            m_impl->source.m_imageLoader(this, [guarded](ScreenshotExportImageResult result) {
+                if (guarded && !guarded->isCancelled()) {
+                    if (guarded->m_impl->source.m_loadedImagePreparation && result.succeeded())
+                        guarded->prepareLoadedImage(std::move(result.image));
+                    else
+                        guarded->completeImage(std::move(result));
+                }
+            });
         if (!scheduled) {
             completeImage(
                 {{}, QStringLiteral("The screenshot image request could not be started")});
@@ -1187,16 +1201,6 @@ bool ScreenshotExportArtifact::requestPng(QObject* receiver, ScreenshotCompressi
     }
     const auto cancelled = m_impl->cancelled;
     const int compressionLevel = pngCompression(compression);
-    if (!m_impl->source.m_encodingCacheKey.isEmpty()) {
-        if (const auto shared =
-                sharedEncodings().find({m_impl->source.m_encodingCacheKey,
-                                        ScreenshotImageFileFormat::Png, 100, compressionLevel});
-            shared && shared->png.isValid()) {
-            dispatchResult(cancelled, receiver, std::move(callback),
-                           ScreenshotExportEncodingResult{shared->png, {}});
-            return true;
-        }
-    }
     ScreenshotExportEncodingResult ready;
     bool dispatchReady = false;
     bool start = false;
@@ -1279,18 +1283,9 @@ void ScreenshotExportArtifact::startPngFromRows(int compressionLevel,
                   ScreenshotCompressionLevel::High})
                 if (pngCompression(candidate) == compressionLevel)
                     compression = candidate;
-            const auto sharedKey = m_impl->source.m_encodingCacheKey;
             const bool accepted = broker->requestPng(
                 broker.get(), compression,
-                [broker, guarded, sharedKey,
-                 compressionLevel](ScreenshotExportEncodingResult result) mutable {
-                    if (result.succeeded()) {
-                        auto cached = std::make_shared<FileSource>();
-                        cached->png = result.image;
-                        sharedEncodings().retain(
-                            {sharedKey, ScreenshotImageFileFormat::Png, 100, compressionLevel},
-                            cached);
-                    }
+                [broker, guarded, compressionLevel](ScreenshotExportEncodingResult result) {
                     if (guarded && !guarded->isCancelled())
                         guarded->completePng(compressionLevel, std::move(result));
                 });
@@ -1390,13 +1385,6 @@ void ScreenshotExportArtifact::completePng(int compressionLevel,
                                            ScreenshotExportEncodingResult result,
                                            std::shared_ptr<ScreenshotClipboardPayload> clipboard) {
     assertOwnerThread();
-    if (result.succeeded() && !m_impl->source.m_encodingCacheKey.isEmpty()) {
-        auto cached = std::make_shared<FileSource>();
-        cached->png = result.image;
-        sharedEncodings().retain({m_impl->source.m_encodingCacheKey, ScreenshotImageFileFormat::Png,
-                                  100, compressionLevel},
-                                 cached);
-    }
     std::vector<Impl::EncodingSubscriber> subscribers;
     std::vector<Impl::ClipboardSubscriber> clipboardSubscribers;
     const QPointer<ScreenshotExportArtifact> guarded(this);
@@ -1560,12 +1548,9 @@ bool ScreenshotExportArtifact::requestClipboard(QObject* receiver, ClipboardCall
     bool sharedCanonical = false;
     if (!m_impl->source.m_encodingCacheKey.isEmpty()) {
         const auto& key = m_impl->source.m_encodingCacheKey;
-        const auto prepared =
-            sharedEncodings().find({key, ScreenshotImageFileFormat::Png, 100, level});
-        sharedCanonical = prepared && prepared->png.isValid();
-        const auto pending = sharedEncodings().pending.find(key);
-        sharedCanonical = sharedCanonical || (pending != sharedEncodings().pending.end() &&
-                                              !pending->second.expired());
+        const auto& pending = sharedEncodings().pending;
+        const auto active = pending.find(key);
+        sharedCanonical = active != pending.end() && !active->second.expired();
     }
     bool fused = false;
     bool start = false;
@@ -1732,6 +1717,52 @@ bool ScreenshotExportArtifact::requestQuickSave(QObject* receiver,
         retainFile);
 }
 
+bool ScreenshotExportArtifact::requestPreparedFileWriter(QObject* receiver,
+                                                         ScreenshotImageFileFormat format,
+                                                         ScreenshotImageEncodingOptions encoding,
+                                                         ScreenshotPdfOptions pdf,
+                                                         FileWriterCallback callback) {
+    assertOwnerThread();
+    if (!receiver || !callback || isCancelled())
+        return false;
+    return requestFileSource(
+        format, encoding,
+        [target = QPointer(receiver), format, encoding, pdf, callback = std::move(callback)](
+            std::shared_ptr<FileSource> source, QString error) mutable {
+            if (!target)
+                return;
+            if (!source || !error.isEmpty()) {
+                callback({}, std::move(error));
+                return;
+            }
+            PreparedFileWriter writer;
+            writer.workingBytes = source->rows.isValid()
+                                      ? screenshot_export_memory::encodingWorkingBytes(
+                                            source->rows.size, format, encoding, 0)
+                                      : qint64{1024 * 1024};
+            writer.write = [source = std::move(source), format, encoding,
+                            pdf](const QString& path, const std::function<bool()>& cancelled,
+                                 bool retainFile) {
+                if (source->png.isValid())
+                    return ScreenshotImageFileService::write(source->png, path, cancelled,
+                                                             retainFile);
+                if (!source->bytes.isEmpty())
+                    return ScreenshotImageFileService::writeEncodedBytes(
+                        source->bytes, path, format, cancelled, retainFile);
+                if (source->rows.isValid())
+                    return ScreenshotImageFileService::write(
+                        withCancellation(source->rows, cancelled), path, format, pdf, encoding,
+                        retainFile);
+                if (source->pdf)
+                    return ScreenshotImageFileService::writePdf(*source->pdf, path, pdf, cancelled,
+                                                                retainFile);
+                return ScreenshotImageFileService::writeEncodedFile(source->path, path, format,
+                                                                    cancelled, retainFile);
+            };
+            callback(std::move(writer), {});
+        });
+}
+
 bool ScreenshotExportArtifact::requestSaveToPath(QObject* receiver, QString path,
                                                  ScreenshotImageFileFormat format,
                                                  ScreenshotImageEncodingOptions encoding,
@@ -1744,12 +1775,12 @@ bool ScreenshotExportArtifact::requestSaveToPath(QObject* receiver, QString path
     const QPointer<ScreenshotExportArtifact> guarded(this);
     const auto deliveryCancelled = m_impl->cancelled;
     const QPointer<QObject> target(receiver);
-    auto schedule = [guarded, deliveryCancelled, target, path = std::move(path), format, pdf,
-                     keepAlive, retainFile, callback = std::move(callback)](
-                        std::shared_ptr<FileSource> source, QString error) mutable {
+    auto schedule = [guarded, deliveryCancelled, target, path = std::move(path), keepAlive,
+                     retainFile, callback = std::move(callback)](PreparedFileWriter writer,
+                                                                 QString error) mutable {
         if (guarded.isNull() || guarded->isCancelled() || target.isNull())
             return;
-        if (!error.isEmpty()) {
+        if (!writer.write) {
             dispatchResult(deliveryCancelled, target, std::move(callback),
                            ScreenshotExportTaskResult::failure(ScreenshotExportFailureStage::File,
                                                                std::move(error)));
@@ -1757,37 +1788,19 @@ bool ScreenshotExportArtifact::requestSaveToPath(QObject* receiver, QString path
         }
         auto completion =
             std::make_shared<ScreenshotExportCoordinator::Completion>(std::move(callback));
+        const auto workingBytes = writer.workingBytes;
         const ScreenshotExportJobHandle job = ScreenshotExportCoordinator::shared().submit(
             target, ScreenshotExportCoordinator::Priority::Foreground,
-            [path, format, pdf, keepAlive, retainFile,
-             source = std::move(source)](const ScreenshotExportCancellation& cancellation) mutable {
+            [path, keepAlive, retainFile, write = std::move(writer.write)](
+                const ScreenshotExportCancellation& cancellation) mutable {
                 if (cancellation.isCancellationRequested()) {
                     return ScreenshotExportTaskResult::failure(
                         ScreenshotExportFailureStage::Cancelled,
                         QStringLiteral("The screenshot save was cancelled"));
                 }
                 Q_UNUSED(keepAlive);
-                ScreenshotImageFileSaveResult saved;
-                const auto cancelled = [&cancellation] {
-                    return cancellation.isCancellationRequested();
-                };
-                if (source->png.isValid()) {
-                    saved =
-                        ScreenshotImageFileService::write(source->png, path, cancelled, retainFile);
-                } else if (!source->bytes.isEmpty()) {
-                    saved = ScreenshotImageFileService::writeEncodedBytes(
-                        source->bytes, path, format, cancelled, retainFile);
-                } else if (source->rows.isValid()) {
-                    auto rows = withCancellation(source->rows, cancelled);
-                    saved =
-                        ScreenshotImageFileService::write(rows, path, format, pdf, {}, retainFile);
-                } else if (source->pdf) {
-                    saved = ScreenshotImageFileService::writePdf(*source->pdf, path, pdf, cancelled,
-                                                                 retainFile);
-                } else {
-                    saved = ScreenshotImageFileService::writeEncodedFile(source->path, path, format,
-                                                                         cancelled, retainFile);
-                }
+                auto saved =
+                    write(path, [&] { return cancellation.isCancellationRequested(); }, retainFile);
                 if (!saved.succeeded()) {
                     return ScreenshotExportTaskResult::failure(
                         cancellation.isCancellationRequested()
@@ -1805,7 +1818,8 @@ bool ScreenshotExportArtifact::requestSaveToPath(QObject* receiver, QString path
             [deliveryCancelled, target, completion](ScreenshotExportTaskResult result) mutable {
                 dispatchResult(deliveryCancelled, target, std::move(*completion),
                                std::move(result));
-            });
+            },
+            workingBytes);
         if (!job.isValid()) {
             dispatchResult(deliveryCancelled, target, std::move(*completion),
                            ScreenshotExportTaskResult::failure(
@@ -1825,7 +1839,7 @@ bool ScreenshotExportArtifact::requestSaveToPath(QObject* receiver, QString path
         if (!retained)
             job.cancel();
     };
-    return requestFileSource(format, encoding, std::move(schedule));
+    return requestPreparedFileWriter(receiver, format, encoding, pdf, std::move(schedule));
 }
 
 bool ScreenshotExportArtifact::requestFileSource(ScreenshotImageFileFormat format,
@@ -1838,6 +1852,10 @@ bool ScreenshotExportArtifact::requestFileSource(ScreenshotImageFileFormat forma
             return;
         if (!error.isEmpty()) {
             callback({}, std::move(error));
+            return;
+        }
+        if (!ScreenshotImageFileService::supportsSize(rows.size, format)) {
+            callback({}, ScreenshotImageFileService::unsupportedSizeError());
             return;
         }
         // BMP performs only row packing. Spooling an uncompressed raster larger
@@ -1895,30 +1913,6 @@ void ScreenshotExportArtifact::requestPreparedFile(ScreenshotImageRowSource rows
         : ScreenshotImageFileService::supportsCompressionLevel(format)  ? options.effort
                                                                         : 0;
     const Impl::FileKey key{format, quality, effort};
-    if (!m_impl->source.m_encodingCacheKey.isEmpty()) {
-        const SharedEncodings::Key sharedKey{m_impl->source.m_encodingCacheKey, format, quality,
-                                             effort};
-        if (auto ready = sharedEncodings().find(sharedKey)) {
-            callback(std::move(ready), {});
-            return;
-        }
-        if (auto broker = encodingBroker(rows)) {
-            const QPointer<ScreenshotExportArtifact> guarded(this);
-            auto complete = [broker, guarded, sharedKey, callback = std::move(callback)](
-                                std::shared_ptr<FileSource> prepared, QString error) mutable {
-                if (prepared && error.isEmpty())
-                    sharedEncodings().retain(sharedKey, prepared);
-                if (guarded && !guarded->isCancelled())
-                    callback(std::move(prepared), std::move(error));
-            };
-            // Both PNG and prepared-file requests use the broker's own immutable source. Never
-            // rebuild from backingImage here or inherit a subscribing command's row callbacks.
-            if (!broker->requestFileSource(format, encoding, complete))
-                complete({}, QCoreApplication::translate("ScreenshotExportArtifact",
-                                                         "The screenshot export queue is full"));
-            return;
-        }
-    }
     std::shared_ptr<FileSource> ready;
     std::shared_ptr<std::vector<FileSourceCallback>> lifetimes;
     {
@@ -1943,9 +1937,8 @@ void ScreenshotExportArtifact::requestPreparedFile(ScreenshotImageRowSource rows
         callback(std::move(ready), {});
         return;
     }
-    auto prepared = std::make_shared<FileSource>();
     const QPointer<ScreenshotExportArtifact> guarded(this);
-    auto complete = [guarded, prepared, key](ScreenshotExportTaskResult result) mutable {
+    const auto deliver = [guarded, key](std::shared_ptr<FileSource> prepared, QString error) {
         if (!guarded)
             return;
         std::vector<FileSourceCallback> subscribers;
@@ -1959,7 +1952,7 @@ void ScreenshotExportArtifact::requestPreparedFile(ScreenshotImageRowSource rows
             entry.phase = RequestPhase::Empty;
             entry.job = {};
             const qint64 budget = guarded->m_impl->maximumFileBytes;
-            if (result.succeeded() && prepared->byteCount <= budget) {
+            if (prepared && error.isEmpty() && prepared->byteCount <= budget) {
                 qint64 retained = 0;
                 for (const auto& [unused, cached] : guarded->m_impl->fileEncodings) {
                     Q_UNUSED(unused);
@@ -1989,8 +1982,25 @@ void ScreenshotExportArtifact::requestPreparedFile(ScreenshotImageRowSource rows
         for (auto& subscriber : subscribers) {
             if (!guarded || guarded->isCancelled())
                 break;
-            subscriber(result.succeeded() ? prepared : nullptr, result.error);
+            subscriber(prepared, error);
         }
+    };
+    if (auto broker = encodingBroker(rows)) {
+        auto complete = [broker, lifetimes, deliver](std::shared_ptr<FileSource> prepared,
+                                                     QString error) {
+            Q_UNUSED(lifetimes);
+            deliver(std::move(prepared), std::move(error));
+        };
+        // The broker has its own immutable rows; cancelling one command leaves other
+        // subscribers and save destinations independent.
+        if (!broker->requestFileSource(format, encoding, complete))
+            complete({}, QCoreApplication::translate("ScreenshotExportArtifact",
+                                                     "The screenshot export queue is full"));
+        return;
+    }
+    auto prepared = std::make_shared<FileSource>();
+    const auto complete = [deliver, prepared](ScreenshotExportTaskResult result) {
+        deliver(result.succeeded() ? prepared : nullptr, std::move(result.error));
     };
     const auto notify = m_impl->fileEncodingStarted;
     const auto memoryLimit = m_impl->maximumPngBytes;
@@ -2114,7 +2124,7 @@ bool ScreenshotExportArtifact::requestClipboardFile(
 
     if (sharesPng) {
         // Matching PNG output has only one dependency. Pass its shared bytes straight to
-        // the writer, even when persistent caching is disabled; no join or second encoder.
+        // the writer, even when the artifact does not retain the result.
         return requestClipboard(this, [target, payload, save = std::move(save)](
                                           ScreenshotExportClipboardResult prepared) mutable {
             if (!target)
@@ -2190,11 +2200,12 @@ bool ScreenshotExportArtifact::requestAutomaticSave(
     QObject* receiver, QStringList directories, ScreenshotImageFileFormat format,
     QString filenameFormat, ScreenshotImageEncodingOptions encoding,
     ScreenshotExportCoordinator::Completion callback, ScreenshotPdfOptions pdf,
-    QDateTime requestedAt, bool retainFile) {
+    QDateTime requestedAt, bool retainFile, quint64 firstSuffix) {
     assertOwnerThread();
     return requestFileSave(receiver, std::move(directories), format, std::move(filenameFormat),
                            encoding, std::move(callback), pdf, requestedAt,
-                           ScreenshotExportCoordinator::Priority::Background, retainFile);
+                           ScreenshotExportCoordinator::Priority::Background, retainFile,
+                           firstSuffix);
 }
 
 bool ScreenshotExportArtifact::requestAutomaticSaveToConfiguredDirectory(
@@ -2209,24 +2220,28 @@ bool ScreenshotExportArtifact::requestAutomaticSaveToConfiguredDirectory(
                            retainFile);
 }
 
-bool ScreenshotExportArtifact::requestFileSave(
-    QObject* receiver, FileSaveDestination destination, ScreenshotImageFileFormat format,
-    QString filenameFormat, ScreenshotImageEncodingOptions encoding,
-    ScreenshotExportCoordinator::Completion callback, ScreenshotPdfOptions pdf,
-    QDateTime requestedAt, ScreenshotExportCoordinator::Priority priority, bool retainFile) {
+bool ScreenshotExportArtifact::requestFileSave(QObject* receiver, FileSaveDestination destination,
+                                               ScreenshotImageFileFormat format,
+                                               QString filenameFormat,
+                                               ScreenshotImageEncodingOptions encoding,
+                                               ScreenshotExportCoordinator::Completion callback,
+                                               ScreenshotPdfOptions pdf, QDateTime requestedAt,
+                                               ScreenshotExportCoordinator::Priority priority,
+                                               bool retainFile, quint64 firstSuffix) {
     if (receiver == nullptr || !callback || isCancelled())
         return false;
     return requestFileSource(format, encoding,
                              makeFileSaveCallback(receiver, std::move(destination), format,
                                                   std::move(filenameFormat), std::move(callback),
-                                                  pdf, requestedAt, priority, retainFile));
+                                                  pdf, requestedAt, priority, retainFile,
+                                                  firstSuffix));
 }
 
 ScreenshotExportArtifact::FileSourceCallback ScreenshotExportArtifact::makeFileSaveCallback(
     QObject* receiver, FileSaveDestination destination, ScreenshotImageFileFormat format,
     QString filenameFormat, ScreenshotExportCoordinator::Completion callback,
     ScreenshotPdfOptions pdf, QDateTime requestedAt, ScreenshotExportCoordinator::Priority priority,
-    bool retainFile) {
+    bool retainFile, quint64 firstSuffix) {
     const QPointer<ScreenshotExportArtifact> guarded(this);
     const auto deliveryCancelled = m_impl->cancelled;
     const QPointer<QObject> target(receiver);
@@ -2234,9 +2249,9 @@ ScreenshotExportArtifact::FileSourceCallback ScreenshotExportArtifact::makeFileS
         requestedAt = QDateTime::currentDateTime();
     const auto names = exportContext();
     return [guarded, deliveryCancelled, target, destination = std::move(destination), format, pdf,
-            priority, requestedAt, names, retainFile, filenameFormat = std::move(filenameFormat),
-            callback = std::move(callback)](std::shared_ptr<FileSource> source,
-                                            QString error) mutable {
+            priority, requestedAt, names, retainFile, firstSuffix,
+            filenameFormat = std::move(filenameFormat), callback = std::move(callback)](
+               std::shared_ptr<FileSource> source, QString error) mutable {
         if (guarded.isNull() || guarded->isCancelled() || target.isNull())
             return;
         if (!error.isEmpty()) {
@@ -2249,7 +2264,7 @@ ScreenshotExportArtifact::FileSourceCallback ScreenshotExportArtifact::makeFileS
             std::make_shared<ScreenshotExportCoordinator::Completion>(std::move(callback));
         auto job = ScreenshotExportCoordinator::shared().submit(
             target, priority,
-            [destination, format, pdf, requestedAt, filenameFormat, names, retainFile,
+            [destination, format, pdf, requestedAt, filenameFormat, names, retainFile, firstSuffix,
              source = std::move(source)](const ScreenshotExportCancellation& cancellation) mutable {
                 if (cancellation.isCancellationRequested()) {
                     return ScreenshotExportTaskResult::failure(
@@ -2281,24 +2296,24 @@ ScreenshotExportArtifact::FileSourceCallback ScreenshotExportArtifact::makeFileS
                     // Use the same cancellation-aware atomic writer as manual output.
                     saved = ScreenshotImageFileService::saveAutomatically(
                         source->png, directories, filenameFormat, requestedAt, cancelled, names,
-                        retainFile);
+                        retainFile, firstSuffix);
                 } else if (!source->bytes.isEmpty()) {
                     saved = ScreenshotImageFileService::saveEncodedBytesAutomatically(
                         source->bytes, directories, format, filenameFormat, requestedAt, cancelled,
-                        names, retainFile);
+                        names, retainFile, firstSuffix);
                 } else if (source->rows.isValid()) {
                     auto rows = withCancellation(source->rows, cancelled);
                     saved = ScreenshotImageFileService::saveAutomatically(
                         rows, directories, format, filenameFormat, requestedAt, pdf, {}, names,
-                        retainFile);
+                        retainFile, firstSuffix);
                 } else if (source->pdf) {
                     saved = ScreenshotImageFileService::savePdfAutomatically(
                         *source->pdf, directories, filenameFormat, requestedAt, pdf, cancelled,
-                        names, retainFile);
+                        names, retainFile, firstSuffix);
                 } else {
                     saved = ScreenshotImageFileService::saveEncodedAutomatically(
                         source->path, directories, format, filenameFormat, requestedAt, cancelled,
-                        names, retainFile);
+                        names, retainFile, {}, firstSuffix);
                 }
                 if (!saved.succeeded()) {
                     return ScreenshotExportTaskResult::failure(ScreenshotExportFailureStage::File,
@@ -2316,6 +2331,7 @@ ScreenshotExportArtifact::FileSourceCallback ScreenshotExportArtifact::makeFileS
                 result.encodedSha256 = saved.encodedSha256;
                 result.encodedByteCount = saved.encodedByteCount;
                 result.reader = std::move(saved.reader);
+                result.nextFilenameSuffix = saved.nextFilenameSuffix;
                 return result;
             },
             [deliveryCancelled, target, completion](ScreenshotExportTaskResult result) mutable {
@@ -2377,6 +2393,7 @@ void ScreenshotExportArtifact::cancel() {
             outputJobs.push_back(encoding.job);
             encoding.subscribers.reset();
             encoding.clipboardSubscribers.reset();
+            encoding.image = {};
         }
     }
     if (pending) {

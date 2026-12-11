@@ -2142,6 +2142,8 @@ dependencies = [
  "image",
  "nalgebra",
  "num_cpus",
+ "objc2-core-foundation",
+ "objc2-core-video",
  "proptest",
  "rayon",
  "rustc-hash",
@@ -2266,7 +2268,7 @@ dependencies = [
 
 [[package]]
 name = "snow-ocr-process"
-version = "1.5.3"
+version = "1.5.8"
 dependencies = [
  "memmap2",
  "num_cpus",
@@ -2365,6 +2367,7 @@ dependencies = [
  "snow-memory",
  "thiserror",
  "uuid",
+ "zstd",
 ]
 
 [[package]]
@@ -2729,6 +2732,7 @@ dependencies = [
  "serde",
  "serde_json",
  "snow-core",
+ "snow-memory",
 ]
 
 [[package]]

@@ -11,7 +11,7 @@ use super::{
     snow_arrow_path_commands_from_rust, snow_arrow_points_from_rust, snow_arrow_type_from_rust,
     snow_arrowhead_from_rust, snow_arrowhead_primitives_from_rust, snow_fill_style_from_rust,
     snow_stroke_style_from_rust, snow_text_horizontal_align_from_rust,
-    snow_text_vertical_align_from_rust,
+    snow_text_vertical_align_from_rust, watermark_horizontal_align_from_rust,
 };
 
 fn slice_ptr_or_null<T>(value: &[T]) -> *const T {
@@ -133,7 +133,13 @@ pub(crate) fn snow_patch_info_from_rust(patch: &ViewportPatch) -> SnowPatchInfo 
         spotlight_color: patch.decoration.view.spotlight.color.into(),
         spotlight_opacity: patch.decoration.view.spotlight.opacity,
         spotlight_active: u8::from(patch.decoration.view.spotlight.active),
-        reserved1: [0; 7],
+        watermark_bold: u8::from(patch.decoration.view.watermark.bold),
+        watermark_italic: u8::from(patch.decoration.view.watermark.italic),
+        watermark_horizontal_align: watermark_horizontal_align_from_rust(
+            snow_text_horizontal_align_from_rust(patch.decoration.view.watermark.horizontal_align),
+        ),
+        watermark_mirrored: u8::from(patch.decoration.view.watermark.mirrored),
+        reserved1: [0; 3],
     }
 }
 
@@ -211,7 +217,8 @@ pub(crate) fn snow_scene_display_item_from_rust(
             magnification_factor: item.factor,
             connection_type: item.connection_type.into(),
             source_outline: u8::from(item.source_outline),
-            reserved: [0; 3],
+            sharp_magnification: u8::from(item.sharp_magnification),
+            reserved: [0; 2],
         };
         if let Some(leader) = &item.leader {
             let arrow = snow_scene_display_item_from_rust(
@@ -369,6 +376,7 @@ pub(crate) fn snow_scene_display_item_from_rust(
             out.arrowhead_primitive_count = converted.arrowhead_primitives.len() as u32;
         }
         SceneDisplayItem::Text(item) => {
+            out.text_mirrored = u8::from(item.mirrored);
             out.text_ink_reserve = item.text_ink_reserve;
             out.kind = SnowSceneDisplayItemKind::Text;
             out.element_id = SnowElementId {
@@ -401,6 +409,7 @@ pub(crate) fn snow_scene_display_item_from_rust(
             out.font_family_utf8_len = converted.font_family_utf8.len() as u32;
         }
         SceneDisplayItem::SerialNumber(item) => {
+            out.text_mirrored = u8::from(item.mirrored);
             converted.text_utf8 = utf8_bytes(Some(&item.label));
             out.text_utf8_len = converted.text_utf8.len() as u32;
             out.kind = SnowSceneDisplayItemKind::SerialNumber;
@@ -589,6 +598,7 @@ fn snow_overlay_rect_kind_from_rust(value: UiRectKind) -> SnowOverlayRectKind {
         UiRectKind::ShapeTextHandle => SnowOverlayRectKind::ShapeTextHandle,
         UiRectKind::SpeechBubbleTailBaseHandle => SnowOverlayRectKind::SpeechBubbleTailBaseHandle,
         UiRectKind::SpeechBubbleTailTipHandle => SnowOverlayRectKind::SpeechBubbleTailTipHandle,
+        UiRectKind::RectangleFilterOutline => SnowOverlayRectKind::RectangleFilterOutline,
     }
 }
 

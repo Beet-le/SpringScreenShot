@@ -299,6 +299,8 @@ enum Annotation {
         #[serde(default)]
         style: DistanceAnnotationStyle,
     },
+    CheckMark(SymbolMarkAnnotation),
+    Cross(SymbolMarkAnnotation),
     Bracket {
         /// Upper endpoint, apex, and lower endpoint. The endpoint guide is not exported.
         points: [[f64; 2]; 3],
@@ -765,6 +767,8 @@ bounded_style_number!(DistanceFactor, f64, "number", 0.01, 1000.0);
 bounded_style_number!(DistanceDecimals, u8, "integer", 0, 3);
 bounded_style_number!(DistanceStrokeWidth, f64, "number", 1.0, 72.0);
 bounded_style_number!(AngleDecimals, u8, "integer", 0, 3);
+bounded_style_number!(SymbolToolWidth, f64, "number", 6.0, 512.0);
+bounded_style_number!(SymbolWidth, f64, "number", 0.000001, 1000000.0);
 bounded_style_number!(BracketStrokeWidth, f64, "number", 1.0, 72.0);
 bounded_style_number!(AngleStrokeWidth, f64, "number", 1.0, 72.0);
 bounded_style_number!(MagnifierFactor, f64, "number", 1.0, 10.0);
@@ -838,6 +842,32 @@ enum AngleType {
     Interior,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SymbolMarkAnnotation {
+    center: [f64; 2],
+    width: SymbolWidth,
+    #[serde(default)]
+    style: BracketAnnotationStyle,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum SymbolType {
+    Bracket,
+    CheckMark,
+    Cross,
+}
+
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+struct SymbolToolStylePatch {
+    symbol_width: Option<SymbolToolWidth>,
+    symbol_type: Option<SymbolType>,
+    stroke: Option<[u8; 4]>,
+    stroke_width: Option<BracketStrokeWidth>,
+}
+
 #[derive(Default, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 struct BracketAnnotationStyle {
@@ -872,6 +902,7 @@ struct MagnifierStylePatch {
     factor: Option<MagnifierFactor>,
     connection_type: Option<MagnifierConnectionType>,
     source_outline: Option<bool>,
+    sharp_magnification: Option<bool>,
     leader_arrowhead: Option<Arrowhead>,
     arrow_ratio: Option<ArrowRatio>,
     corner_radius: Option<CornerRadius>,
@@ -940,7 +971,7 @@ enum BracketTarget {
 #[serde(deny_unknown_fields)]
 struct BracketToolStyle {
     target: BracketTarget,
-    style: BracketAnnotationStyle,
+    style: SymbolToolStylePatch,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1169,7 +1200,9 @@ mod tests {
             "base_url":"https://example.invalid/v1","model":"test-model"
         }]});
         assert!(schema("snow_shot_models_update", Some(legacy.clone())).is_ok());
-        for provider in ["openai", "qwen", "deepseek", "doubao"] {
+        for provider in [
+            "openai", "qwen", "deepseek", "doubao", "kimi", "gemini", "glm",
+        ] {
             let mut input = legacy.clone();
             input["models"][0]["provider"] = json!(provider);
             assert!(
@@ -1668,7 +1701,7 @@ mod tests {
                             name,
                             Some(json!({owner:"owned", "expected_revision":1,
                         "target":"magnifier", "style":{"connection_type":connection,
-                        "source_outline":outline}}))
+                        "source_outline":outline, "sharp_magnification":!outline}}))
                         )
                         .is_ok(),
                         "{name}: {connection}/{outline}"
@@ -1683,6 +1716,7 @@ mod tests {
                 json!({"connection_type":"unsupported"}),
                 json!({"connection_type":2}),
                 json!({"source_outline":1}),
+                json!({"sharp_magnification":1}),
                 json!({"fill":[0,0,0,255]}),
                 json!({"leader_arrowhead":"unsupported"}),
                 json!({"arrow_ratio":0.4}),
@@ -1727,7 +1761,7 @@ mod tests {
     }
 
     #[test]
-    fn bracket_schemas_match_the_three_point_and_two_property_contract() {
+    fn bracket_schemas_support_symbol_types_and_preserve_three_point_brackets() {
         for (name, owner) in [
             ("snow_shot_screenshot_set_tool", "session_id"),
             ("snow_shot_document_set_tool", "document_id"),
@@ -1744,6 +1778,12 @@ mod tests {
             ("snow_shot_screenshot_set_tool_style", "session_id"),
             ("snow_shot_document_set_tool_style", "document_id"),
         ] {
+            for width in [5., 6., 24., 512., 513.] {
+                assert_eq!(schema(name, Some(json!({owner:"owned","expected_revision":1,"target":"bracket","style":{"symbol_width":width}}))).is_ok(), (6.0..=512.0).contains(&width));
+            }
+            for kind in ["bracket", "check_mark", "cross", "invalid"] {
+                assert_eq!(schema(name,Some(json!({owner:"owned","expected_revision":1,"target":"bracket","style":{"symbol_type":kind}}))).is_ok(), kind != "invalid");
+            }
             for width in [1., 2.5, 72.] {
                 assert!(schema(name,Some(json!({owner:"owned","expected_revision":1,"target":"bracket","style":{"stroke_width":width,"stroke":[10,20,30,128]}}))).is_ok());
             }
@@ -1760,6 +1800,11 @@ mod tests {
             ("snow_shot_screenshot_apply_annotations", "session_id"),
             ("snow_shot_document_apply_annotations", "document_id"),
         ] {
+            for kind in ["check_mark", "cross"] {
+                for width in [-1.0, 0.0, 80.0] {
+                    assert_eq!(schema(name,Some(json!({owner:"owned","expected_revision":1,"operations":[{"type":kind,"center":[0,0],"width":width}]}))).is_ok(),width>0.0);
+                }
+            }
             for points in [
                 json!([[0, 0], [80, 100], [0, 200]]),
                 json!([[0, 0], [80, 100]]),

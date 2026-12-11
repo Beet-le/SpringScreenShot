@@ -119,20 +119,20 @@ std::shared_ptr<const text_layout::DocumentLayout>
 preparedLayout(QPainter& painter, const SnowSceneDisplayItem& item, const QFont& baseFont,
                double zoom, const QString& text, RenderPhase phase) {
     const double safeZoom = qMax(0.0001, zoom);
-    const auto resolution = text_layout::resolveFont(baseFont, item, safeZoom);
+    const auto resolution = text_layout::resolveFont(baseFont, item, 1.0);
     LayoutKey key;
     key.text = text;
     key.font = resolution.font;
     key.scale = resolution.scale;
     key.zoom = safeZoom;
-    key.width = qMax(1.0, item.width * safeZoom);
-    key.height = qMax(1.0, item.height * safeZoom);
+    key.width = qMax(1.0, item.width);
+    key.height = qMax(1.0, item.height);
     key.horizontalAlignment = item.text_horizontal_align;
     key.verticalAlignment = item.text_vertical_align;
     key.phase = phase;
     if (phase == RenderPhase::Stroke) {
         key.color = toQColor(item.stroke).rgba();
-        key.strokeWidth = item.stroke_width * zoom / resolution.scale;
+        key.strokeWidth = item.stroke_width / resolution.scale;
     }
     if (painter.device() != nullptr) {
         key.devicePixelRatio = painter.device()->devicePixelRatioF();
@@ -155,15 +155,7 @@ preparedLayout(QPainter& painter, const SnowSceneDisplayItem& item, const QFont&
     QTextDocument& document = layout->textDocument();
     document.setUndoRedoEnabled(false);
     if (phase == RenderPhase::Stroke) {
-        QTextCursor cursor(&document);
-        cursor.select(QTextCursor::Document);
-        QTextCharFormat format;
-        QPen outlinePen(QColor::fromRgba(key.color), key.strokeWidth, Qt::SolidLine, Qt::RoundCap,
-                        Qt::RoundJoin);
-        outlinePen.setMiterLimit(2.0);
-        format.setTextOutline(outlinePen);
-        format.setForeground(QBrush(Qt::transparent));
-        cursor.mergeCharFormat(format);
+        setDocumentOutline(document, QColor::fromRgba(key.color), key.strokeWidth);
     }
     const auto characters = static_cast<std::size_t>(document.characterCount());
     // Conservatively account for the document, blocks, glyph runs, key, and cache nodes.
@@ -198,6 +190,17 @@ preparedLayout(QPainter& painter, const SnowSceneDisplayItem& item, const QFont&
 }
 
 } // namespace
+
+void setDocumentOutline(QTextDocument& document, const QColor& color, double width) {
+    QTextCursor cursor(&document);
+    cursor.select(QTextCursor::Document);
+    QTextCharFormat format;
+    QPen outlinePen(color, width, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    outlinePen.setMiterLimit(2.0);
+    format.setTextOutline(outlinePen);
+    format.setForeground(QBrush(Qt::transparent));
+    cursor.mergeCharFormat(format);
+}
 
 RenderCacheDiagnostics renderCacheDiagnosticsForCurrentThread() {
     auto& cache = renderCache();
@@ -237,7 +240,7 @@ void drawContents(QPainter& painter, const SnowSceneDisplayItem& item, const QFo
 
     painter.save();
     painter.translate(localRect.left(), localRect.top() + layout->topOffset);
-    painter.scale(layout->resolution.scale, layout->resolution.scale);
+    painter.scale(layout->documentToViewScale(), layout->documentToViewScale());
     // Foreground is paint state, so color changes can reuse the immutable layout.
     text_layout::drawDocument(painter, *layout, toQColor(item.text_color));
     painter.restore();
@@ -253,12 +256,17 @@ void drawBackground(QPainter& painter, const SnowSceneDisplayItem& item, const Q
     const QString text = snow_canvas_text::textFromSceneItem(item);
     const auto layout =
         preparedLayout(painter, item, baseFont, zoom, text, RenderPhase::Background);
-    const QTextDocument& document = layout->textDocument();
+    drawPreparedBackground(painter, item, localRect, *layout);
+}
+
+void drawPreparedBackground(QPainter& painter, const SnowSceneDisplayItem& item,
+                            const QRectF& localRect, const text_layout::DocumentLayout& layout) {
+    const QTextDocument& document = layout.textDocument();
     // The pill padding comes from the engine's published fill-padding
     // contract. Never measure padding here: a font-metrics line height would
     // drift from the contract edge the dirty regions are derived from.
     const SnowTextPaintOutset fillOutset = snow_scene_text_fill_outset(&item);
-    const double canvasToDocument = layout->safeZoom / layout->resolution.scale;
+    const double canvasToDocument = 1.0 / layout.documentToCanvasScale;
     const double horizontalPadding = fillOutset.x * canvasToDocument;
     const double verticalPadding = fillOutset.y * canvasToDocument;
     const double radius =
@@ -267,8 +275,8 @@ void drawBackground(QPainter& painter, const SnowSceneDisplayItem& item, const Q
         canvasToDocument;
 
     painter.save();
-    painter.translate(localRect.left(), localRect.top() + layout->topOffset);
-    painter.scale(layout->resolution.scale, layout->resolution.scale);
+    painter.translate(localRect.left(), localRect.top() + layout.topOffset);
+    painter.scale(layout.documentToViewScale(), layout.documentToViewScale());
     painter.setPen(Qt::NoPen);
 
     const double fillCoordinateScale = canvasToDocument;
@@ -287,7 +295,12 @@ void drawBackground(QPainter& painter, const SnowSceneDisplayItem& item, const Q
             // Qt's horizontal alignment offset within that box.
             QRectF lineRect = line.naturalTextRect().translated(blockRect.topLeft());
             lineRect.setWidth(qMax(1.0, lineRect.width()));
-            lineRect.setHeight(qMax(1.0, lineRect.height()));
+            // Match the vertical extent allocated by QTextDocument. The glyph box's
+            // fractional height can end short of the measured bounds when scaled up.
+            const double lineBottom = index + 1 < blockLayout->lineCount()
+                                          ? blockRect.top() + blockLayout->lineAt(index + 1).y()
+                                          : blockRect.bottom();
+            lineRect.setBottom(qMax(lineRect.top() + 1.0, lineBottom));
             lineRect.adjust(-horizontalPadding, -verticalPadding, horizontalPadding,
                             verticalPadding);
             const double clampedRadius =
@@ -322,7 +335,7 @@ void drawStroke(QPainter& painter, const SnowSceneDisplayItem& item, const QFont
 
     painter.save();
     painter.translate(localRect.left(), localRect.top() + layout->topOffset);
-    painter.scale(layout->resolution.scale, layout->resolution.scale);
+    painter.scale(layout->documentToViewScale(), layout->documentToViewScale());
     text_layout::drawDocument(painter, *layout);
     painter.restore();
 }
@@ -341,9 +354,9 @@ void drawHoverUnderlines(QPainter& painter, const SnowSceneDisplayItem& item, co
 
     painter.save();
     painter.translate(localRect.left(), localRect.top() + layout->topOffset);
-    painter.scale(layout->resolution.scale, layout->resolution.scale);
-    painter.setPen(QPen(color, strokeWidth / layout->resolution.scale, Qt::SolidLine, Qt::RoundCap,
-                        Qt::RoundJoin));
+    painter.scale(layout->documentToViewScale(), layout->documentToViewScale());
+    painter.setPen(QPen(color, strokeWidth / layout->documentToViewScale(), Qt::SolidLine,
+                        Qt::RoundCap, Qt::RoundJoin));
     painter.setBrush(Qt::NoBrush);
 
     for (QTextBlock block = document.begin(); block.isValid(); block = block.next()) {

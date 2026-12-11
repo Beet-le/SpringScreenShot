@@ -151,6 +151,17 @@ void primaryOverridesPreserveFixedDefaultSecondaryColors() {
           "a state primary color should override the primary slot");
   require(containsOpaqueColor(stateImage, fixedSecondary),
           "a state primary override should preserve a pack's fixed default secondary color");
+
+  for (const int accentAlpha : {64, 255}) {
+    const auto colors =
+        adqt::icons::IconColors::twoTone(QColor(0, 0, 0, 64), QColor(255, 255, 255, accentAlpha));
+    palette.set(QIcon::Disabled, QIcon::Off, colors);
+    request.mode = QIcon::Disabled;
+    const QImage disabled = renderer.renderIconPixmap(uncoloredRef, request, palette).toImage();
+    require(disabled.pixelColor(5, 5) == QColor(0, 0, 0, 64) &&
+                disabled.pixelColor(15, 5) == QColor(255, 255, 255, accentAlpha),
+            "two-tone paints must respect the control's foreground and accent opacity");
+  }
 }
 
 void staticDefaultColorsPreserveAlpha() {
@@ -302,8 +313,8 @@ void everyBuiltInAndWidgetEntryRenders() {
   renderPackEntries(adqt::widgets::icons::pack(), renderer);
   require(adqt::icons::antd::pack().staticPack()->entryCount == 829,
           "the pinned built-in Ant pack should contain exactly 829 upstream entries");
-  require(adqt::widgets::icons::pack().staticPack()->entryCount == 1,
-          "the widget-owned pack should contain only empty-simple");
+  require(adqt::widgets::icons::pack().staticPack()->entryCount == 3,
+          "the widget-owned pack should contain empty-simple and both window size icons");
 }
 
 }  // namespace

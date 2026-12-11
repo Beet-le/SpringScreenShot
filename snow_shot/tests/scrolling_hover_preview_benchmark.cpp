@@ -213,7 +213,8 @@ QJsonObject cursorBurstMeasurement(bool horizontal) {
             latestChangedAt = now();
             hover->setHoverRect(desired);
         },
-        [&](quint64, QString value) {
+        [&](quint64, const snow_shot::CaptureFailure& failure) {
+            const auto& value = failure.detail;
             error = std::move(value);
             loop.quit();
         });
@@ -249,9 +250,9 @@ QJsonObject cursorBurstMeasurement(bool horizontal) {
                     completed(std::move(image));
                 });
         },
-        [&](const QImage& image, bool) {
+        [&](const QImage& image, const QRect& rect, std::optional<int>) {
             latestLatency = now() - latestChangedAt;
-            require(image.size() == desired.size(), "latest viewport dimensions changed");
+            require(rect == desired && image.size() == rect.size(), "latest viewport changed");
             for (int y = 0; y < image.height(); ++y) {
                 require(std::memcmp(image.constScanLine(y),
                                     source.constScanLine(y + desired.top()) + desired.left() * 4,

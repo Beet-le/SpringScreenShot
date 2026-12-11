@@ -13,6 +13,41 @@
         </message>
     </context>
     <context>
+        <name>HistoryBatchExport</name>
+        <message>
+            <source>Batch export finished</source>
+            <translation>Пакетный экспорт завершён</translation>
+        </message>
+        <message>
+            <source>Copy files to clipboard</source>
+            <translation>Копировать файлы в буфер обмена</translation>
+        </message>
+        <message>
+            <source>Exporting selected images…</source>
+            <translation>Экспорт выбранных изображений…</translation>
+        </message>
+        <message>
+            <source>Save as file</source>
+            <translation>Сохранить как файл</translation>
+        </message>
+        <message>
+            <source>Save selected images</source>
+            <translation>Сохранить выбранные изображения</translation>
+        </message>
+        <message>
+            <source>Succeeded %1. Failed %2.</source>
+            <translation>Успешно %1. Ошибок %2.</translation>
+        </message>
+        <message>
+            <source>The clipboard changed before the files could be copied</source>
+            <translation>Содержимое буфера обмена изменилось до завершения копирования файлов</translation>
+        </message>
+        <message>
+            <source>The image could not be loaded</source>
+            <translation>Не удалось загрузить изображение</translation>
+        </message>
+    </context>
+    <context>
         <name>HistoryEntryWidget</name>
         <message>
             <source>%1 x %2 px</source>
@@ -155,6 +190,29 @@
         </message>
     </context>
     <context>
+        <name>HistoryView</name>
+        <message>
+            <source>Grid</source>
+            <translation>Сетка</translation>
+        </message>
+        <message>
+            <source>List</source>
+            <translation>Список</translation>
+        </message>
+        <message>
+            <source>Preview</source>
+            <translation>Просмотр</translation>
+        </message>
+        <message>
+            <source>Select entry from %1</source>
+            <translation>Выбрать запись от %1</translation>
+        </message>
+        <message>
+            <source>View mode</source>
+            <translation>Режим просмотра</translation>
+        </message>
+    </context>
+    <context>
         <name>ImageEditingWindow</name>
         <message>
             <source>%1 px</source>
@@ -163,6 +221,10 @@
         <message>
             <source>Allow Snow Shot to access Finder in System Settings &gt; Privacy &amp; Security &gt; Automation, then try again</source>
             <translation>Разрешите Snow Shot доступ к Finder в разделе «Системные настройки &gt; Конфиденциальность и безопасность &gt; Автоматизация», затем повторите попытку</translation>
+        </message>
+        <message>
+            <source>Choose a strip that does not cross a brush mosaic or a rotated mosaic</source>
+            <translation>Выберите полосу, которая не пересекает повёрнутую мозаику или мозаику, нанесённую кистью</translation>
         </message>
         <message>
             <source>Could not read the selected image files. Please try again</source>
@@ -187,6 +249,10 @@
         <message>
             <source>The image is too large or there is not enough memory to load it</source>
             <translation>Изображение слишком большое или не хватает памяти для его загрузки</translation>
+        </message>
+        <message>
+            <source>The strip edit could not be applied</source>
+            <translation>Не удалось изменить полосу изображения</translation>
         </message>
     </context>
     <context>
@@ -1877,6 +1943,10 @@ Files:
             <translation>Активное окно</translation>
         </message>
         <message>
+            <source>Image editing</source>
+            <translation>Редактирование изображения</translation>
+        </message>
+        <message>
             <source>No matching screenshots</source>
             <translation>Нет подходящих скриншотов</translation>
         </message>
@@ -1899,6 +1969,10 @@ Files:
         <message>
             <source>Screenshot history</source>
             <translation>История скриншотов</translation>
+        </message>
+        <message>
+            <source>Screenshot preview</source>
+            <translation>Просмотр снимка экрана</translation>
         </message>
         <message>
             <source>Select all</source>
@@ -1995,6 +2069,14 @@ Files:
             <source>Close</source>
             <translation>Закрыть</translation>
         </message>
+        <message numerus="yes">
+            <source>Close %n pinned window(s)?</source>
+            <translation>
+            <numerusform>Закрыть %n закреплённое окно?</numerusform>
+            <numerusform>Закрыть %n закреплённых окна?</numerusform>
+            <numerusform>Закрыть %n закреплённых окон?</numerusform>
+        </translation>
+        </message>
         <message>
             <source>Close all windows</source>
             <translation>Закрыть все окна</translation>
@@ -2006,6 +2088,10 @@ Files:
         <message>
             <source>Close pinned window</source>
             <translation>Закрыть закреплённое окно</translation>
+        </message>
+        <message>
+            <source>Close pinned windows</source>
+            <translation>Закрыть закреплённые окна</translation>
         </message>
         <message>
             <source>Close this pinned window?</source>
@@ -2079,9 +2165,25 @@ Files:
             <source>Destroy</source>
             <translation>Уничтожить</translation>
         </message>
+        <message numerus="yes">
+            <source>Destroy %n pinned window(s)? This action cannot be undone</source>
+            <translation>
+            <numerusform>Уничтожить %n закреплённое окно? Это действие нельзя отменить</numerusform>
+            <numerusform>Уничтожить %n закреплённых окна? Это действие нельзя отменить</numerusform>
+            <numerusform>Уничтожить %n закреплённых окон? Это действие нельзя отменить</numerusform>
+        </translation>
+        </message>
+        <message>
+            <source>Destroy displayed windows</source>
+            <translation>Уничтожить отображаемые окна</translation>
+        </message>
         <message>
             <source>Destroy pinned window</source>
             <translation>Уничтожить закреплённое окно</translation>
+        </message>
+        <message>
+            <source>Destroy selected windows</source>
+            <translation>Уничтожить выбранные окна</translation>
         </message>
         <message>
             <source>Destroy this pinned window? This action cannot be undone</source>
@@ -2348,10 +2450,6 @@ Files:
             <translation>Не удалось загрузить новое содержимое</translation>
         </message>
         <message>
-            <source>The output directory could not be created</source>
-            <translation>Не удалось создать выходной каталог</translation>
-        </message>
-        <message>
             <source>The pinned image copy could not be started</source>
             <translation>Не удалось начать копирование закреплённого изображения</translation>
         </message>
@@ -2366,6 +2464,14 @@ Files:
         <message>
             <source>The pinned image save could not be started</source>
             <translation>Не удалось начать сохранение закреплённого изображения</translation>
+        </message>
+        <message>
+            <source>The pinned window could not be saved to history</source>
+            <translation>Не удалось сохранить закреплённое окно в истории</translation>
+        </message>
+        <message>
+            <source>The pinned windows could not be destroyed</source>
+            <translation>Не удалось уничтожить закреплённые окна</translation>
         </message>
         <message>
             <source>The window changed while preparing the image. Please try again</source>
@@ -2636,10 +2742,6 @@ Files:
             <translation>Выровнять по верхнему краю</translation>
         </message>
         <message>
-            <source>Cancel</source>
-            <translation>Отмена</translation>
-        </message>
-        <message>
             <source>Center horizontally</source>
             <translation>Центрировать по горизонтали</translation>
         </message>
@@ -2675,30 +2777,6 @@ Files:
             <source>Destroy</source>
             <translation>Уничтожить</translation>
         </message>
-        <message numerus="yes">
-            <source>Destroy %n displayed window(s)? This action cannot be undone</source>
-            <translation>
-            <numerusform>Уничтожить %n отображаемое окно? Это действие нельзя отменить</numerusform>
-            <numerusform>Уничтожить %n отображаемых окна? Это действие нельзя отменить</numerusform>
-            <numerusform>Уничтожить %n отображаемых окон? Это действие нельзя отменить</numerusform>
-        </translation>
-        </message>
-        <message numerus="yes">
-            <source>Destroy %n selected window(s)? This action cannot be undone</source>
-            <translation>
-            <numerusform>Уничтожить %n выбранное окно? Это действие нельзя отменить</numerusform>
-            <numerusform>Уничтожить %n выбранных окна? Это действие нельзя отменить</numerusform>
-            <numerusform>Уничтожить %n выбранных окон? Это действие нельзя отменить</numerusform>
-        </translation>
-        </message>
-        <message>
-            <source>Destroy displayed windows</source>
-            <translation>Уничтожить отображаемые окна</translation>
-        </message>
-        <message>
-            <source>Destroy selected windows</source>
-            <translation>Уничтожить выбранные окна</translation>
-        </message>
         <message>
             <source>Distribute horizontally</source>
             <translation>Распределить по горизонтали</translation>
@@ -2716,8 +2794,8 @@ Files:
             <translation>Склейка изображений</translation>
         </message>
         <message>
-            <source>Lock</source>
-            <translation>Заблокировать</translation>
+            <source>Lock mode</source>
+            <translation>Режим блокировки</translation>
         </message>
         <message>
             <source>New group</source>
@@ -2726,14 +2804,6 @@ Files:
         <message>
             <source>Save as file</source>
             <translation>Сохранить как файл</translation>
-        </message>
-        <message>
-            <source>The displayed windows could not be destroyed</source>
-            <translation>Не удалось уничтожить отображаемые окна</translation>
-        </message>
-        <message>
-            <source>The selected windows could not be destroyed</source>
-            <translation>Не удалось уничтожить выбранные окна</translation>
         </message>
         <message>
             <source>The selected windows could not be moved to the group</source>

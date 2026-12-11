@@ -14,11 +14,13 @@ language=auto
 launch=1
 local_dmg=''
 prepare_app=''
+repair=0
 prepare_owned=0
 prepare_committed=0
 work=''
 mount_dir=''
 package_mounted=0
+mounted_device=''
 slot=''
 state=''
 lock_owned=0
@@ -35,8 +37,8 @@ metadata_pid=''
 message() {
     local en cn tw
     case "$1" in
-        usage) en='Usage: install-snow-shot-macos.sh [--edition full|mini] [--lang auto|en|zh-CN|zh-TW] [--no-launch] [--dmg PATH] [--prepare-app PATH] [--help]'; cn='用法：install-snow-shot-macos.sh [--edition full|mini] [--lang auto|en|zh-CN|zh-TW] [--no-launch] [--dmg 路径] [--prepare-app 路径] [--help]'; tw='用法：install-snow-shot-macos.sh [--edition full|mini] [--lang auto|en|zh-CN|zh-TW] [--no-launch] [--dmg 路徑] [--prepare-app 路徑] [--help]' ;;
-        help) en='Downloads, verifies, and installs the project-signed Snow Shot app without changing its signature. --dmg requires PATH.sha256. --prepare-app requires --dmg and a fresh absolute .app path; it stages the app without installing or launching. --no-launch skips launching. --lang overrides automatic language selection. First installation or migration requires macOS privacy authorization.'; cn='下载、验证并安装项目统一签名的 Snow Shot，不修改应用签名。--dmg 需要对应的 PATH.sha256 文件。--prepare-app 需要 --dmg 和尚不存在的绝对 .app 路径；仅暂存应用，不安装或启动。--no-launch 跳过启动。--lang 指定界面语言。首次安装或迁移需要授予 macOS 隐私权限。'; tw='下載、驗證並安裝專案統一簽署的 Snow Shot，不修改應用程式簽章。--dmg 需要對應的 PATH.sha256 檔案。--prepare-app 需要 --dmg 和尚不存在的絕對 .app 路徑；僅暫存應用程式，不安裝或啟動。--no-launch 跳過啟動。--lang 指定介面語言。首次安裝或移轉需要授予 macOS 隱私權限。' ;;
+        usage) en='Usage: install-snow-shot-macos.sh [--edition full|mini] [--lang auto|en|zh-CN|zh-TW] [--no-launch] [--dmg PATH] [--prepare-app PATH] [--repair] [--help]'; cn='用法：install-snow-shot-macos.sh [--edition full|mini] [--lang auto|en|zh-CN|zh-TW] [--no-launch] [--dmg 路径] [--prepare-app 路径] [--repair] [--help]'; tw='用法：install-snow-shot-macos.sh [--edition full|mini] [--lang auto|en|zh-CN|zh-TW] [--no-launch] [--dmg 路徑] [--prepare-app 路徑] [--repair] [--help]' ;;
+        help) en='Downloads, verifies, and installs the project-signed Snow Shot app without changing its signature. --dmg requires PATH.sha256. --prepare-app requires --dmg and a fresh absolute .app path; it stages the app without installing or launching. --no-launch skips launching. --repair verifies the installed project-signed app and removes download quarantine without replacing or re-signing it. --lang overrides automatic language selection. First installation or migration requires macOS privacy authorization.'; cn='下载、验证并安装项目统一签名的 Snow Shot，不修改应用签名。--dmg 需要对应的 PATH.sha256 文件。--prepare-app 需要 --dmg 和尚不存在的绝对 .app 路径；仅暂存应用，不安装或启动。--no-launch 跳过启动。--repair 验证已安装的项目签名应用并清除下载隔离标记，不替换或重签应用。--lang 指定界面语言。首次安装或迁移需要授予 macOS 隐私权限。'; tw='下載、驗證並安裝專案統一簽署的 Snow Shot，不修改應用程式簽章。--dmg 需要對應的 PATH.sha256 檔案。--prepare-app 需要 --dmg 和尚不存在的絕對 .app 路徑；僅暫存應用程式，不安裝或啟動。--no-launch 跳過啟動。--repair 驗證已安裝的專案簽署應用程式並清除下載隔離標記，不取代或重新簽署應用程式。--lang 指定介面語言。首次安裝或移轉需要授予 macOS 隱私權限。' ;;
         arguments) en='Invalid or incomplete option. Run with --help.'; cn='选项无效或不完整。请使用 --help 查看帮助。'; tw='選項無效或不完整。請使用 --help 查看說明。' ;;
         platform) en='Snow Shot requires macOS 15 or later on Apple Silicon or Intel.'; cn='Snow Shot 需要运行 macOS 15 或更新版本的 Apple Silicon 或 Intel Mac。'; tw='Snow Shot 需要執行 macOS 15 或更新版本的 Apple Silicon 或 Intel Mac。' ;;
         root) en='Run this script as your desktop user, without sudo. Administrator access is requested only when needed.'; cn='请以当前桌面用户运行脚本，不要直接使用 root。仅在需要时请求管理员权限。'; tw='請以目前桌面使用者執行指令碼，不要直接使用 root。僅在需要時請求管理員權限。' ;;
@@ -56,9 +58,14 @@ message() {
         failed) en='Installation failed. Check the diagnostic below, resolve the issue, and retry.'; cn='安装失败。请检查下方诊断信息，解决问题后重试。'; tw='安裝失敗。請檢查下方診斷資訊，解決問題後重試。' ;;
         rollback) en='Restoring the previous application…'; cn='正在恢复原应用…'; tw='正在還原原應用程式…' ;;
         recovery) en='Automatic cleanup or recovery failed. Keep the following directory; it may contain your previous app. Restore previous.app to the installation path printed below before retrying:'; cn='自动清理或恢复失败。请保留以下目录，其中可能包含原应用。重试前请将 previous.app 恢复到下方显示的安装路径：'; tw='自動清理或還原失敗。請保留以下目錄，其中可能包含原應用程式。重試前請將 previous.app 還原至下方顯示的安裝路徑：' ;;
-        detach) en='Could not detach the installer volume. Eject it in Finder:'; cn='无法卸载安装卷。请在访达中推出：'; tw='無法卸載安裝卷。請在 Finder 中退出：' ;;
+        eject_failed) en='Installation stopped because the installer disk image could not be ejected.'; cn='无法推出安装镜像，安装已停止。'; tw='無法退出安裝映像檔，安裝已停止。' ;;
+        detach) en='If the installer disk image is still attached, eject it from Terminal:'; cn='如果安装镜像仍处于挂载状态，请在终端中推出：'; tw='如果安裝映像檔仍處於掛載狀態，請在終端機中退出：' ;;
         state) en='Installer state is unsafe or another installation is running. Check ownership and symlinks in the directory below. Remove its lock directory only after confirming no installer is running:'; cn='安装器状态不安全或已有安装正在运行。请检查下方目录的所有权及符号链接。仅在确认没有安装器运行后移除 lock 目录：'; tw='安裝程式狀態不安全或已有安裝正在執行。請檢查下方目錄的擁有權及符號連結。僅在確認沒有安裝程式執行後移除 lock 目錄：' ;;
         launch) en='Installed successfully, but launch failed. Open Snow Shot from Applications in Finder.'; cn='安装成功，但启动失败。请从访达的“应用程序”打开 Snow Shot。'; tw='安裝成功，但啟動失敗。請從 Finder 的「應用程式」開啟 Snow Shot。' ;;
+        repairing) en='[1/2] Verifying the installed application…'; cn='[1/2] 正在验证已安装的应用…'; tw='[1/2] 正在驗證已安裝的應用程式…' ;;
+        not_installed) en='Snow Shot is not installed in /Applications. Run the installer without --repair to install it.'; cn='/Applications 中未安装 Snow Shot。请在不带 --repair 的情况下运行安装器进行安装。'; tw='/Applications 中未安裝 Snow Shot。請在不帶 --repair 的情況下執行安裝程式進行安裝。' ;;
+        repaired) en='[2/2] The installed application is verified. Download quarantine metadata has been removed.'; cn='[2/2] 已安装应用验证完成，下载隔离标记已清除。'; tw='[2/2] 已安裝應用程式驗證完成，下載隔離標記已清除。' ;;
+        signature_preserved) en='The application signature was not changed. Existing macOS privacy grants can remain attached to this identity.'; cn='应用签名未改变，现有 macOS 隐私授权可以继续绑定到该签名身份。'; tw='應用程式簽章未變更，現有 macOS 隱私授權可以繼續綁定到該簽署身分。' ;;
         *) return 1 ;;
     esac
     case "$language" in zh-CN) printf '%s\n' "${cn//Snow Shot/$product_name}" ;; zh-TW) printf '%s\n' "${tw//Snow Shot/$product_name}" ;; *) printf '%s\n' "${en//Snow Shot/$product_name}" ;; esac
@@ -336,11 +343,41 @@ download_selected_package() {
     validate_and_stage "$work/package.dmg" "$work/package.dmg.sha256"
 }
 
+mount_package() {
+    local dmg="$1" help status=0
+    : > "$work/attach.log" || return 1
+    mount_dir="$work/volume"
+    mkdir -p "$mount_dir" || return 1
+    help=$(diskutil image attach --help 2>/dev/null) || help=''
+    # Capture the device list separately so cleanup can read it even after an interrupt.
+    if [[ "$help" == *--mountPoint* && "$help" == *--mountOptions* ]]; then
+        diskutil image attach --readOnly --mountOptions nobrowse --mountPoint "$mount_dir" "$dmg" \
+            > "$work/attach.log" 2>> "$work/diagnostic.log" || status=$?
+    else
+        hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount_dir" "$dmg" \
+            > "$work/attach.log" 2>> "$work/diagnostic.log" || status=$?
+    fi
+    if [[ "$status" == 0 ]]; then package_mounted=1; fi
+    cat "$work/attach.log" >> "$work/diagnostic.log"
+    return "$status"
+}
+
 unmount_package() {
-    # mount(8) can canonicalize /var aliases and repeated slashes; track ownership instead.
-    [[ "$package_mounted" == 1 ]] || { mount_dir=''; return 0; }
-    run hdiutil detach "$mount_dir" || return 1
+    [[ -n "$mount_dir" ]] || return 0
+    local attempt
+    if [[ -s "$work/attach.log" ]]; then
+        # The whole disk precedes its partitions and survives a partial unmount.
+        mounted_device=$(awk '$1 ~ /^\/dev\/disk[0-9]+$/ { print $1; exit }' "$work/attach.log") || return 1
+    fi
+    if [[ -n "$mounted_device" || "$package_mounted" == 1 ]]; then
+        for attempt in 1 2 3; do
+            if run diskutil eject "${mounted_device:-$mount_dir}"; then break; fi
+            [[ "$attempt" != 3 ]] || return 1
+            sleep 1
+        done
+    fi
     package_mounted=0
+    mounted_device=''
     mount_dir=''
 }
 
@@ -348,10 +385,7 @@ validate_and_stage() {
     local dmg="$1" sum="$2" bundle minimum executable description
     verify_checksum "$dmg" "$sum" || return 1
     run hdiutil verify "$dmg" || return 1
-    mount_dir="$work/volume"
-    mkdir -p "$mount_dir" || return 1
-    run hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount_dir" "$dmg" || return 1
-    package_mounted=1
+    mount_package "$dmg" || return 1
     bundle="$mount_dir/$product_name.app"
     if [[ ! -e "$bundle" ]]; then bundle="$mount_dir/$product_executable.app"; fi
     [[ -d "$bundle" && ! -L "$bundle" ]] || return 1
@@ -365,7 +399,7 @@ validate_and_stage() {
     verify_project_application "$bundle" || return 1
     run ditto "$bundle" "$work/$product_executable.app" || return 1
     verify_project_application "$work/$product_executable.app" || return 1
-    unmount_package || return 1
+    unmount_package || die eject_failed
 }
 
 obtain_package() {
@@ -381,7 +415,7 @@ obtain_package() {
         stop_discovery
         return
     fi
-    unmount_package || die invalid
+    unmount_package || die eject_failed
     rm -rf -- "$work/$product_executable.app"
     say fallback
     tag=${selected_urls%%$'\n'*}
@@ -441,6 +475,31 @@ prepare_project_application() {
     if xattr -p com.apple.quarantine "$work/$product_executable.app" >/dev/null 2>&1; then
         run xattr -dr com.apple.quarantine "$work/$product_executable.app"
     fi
+}
+
+repair_application() {
+    local attributes quarantine_line_end=$': com.apple.quarantine\n'
+    [[ -d "$destination" && ! -L "$destination" ]] || die not_installed
+    say repairing
+    verify_project_application "$destination" || die continuity
+    # Repair only transport metadata. The project signature and every sealed byte
+    # stay intact so macOS can keep existing privacy grants on this identity.
+    # Quarantine can be present on a descendant even when the bundle root is clear.
+    attributes=$(xattr -rsv "$destination" 2>> "$work/diagnostic.log") || return 1
+    if [[ "$attributes"$'\n' == *"$quarantine_line_end"* ]]; then
+        if [[ ! -w "$destination" ]]; then
+            needs_sudo=1
+            say sudo
+            sudo -v || return 1
+        fi
+        run as_install xattr -drs com.apple.quarantine "$destination" || return 1
+        attributes=$(xattr -rsv "$destination" 2>> "$work/diagnostic.log") || return 1
+        [[ "$attributes"$'\n' != *"$quarantine_line_end"* ]] || return 1
+    fi
+    committed=1
+    say repaired
+    say signature_preserved
+    if [[ "$launch" == 1 ]]; then run open "$destination" || { message launch >&2; return 1; }; fi
 }
 
 installed_pids() {
@@ -544,7 +603,9 @@ cleanup() {
         if [[ "$safe_to_remove" == 0 ]]; then message recovery >&2; printf '%s\n' "$previous_destination" >&2; printf '%s\n' "$slot" >&2; status=1; fi
     fi
     if ! unmount_package; then
-        message detach >&2; printf '%s\n' "$mount_dir" >&2; status=1
+        message detach >&2
+        printf '  diskutil eject %q\n' "${mounted_device:-$mount_dir}" >&2
+        status=1
         # Never recursively remove a directory that might still contain a mount.
     elif [[ -n "$work" ]]; then
         rm -rf -- "$work"
@@ -566,6 +627,7 @@ main() {
             --no-launch) launch=0; shift ;;
             --dmg) [[ $# -ge 2 && -n "$2" ]] || die arguments; local_dmg="$2"; shift 2 ;;
             --prepare-app) [[ $# -ge 2 && -n "$2" ]] || die arguments; prepare_app="$2"; shift 2 ;;
+            --repair) repair=1; shift ;;
             --help|-h) help=1; shift ;;
             *) select_language; die arguments ;;
         esac
@@ -580,6 +642,7 @@ main() {
     select_language
     if [[ "$help" == 1 ]]; then message usage; message help; return; fi
     if [[ -n "$prepare_app" ]]; then validate_prepare_output; fi
+    if [[ "$repair" == 1 && ( -n "$local_dmg" || -n "$prepare_app" ) ]]; then die arguments; fi
     [[ "$(uname -s)" == Darwin ]] || die platform
     if [[ "$(id -u)" == 0 ]]; then
         [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != root && "$(id -u "$SUDO_USER")" != 0 && "$SUDO_USER" == "$(stat -f %Su /dev/console)" ]] || die root
@@ -597,6 +660,10 @@ main() {
     trap 'exit 143' TERM
     trap 'exit 129' HUP
     prepare_state
+    if [[ "$repair" == 1 ]]; then
+        repair_application
+        return
+    fi
     obtain_package
     prepare_project_application
     if [[ -n "$prepare_app" ]]; then

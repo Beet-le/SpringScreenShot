@@ -52,6 +52,10 @@ fn is_leap_year(year: i32) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WatermarkConfig {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mirrored: bool,
+    #[serde(default, skip_serializing_if = "crate::CanvasAxes::is_identity")]
+    pub canvas_axes: crate::CanvasAxes,
     pub color: ColorRgba8,
     pub text: String,
     #[serde(default)]
@@ -66,6 +70,16 @@ pub struct WatermarkConfig {
     pub angle: f64,
     pub gap: f64,
     pub opacity: f64,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default = "watermark_default_alignment")]
+    pub horizontal_align: TextHorizontalAlign,
+}
+
+fn watermark_default_alignment() -> TextHorizontalAlign {
+    TextHorizontalAlign::Center
 }
 
 fn deserialize_watermark_template_application_time<'de, D>(
@@ -83,6 +97,8 @@ where
 impl Default for WatermarkConfig {
     fn default() -> Self {
         Self {
+            mirrored: false,
+            canvas_axes: Default::default(),
             color: ColorRgba8 {
                 r: 0x00,
                 g: 0x00,
@@ -97,13 +113,40 @@ impl Default for WatermarkConfig {
             angle: 30.0,
             gap: 56.0,
             opacity: 0.16,
+            bold: false,
+            italic: false,
+            horizontal_align: watermark_default_alignment(),
         }
     }
 }
 
 impl WatermarkConfig {
+    pub fn rendered_angle(&self) -> f64 {
+        let angle = if self.canvas_axes.mirrored {
+            -self.angle
+        } else {
+            self.angle
+        };
+        angle + f64::from(self.canvas_axes.quarter_turns()) * 90.0
+    }
+
+    pub fn rendered_mirrored(&self) -> bool {
+        self.mirrored ^ self.canvas_axes.mirrored
+    }
+
+    pub fn normalized_text(&self) -> &str {
+        if self.text.contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
+            &self.text
+        } else {
+            self.text.trim()
+        }
+    }
+
     pub fn normalized(mut self) -> Self {
-        self.text = self.text.trim().to_owned();
+        let text = self.normalized_text();
+        if text != self.text {
+            self.text = text.to_owned();
+        }
         self.template_application_time = self
             .template_application_time
             .filter(|time| time.is_valid());
@@ -136,6 +179,17 @@ impl WatermarkConfig {
             self.template_application_time
                 .filter(|time| time.is_valid()),
         )
+    }
+
+    pub fn resolved_text_for_display(&self, capacity: usize) -> String {
+        let mut text = self.resolved_text();
+        if text.contains(['\r', '\u{2028}', '\u{2029}']) {
+            text = text
+                .replace("\r\n", "\n")
+                .replace(['\r', '\u{2028}', '\u{2029}'], "\n");
+        }
+        text.truncate(text.floor_char_boundary(capacity));
+        text
     }
 }
 
@@ -223,6 +277,7 @@ fn expand_timestamp_tokens(value: &str, time: WatermarkTemplateApplicationTime) 
 pub fn validate_watermark_config(config: &WatermarkConfig) -> Result<(), ErrorCode> {
     if config.font_size.is_finite()
         && config.font_size > 0.0
+        && config.canvas_axes.is_valid()
         && config.angle.is_finite()
         && config.gap.is_finite()
         && config.opacity.is_finite()
@@ -803,6 +858,16 @@ pub enum TextHorizontalAlign {
     Right,
 }
 
+impl TextHorizontalAlign {
+    pub fn in_canvas(self, mirrored: bool) -> Self {
+        match (self, mirrored) {
+            (Self::Left, true) => Self::Right,
+            (Self::Right, true) => Self::Left,
+            _ => self,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextVerticalAlign {
     Top,
@@ -853,6 +918,8 @@ impl SerialNumberType {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextData {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mirrored: bool,
     pub center: Point<f64>,
     /// Wrap rectangle and painted ink as one stored measurement. Assign this
     /// field as a whole (`TextLayoutSize::new` / `with_content` / `with_wrap`
@@ -896,6 +963,8 @@ impl TextData {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SerialNumberData {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mirrored: bool,
     pub center: Point<f64>,
     pub diameter: f64,
     pub rotation: f64,
@@ -1012,7 +1081,7 @@ impl ElementData {
                 filter.x + filter.width,
                 filter.y + filter.height,
             ),
-            Self::Arrow(arrow) if arrow.is_angle() || arrow.is_bracket() => {
+            Self::Arrow(arrow) if arrow.is_angle() || arrow.symbol_type().is_some() => {
                 let bounds = arrow_bounds(arrow);
                 let half_stroke = arrow.stroke_width.max(0.0) / 2.0;
                 DrawRect::new(
@@ -1156,6 +1225,9 @@ pub struct Document {
     spotlight: SpotlightConfig,
     #[serde(default)]
     pub(crate) auto_filter_regions: Option<crate::AutoFilterRegionRecord>,
+    // Older Qt hosts could store measurements taken at the current viewport zoom.
+    #[serde(default)]
+    pub canvas_text_layouts: bool,
     /// Full synchronization certifies ownership, generated labels, and canonical
     /// paint order. Deserialized documents must establish these invariants again.
     #[serde(skip)]
@@ -1257,7 +1329,22 @@ impl Document {
     }
 
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            canvas_text_layouts: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn update_text_layouts(
+        &mut self,
+        update: &mut impl FnMut(&mut TextData) -> Result<(), ErrorCode>,
+    ) -> Result<(), ErrorCode> {
+        for element in self.slots.iter_mut().flatten() {
+            if let ElementData::Text(text) = &mut element.data {
+                update(text)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn validate_session(&self) -> Result<(), ErrorCode> {
@@ -1404,6 +1491,7 @@ impl Document {
         &mut self,
         inverse: &mut Vec<Operation>,
         changes: &mut DocumentDelta,
+        host_strip: bool,
     ) -> Result<(), ErrorCode> {
         // Direct document deletion (including annotation batches) may remove a
         // label without going through the editor's dependency expansion. Detach
@@ -1431,14 +1519,15 @@ impl Document {
                         data: ElementData::Rectangle(shape),
                     },
                     changes,
+                    host_strip,
                 )?);
             }
         }
         self.validate_arrow_text_bindings()?;
         let bindings = self.arrow_text_bindings();
-        self.synchronize_arrow_text_pairs(&bindings, inverse, changes)?;
+        self.synchronize_arrow_text_pairs(&bindings, inverse, changes, host_strip)?;
         let bubble_bindings = self.speech_bubble_text_bindings();
-        self.synchronize_bubble_text_pairs(&bubble_bindings, inverse, changes)?;
+        self.synchronize_bubble_text_pairs(&bubble_bindings, inverse, changes, host_strip)?;
         let bindings: Vec<_> = bindings.into_iter().chain(bubble_bindings).collect();
         if !bindings.is_empty() {
             let labels: HashSet<_> = bindings.iter().map(|(_, text)| *text).collect();
@@ -1460,6 +1549,7 @@ impl Document {
                         paint_index: 0,
                     },
                     changes,
+                    host_strip,
                 )?);
             }
         }
@@ -1475,6 +1565,7 @@ impl Document {
         bindings: &[(ElementId, ElementId)],
         inverse: &mut Vec<Operation>,
         changes: &mut DocumentDelta,
+        host_strip: bool,
     ) -> Result<(), ErrorCode> {
         for (bubble_id, text_id) in bindings {
             let bubble = self.speech_bubble(*bubble_id)?;
@@ -1489,12 +1580,14 @@ impl Document {
                         data: ElementData::Text(text),
                     },
                     changes,
+                    host_strip,
                 )?);
             }
             if self.element(*text_id)?.meta != meta {
                 inverse.push(self.apply_operation(
                     &Operation::UpdateElementMeta { id: *text_id, meta },
                     changes,
+                    host_strip,
                 )?);
             }
         }
@@ -1506,6 +1599,7 @@ impl Document {
         bindings: &[(ElementId, ElementId)],
         inverse: &mut Vec<Operation>,
         changes: &mut DocumentDelta,
+        host_strip: bool,
     ) -> Result<(), ErrorCode> {
         for (arrow_id, text_id) in bindings {
             let arrow = self.arrow(*arrow_id)?;
@@ -1515,13 +1609,14 @@ impl Document {
             } else {
                 text.center = crate::arrow_text_anchor(arrow);
             }
-            text.rotation = 0.0;
+            arrow.label_axes.orient_label(&mut text);
             text.auto_resize = true;
             let meta = self.element(*arrow_id)?.meta;
             if self.element(*text_id)?.meta != meta {
                 inverse.push(self.apply_operation(
                     &Operation::UpdateElementMeta { id: *text_id, meta },
                     changes,
+                    host_strip,
                 )?);
             }
             if self.text(*text_id)? != &text {
@@ -1531,6 +1626,7 @@ impl Document {
                         data: ElementData::Text(text),
                     },
                     changes,
+                    host_strip,
                 )?);
             }
         }
@@ -1569,7 +1665,10 @@ impl Document {
                     }
                     (*id, previous)
                 }
-                Operation::UpdateElementMeta { id, .. } => (*id, &self.element(*id).ok()?.data),
+                Operation::UpdateElementMeta { id, .. }
+                | Operation::SetStripStrokeOrigin { id, .. } => {
+                    (*id, &self.element(*id).ok()?.data)
+                }
                 Operation::UpdateWatermark { .. } | Operation::UpdateSpotlight { .. } => continue,
                 _ => return None,
             };
@@ -1626,6 +1725,15 @@ impl Document {
 
     pub fn document_revision(&self) -> DocumentRevision {
         self.revision
+    }
+
+    pub fn reorient(&mut self, orientation: crate::CanvasOrientation) {
+        for element in self.slots.iter_mut().flatten() {
+            orientation.element(&mut element.data);
+        }
+        orientation.regions(&mut self.auto_filter_regions);
+        orientation.watermark(&mut self.watermark);
+        self.revision.0 = self.revision.0.wrapping_add(1);
     }
 
     pub fn watermark_config(&self) -> &WatermarkConfig {
@@ -1870,6 +1978,33 @@ impl Document {
     }
 
     pub fn apply(&mut self, transaction: &Transaction) -> Result<ApplyResult, ErrorCode> {
+        self.apply_transaction(transaction, false)
+    }
+
+    /// Applies an engine-generated strip edit or its inverse. Moving the image underneath
+    /// an object also moves locked annotations and background restoration strokes.
+    pub fn apply_host_strip_transaction(
+        &mut self,
+        transaction: &crate::ImageStripTransaction,
+    ) -> Result<crate::AppliedImageStrip, ErrorCode> {
+        if transaction.0.is_empty() {
+            return Ok(crate::AppliedImageStrip {
+                changes: Default::default(),
+                inverse: Default::default(),
+            });
+        }
+        let result = self.apply_transaction(&transaction.0, true)?;
+        Ok(crate::AppliedImageStrip {
+            changes: result.changes,
+            inverse: crate::ImageStripTransaction(result.inverse),
+        })
+    }
+
+    fn apply_transaction(
+        &mut self,
+        transaction: &Transaction,
+        host_strip: bool,
+    ) -> Result<ApplyResult, ErrorCode> {
         if transaction.is_empty() {
             return Err(ErrorCode::InvalidArgument);
         }
@@ -1898,12 +2033,16 @@ impl Document {
         let start_slots_len = self.slots.len();
 
         for operation in &transaction.operations {
-            match self.apply_operation(operation, &mut changes) {
+            match self.apply_operation(operation, &mut changes, host_strip) {
                 Ok(inverse_operation) => inverse.push(inverse_operation),
                 Err(error) => {
                     for rollback_operation in inverse.iter().rev() {
-                        self.apply_operation(rollback_operation, &mut DocumentDelta::default())
-                            .expect("document rollback must succeed");
+                        self.apply_operation(
+                            rollback_operation,
+                            &mut DocumentDelta::default(),
+                            host_strip,
+                        )
+                        .expect("document rollback must succeed");
                     }
                     self.revision = start_revision;
                     self.next_index = start_next_index;
@@ -1919,9 +2058,14 @@ impl Document {
             {
                 self.synchronization_work.1 += (plan.arrows.len() + plan.bubbles.len()) as u64;
             }
-            self.synchronize_arrow_text_pairs(&plan.arrows, &mut inverse, &mut changes)
+            self.synchronize_arrow_text_pairs(&plan.arrows, &mut inverse, &mut changes, host_strip)
                 .and_then(|()| {
-                    self.synchronize_bubble_text_pairs(&plan.bubbles, &mut inverse, &mut changes)
+                    self.synchronize_bubble_text_pairs(
+                        &plan.bubbles,
+                        &mut inverse,
+                        &mut changes,
+                        host_strip,
+                    )
                 })
         } else {
             #[cfg(test)]
@@ -1929,11 +2073,11 @@ impl Document {
                 self.synchronization_work.0 += self.paint_order.len() as u64;
             }
             self.validate_auto_filters()
-                .and_then(|()| self.synchronize_arrow_text(&mut inverse, &mut changes))
+                .and_then(|()| self.synchronize_arrow_text(&mut inverse, &mut changes, host_strip))
         };
         if let Err(error) = synchronized {
             for operation in inverse.iter().rev() {
-                self.apply_operation(operation, &mut DocumentDelta::default())
+                self.apply_operation(operation, &mut DocumentDelta::default(), host_strip)
                     .expect("document rollback must succeed");
             }
             self.revision = start_revision;
@@ -2095,6 +2239,7 @@ impl Document {
         &mut self,
         operation: &Operation,
         changes: &mut ChangeSet,
+        host_strip: bool,
     ) -> Result<Operation, ErrorCode> {
         let mut normalized;
         let operation = match operation {
@@ -2119,6 +2264,28 @@ impl Document {
             _ => operation,
         };
         match operation {
+            Operation::SetStripStrokeOrigin { id, origin } => {
+                if !host_strip || !origin.x.is_finite() || !origin.y.is_finite() {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                let old = self.element_change_snapshot(*id);
+                changes.note_existing_bounds(self, *id);
+                let element = self.lookup_mut(*id)?;
+                let (x, y) = match &mut element.data {
+                    ElementData::FreeDraw(stroke) => (&mut stroke.x, &mut stroke.y),
+                    ElementData::PenFilter(stroke) => (&mut stroke.x, &mut stroke.y),
+                    _ => return Err(ErrorCode::InvalidArgument),
+                };
+                let previous = Point::new(*x, *y);
+                (*x, *y) = (origin.x, origin.y);
+                changes.touch(*id);
+                changes.note_element_bounds(&element.data);
+                changes.note_element_transition(*id, old, self.element_change_snapshot(*id));
+                Ok(Operation::SetStripStrokeOrigin {
+                    id: *id,
+                    origin: previous,
+                })
+            }
             Operation::UpdateAutoFilterRegions { record } => {
                 if let Some(record) = record {
                     record.validate()?;
@@ -2176,9 +2343,10 @@ impl Document {
                 let old_snapshot = self.element_change_snapshot(*id);
                 changes.note_existing_bounds(self, *id);
                 let element = self.lookup_mut(*id)?;
-                if element.meta.locked
-                    || element.data.is_background_restore()
-                    || data.is_background_restore()
+                if !host_strip
+                    && (element.meta.locked
+                        || element.data.is_background_restore()
+                        || data.is_background_restore())
                 {
                     return Err(ErrorCode::InvalidState);
                 }
@@ -3553,6 +3721,10 @@ mod tests {
         assert_eq!(
             resolve_watermark_template("{text} {YYYY}", "changed", None),
             "changed {YYYY}"
+        );
+        assert_eq!(
+            resolve_watermark_template("Press ↵\n{text} {YYYY}", "next", Some(time)),
+            "Press ↵\nnext 2026"
         );
 
         let mut config = WatermarkConfig {

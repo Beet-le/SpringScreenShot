@@ -16,6 +16,7 @@ use snow_draw_engine::{
     TextLayoutOverride, TextLayoutSize, TextStyle, TextVerticalAlign, Vector2, WatermarkConfig,
     WatermarkTemplateApplicationTime, WheelDeltaKind, WheelEvent, ZoomFocus, normalize_font_family,
 };
+use snow_draw_engine_document::CanvasAxes;
 
 use crate::abi::text::{
     copy_optional_str_to_c_char_field, copy_str_to_c_char_field, string_from_c_char_field,
@@ -33,6 +34,22 @@ impl From<SnowColorRgba8> for ColorRgba8 {
     }
 }
 
+fn watermark_horizontal_align_to_rust(value: u8) -> TextHorizontalAlign {
+    match value {
+        1 => TextHorizontalAlign::Left,
+        2 => TextHorizontalAlign::Right,
+        _ => TextHorizontalAlign::Center,
+    }
+}
+
+fn watermark_horizontal_align_from_rust(value: SnowTextHorizontalAlign) -> u8 {
+    match value {
+        SnowTextHorizontalAlign::Center => 0,
+        SnowTextHorizontalAlign::Left => 1,
+        SnowTextHorizontalAlign::Right => 2,
+    }
+}
+
 impl From<SnowWatermarkConfig> for WatermarkConfig {
     fn from(value: SnowWatermarkConfig) -> Self {
         let template_application_time = if value.has_template_application_time != 0 {
@@ -43,6 +60,11 @@ impl From<SnowWatermarkConfig> for WatermarkConfig {
             None
         };
         Self {
+            mirrored: value.mirrored != 0,
+            canvas_axes: CanvasAxes::from_quarter_turns(
+                value.canvas_quarter_turns,
+                value.canvas_mirrored != 0,
+            ),
             color: value.color.into(),
             text: string_from_c_char_field(&value.text_utf8, value.text_utf8_len)
                 .unwrap_or_default(),
@@ -61,6 +83,9 @@ impl From<SnowWatermarkConfig> for WatermarkConfig {
             angle: value.angle,
             gap: value.gap,
             opacity: value.opacity,
+            bold: value.bold != 0,
+            italic: value.italic != 0,
+            horizontal_align: watermark_horizontal_align_to_rust(value.horizontal_align),
         }
         .normalized()
     }
@@ -70,11 +95,19 @@ impl From<WatermarkConfig> for SnowWatermarkConfig {
     fn from(value: WatermarkConfig) -> Self {
         let template_application_time = value.template_application_time;
         let mut out = Self {
+            mirrored: u8::from(value.mirrored),
+            canvas_quarter_turns: value.canvas_axes.quarter_turns(),
+            canvas_mirrored: u8::from(value.canvas_axes.mirrored),
             color: value.color.into(),
             font_size: value.font_size,
             angle: value.angle,
             gap: value.gap,
             opacity: value.opacity,
+            bold: u8::from(value.bold),
+            italic: u8::from(value.italic),
+            horizontal_align: watermark_horizontal_align_from_rust(
+                snow_document_text_horizontal_align_from_rust(value.horizontal_align),
+            ),
             has_template_application_time: u8::from(template_application_time.is_some()),
             template_application_time: template_application_time.unwrap_or_default().into(),
             ..Self::default()
@@ -513,6 +546,35 @@ impl From<SnowTextLayoutSize> for TextLayoutSize {
     }
 }
 
+pub(crate) fn measure_restored_text(
+    callback: SnowTextLayoutMeasurer,
+    text: &snow_draw_engine::TextData,
+) -> Result<TextLayoutSize, snow_draw_engine::ErrorCode> {
+    let family = text.font_family.as_deref().unwrap_or_default();
+    let item = SnowSceneDisplayItem {
+        kind: SnowSceneDisplayItemKind::Text,
+        width: text.width(),
+        font_size: text.font_size,
+        text_bold: u8::from(text.bold),
+        text_italic: u8::from(text.italic),
+        text_horizontal_align: snow_document_text_horizontal_align_from_rust(text.horizontal_align),
+        text_utf8: text.text.as_ptr().cast(),
+        text_utf8_len: text.text.len() as u32,
+        font_family_utf8: family.as_ptr().cast(),
+        font_family_utf8_len: family.len() as u32,
+        ..Default::default()
+    };
+    let mut measured = SnowTextLayoutSize::default();
+    if unsafe { callback(&item, &mut measured) } == 0 {
+        return Err(snow_draw_engine::ErrorCode::Internal);
+    }
+    let layout = snow_draw_engine_document::validate_text_layout_size(measured.into())?;
+    if layout.ink().is_none() {
+        return Err(snow_draw_engine::ErrorCode::InvalidArgument);
+    }
+    Ok(layout)
+}
+
 impl From<SnowTextLayoutOverride> for TextLayoutOverride {
     fn from(value: SnowTextLayoutOverride) -> Self {
         Self {
@@ -664,9 +726,21 @@ impl From<CornerRadii> for SnowCornerRadii {
     }
 }
 
+pub(crate) fn symbol_type_from_c(raw: u32) -> Result<snow_draw_engine::SymbolType, SnowError> {
+    use snow_draw_engine::SymbolType;
+    match raw {
+        0 => Ok(SymbolType::Bracket),
+        1 => Ok(SymbolType::CheckMark),
+        2 => Ok(SymbolType::Cross),
+        _ => Err(SnowError::InvalidArgument),
+    }
+}
+
 impl From<SnowBracketStyle> for BracketStyle {
     fn from(value: SnowBracketStyle) -> Self {
         Self {
+            symbol_width: BracketStyle::default().symbol_width,
+            symbol_type: Default::default(),
             stroke: value.stroke.into(),
             stroke_width: value.stroke_width,
         }
@@ -1149,6 +1223,29 @@ pub(crate) unsafe fn raw_c_enum_is_valid<E: crate::abi::raw_enum::SnowRawEnum>(
     E::from_raw(raw).is_some()
 }
 
+pub(crate) unsafe fn shape_style_enums_are_valid(shape: *const SnowShapeStyle) -> bool {
+    unsafe {
+        raw_c_enum_is_valid(std::ptr::addr_of!((*shape).fill_style))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).start_arrowhead))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).end_arrowhead))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).stroke_style))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).stroke_rendering_style))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).arrow_type))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).arrow_shaft_type))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).highlight_shape))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).shape))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).brush_mode))
+    }
+}
+
+pub(crate) unsafe fn text_style_enums_are_valid(style: *const SnowTextStyle) -> bool {
+    unsafe {
+        raw_c_enum_is_valid(std::ptr::addr_of!((*style).fill_style))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*style).horizontal_align))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*style).vertical_align))
+    }
+}
+
 unsafe fn runtime_style_default_enums_are_valid(defaults: *const SnowStyleDefaults) -> bool {
     let shapes = [
         unsafe { std::ptr::addr_of!((*defaults).rectangle) },
@@ -1159,21 +1256,11 @@ unsafe fn runtime_style_default_enums_are_valid(defaults: *const SnowStyleDefaul
         unsafe { std::ptr::addr_of!((*defaults).rectangle_highlight) },
         unsafe { std::ptr::addr_of!((*defaults).pen_highlight) },
     ];
-    for shape in shapes {
-        if !unsafe {
-            raw_c_enum_is_valid(std::ptr::addr_of!((*shape).fill_style))
-                && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).start_arrowhead))
-                && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).end_arrowhead))
-                && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).stroke_style))
-                && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).stroke_rendering_style))
-                && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).arrow_type))
-                && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).arrow_shaft_type))
-                && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).highlight_shape))
-                && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).shape))
-                && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).brush_mode))
-        } {
-            return false;
-        }
+    if shapes
+        .into_iter()
+        .any(|shape| !unsafe { shape_style_enums_are_valid(shape) })
+    {
+        return false;
     }
 
     unsafe {
@@ -1181,6 +1268,7 @@ unsafe fn runtime_style_default_enums_are_valid(defaults: *const SnowStyleDefaul
             && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).magnifier.leader_arrowhead))
             && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).magnifier.connection_type))
             && (*defaults).magnifier.source_outline <= 1
+            && (*defaults).magnifier.sharp_magnification <= 1
             && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).distance.unit))
             && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).angle.unit))
             && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).angle.angle_type))
@@ -1189,9 +1277,7 @@ unsafe fn runtime_style_default_enums_are_valid(defaults: *const SnowStyleDefaul
             && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).spotlight_shape))
             && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).rectangle_filter.filter_type))
             && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).pen_filter.filter_type))
-            && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).text.fill_style))
-            && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).text.horizontal_align))
-            && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).text.vertical_align))
+            && text_style_enums_are_valid(std::ptr::addr_of!((*defaults).text))
             && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).serial_number.numeric_type))
             && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).serial_number.fill_style))
             && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).serial_number.stroke_style))
@@ -1202,6 +1288,17 @@ unsafe fn runtime_style_default_enums_are_valid(defaults: *const SnowStyleDefaul
                 (*defaults).serial_number.serial_number_type
             ))
     }
+}
+
+pub(crate) fn runtime_config_with_symbol(
+    config: Option<&SnowRuntimeConfig>,
+    symbol_type: u32,
+    symbol_width: f64,
+) -> Result<RuntimeConfig, SnowError> {
+    let mut config = runtime_config_from_c(config)?;
+    config.style_defaults.editor.bracket.symbol_width = symbol_width;
+    config.style_defaults.editor.bracket.symbol_type = symbol_type_from_c(symbol_type)?;
+    Ok(config)
 }
 
 pub(crate) fn runtime_config_from_c(
@@ -1312,6 +1409,8 @@ pub(crate) fn runtime_config_from_c(
                 },
             },
             watermark: WatermarkConfig {
+                mirrored: false,
+                canvas_axes: CanvasAxes::default(),
                 color: defaults.watermark.color.into(),
                 text: watermark_text,
                 template_value: watermark_template_value,
@@ -1328,6 +1427,11 @@ pub(crate) fn runtime_config_from_c(
                 angle: defaults.watermark.angle,
                 gap: defaults.watermark.gap,
                 opacity: defaults.watermark.opacity,
+                bold: defaults.watermark.bold != 0,
+                italic: defaults.watermark.italic != 0,
+                horizontal_align: watermark_horizontal_align_to_rust(
+                    defaults.watermark.horizontal_align,
+                ),
             },
             spotlight: SpotlightConfig {
                 color: defaults.spotlight.color.into(),
@@ -1373,6 +1477,7 @@ impl From<SnowMagnifierStyle> for snow_draw_engine::MagnifierStyle {
             factor: value.factor,
             connection_type: value.connection_type.into(),
             source_outline: value.source_outline != 0,
+            sharp_magnification: value.sharp_magnification != 0,
             leader_arrowhead: snow_arrowhead_to_rust(value.leader_arrowhead),
             arrow_ratio: value.arrow_ratio,
             corner_radii: value.corner_radii.into(),
@@ -1395,7 +1500,8 @@ impl From<snow_draw_engine::MagnifierStyle> for SnowMagnifierStyle {
             factor: value.factor,
             connection_type: value.connection_type.into(),
             source_outline: u8::from(value.source_outline),
-            reserved: [0; 3],
+            sharp_magnification: u8::from(value.sharp_magnification),
+            reserved: [0; 2],
             leader_arrowhead: snow_arrowhead_from_rust(value.leader_arrowhead),
             arrow_ratio: value.arrow_ratio,
             corner_radii: value.corner_radii.into(),
@@ -2212,15 +2318,41 @@ mod tests {
             second: 56,
         };
         let expected = WatermarkConfig {
-            text: "watermark".to_owned(),
-            template_value: "  {text} {YYYY}  ".to_owned(),
+            text: "watermark\n↵ text".to_owned(),
+            template_value: "  {text}\n{YYYY} ↵  ".to_owned(),
             template_application_time: Some(application_time),
+            canvas_axes: CanvasAxes::from_quarter_turns(1, true),
+            bold: true,
+            italic: true,
+            horizontal_align: TextHorizontalAlign::Right,
             ..WatermarkConfig::default()
         };
 
         let c_config: SnowWatermarkConfig = expected.clone().into();
         assert_eq!(c_config.has_template_application_time, 1);
+        assert_eq!(
+            (c_config.canvas_quarter_turns, c_config.canvas_mirrored),
+            (1, 1)
+        );
+        assert_eq!(
+            (c_config.bold, c_config.italic, c_config.horizontal_align),
+            (1, 1, 2)
+        );
         assert_eq!(WatermarkConfig::from(c_config), expected);
+        let mut resolved = [0; snow_draw_engine::WATERMARK_TEXT_CAPACITY];
+        let mut len = 0;
+        let result = unsafe {
+            crate::abi::style_exports::snow_watermark_resolve_text(
+                &c_config,
+                resolved.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        assert_eq!(result, SnowError::Ok);
+        assert_eq!(
+            std::str::from_utf8(&resolved[..usize::from(len)]).unwrap(),
+            "  watermark\n↵ text\n2026 ↵  "
+        );
 
         let prefix = "a".repeat(SNOW_WATERMARK_TEMPLATE_UTF8_CAPACITY - 1);
         let c_config: SnowWatermarkConfig = WatermarkConfig {

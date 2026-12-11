@@ -77,10 +77,19 @@ bool structurallyValidCanvasPayload(const QByteArray& payload) {
 snow_shot::storage::PersistedSelection
 persistedSelection(const ScreenshotSelectionParams& selection) {
     return {
-        selection.selection,   selection.radius,           selection.shadowWidth,
-        selection.shadowColor, selection.lockAspectRatio,  selection.lockDragAspectRatio,
-        selection.region,      selection.layoutCompaction, selection.backgroundOpacityPercent,
-        selection.borderType,  selection.borderWidth,      selection.borderColor,
+        selection.selection,
+        selection.radius,
+        selection.shadowWidth,
+        selection.shadowColor,
+        selection.lockAspectRatio,
+        selection.lockDragAspectRatio,
+        selection.region,
+        selection.layoutCompaction,
+        selection.backgroundOpacityPercent,
+        selection.borderType,
+        selection.borderWidth,
+        selection.borderColor,
+        selection.backgroundBlurPercent,
     };
 }
 
@@ -91,6 +100,7 @@ presentationSelection(const snow_shot::storage::PersistedSelection& selection) {
     result.region = selection.region;
     result.layoutCompaction = selection.layoutCompaction;
     result.backgroundOpacityPercent = selection.backgroundOpacityPercent;
+    result.backgroundBlurPercent = selection.backgroundBlurPercent;
     result.radius = selection.cornerRadius;
     result.borderType = selection.borderType;
     result.borderWidth = selection.borderWidth;
@@ -596,12 +606,8 @@ bool ScreenshotHistoryService::navigateNext() {
     return navigateTo(m_navigationIndex - 1);
 }
 
-bool ScreenshotHistoryService::returnToCurrentScreenshot() {
-    if (m_navigationInProgress || m_navigationIndex <= 0 || !m_liveEndpoint.has_value()) {
-        return false;
-    }
-    reapCompletedWrites();
-    return navigateTo(0);
+bool ScreenshotHistoryService::viewingHistoricalScreenshot() const {
+    return m_navigationIndex > 0;
 }
 
 bool ScreenshotHistoryService::navigateTo(int index) {
@@ -893,6 +899,8 @@ bool ScreenshotHistoryService::applyEntry(const ScreenshotHistoryEntry& entry) {
     m_context.selection = restoredSelection;
     resetSelectionNavigation();
     m_context.interaction.cancelDrag();
+    if (!entry.persistent)
+        m_context.intelligentSelection.setSmartSelectionSuppressed(false);
     bool requestIntelligentSelection = false;
     if (entry.persistent || !m_context.selection.hasPixelSelection()) {
         m_context.intelligentSelection.clearTransientState();
@@ -918,6 +926,8 @@ bool ScreenshotHistoryService::applyEntry(const ScreenshotHistoryEntry& entry) {
 
 void ScreenshotHistoryService::resetCaptureNavigation() {
     resetSelectionNavigation();
+    if (viewingHistoricalScreenshot())
+        m_context.intelligentSelection.setSmartSelectionSuppressed(false);
     ++m_navigationGeneration;
     if (m_navigationInProgress) {
         m_navigationInProgress = false;

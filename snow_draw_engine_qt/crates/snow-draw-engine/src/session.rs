@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use snow_draw_engine_core::ErrorCode;
-use snow_draw_engine_document::Document;
+use snow_draw_engine_document::{
+    Document, TextData, TextLayoutSize, validate_text, validate_text_layout_size,
+};
 use snow_draw_engine_editor::PersistedEditorSession;
 use snow_draw_engine_model::DocumentModel;
 
@@ -10,9 +12,38 @@ use crate::{Engine, history::HistoryStore};
 
 // Persisted counters became authoritative for badge creation in version 9.
 const SERIAL_NUMBER_COUNTERS_SESSION_SCHEMA_VERSION: u32 = 9;
-pub const DOCUMENT_SESSION_SCHEMA_VERSION: u32 = 16;
+pub const DOCUMENT_SESSION_SCHEMA_VERSION: u32 = 17;
 pub const DOCUMENT_HISTORY_SCHEMA_VERSION: u32 = 12;
 pub const MAX_DOCUMENT_SESSION_BYTES: usize = 16 * 1024 * 1024;
+
+pub type TextLayoutMeasurer<'a> = dyn FnMut(&TextData) -> Result<TextLayoutSize, ErrorCode> + 'a;
+
+fn migrate_text_layouts(
+    document: &mut Document,
+    history: &mut HistoryStore,
+    measure: Option<&mut TextLayoutMeasurer<'_>>,
+) -> Result<(), ErrorCode> {
+    let Some(measure) = measure.filter(|_| !document.canvas_text_layouts) else {
+        return Ok(());
+    };
+    let mut update = |text: &mut TextData| {
+        validate_text(text)?;
+        if text.layout.ink().is_none() || text.width() < 1.0 {
+            return Ok(());
+        }
+        let layout = measure(text)?;
+        // Keep the saved position and wrap width. In particular, bound text must
+        // stay centered on its owner through history replay.
+        text.layout = validate_text_layout_size(
+            layout.with_wrap(text.width(), text.height().max(layout.height())),
+        )?;
+        Ok(())
+    };
+    document.update_text_layouts(&mut update)?;
+    history.update_text_layouts(&mut update)?;
+    document.canvas_text_layouts = true;
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -141,11 +172,20 @@ impl Engine {
         bytes: &[u8],
         config: RuntimeEngineConfig,
     ) -> Result<Self, ErrorCode> {
+        Self::restore_session_with_text_layouts(bytes, config, None)
+    }
+
+    pub fn restore_session_with_text_layouts(
+        bytes: &[u8],
+        config: RuntimeEngineConfig,
+        measure: Option<&mut TextLayoutMeasurer<'_>>,
+    ) -> Result<Self, ErrorCode> {
         let mut session: DocumentSession = deserialize_drawing(bytes, DrawingPayloadKind::Session)?;
         if !(1..=DOCUMENT_SESSION_SCHEMA_VERSION).contains(&session.schema_version) {
             return Err(ErrorCode::Unsupported);
         }
 
+        migrate_text_layouts(&mut session.document, &mut session.history, measure)?;
         let model = DocumentModel::from_document(session.document)?;
         session.history.normalize_angle_invariants()?;
         session.history.validate_session(&model)?;
@@ -184,11 +224,20 @@ impl Engine {
         bytes: &[u8],
         config: RuntimeEngineConfig,
     ) -> Result<Self, ErrorCode> {
+        Self::restore_history_with_text_layouts(bytes, config, None)
+    }
+
+    pub fn restore_history_with_text_layouts(
+        bytes: &[u8],
+        config: RuntimeEngineConfig,
+        measure: Option<&mut TextLayoutMeasurer<'_>>,
+    ) -> Result<Self, ErrorCode> {
         let mut history: DocumentHistory = deserialize_drawing(bytes, DrawingPayloadKind::History)?;
         if !(1..=DOCUMENT_HISTORY_SCHEMA_VERSION).contains(&history.schema_version) {
             return Err(ErrorCode::Unsupported);
         }
 
+        migrate_text_layouts(&mut history.document, &mut history.history, measure)?;
         let model = DocumentModel::from_document(history.document)?;
         history.history.normalize_angle_invariants()?;
         history.history.validate_session(&model)?;
@@ -208,8 +257,17 @@ impl Engine {
         &mut self,
         bytes: &[u8],
     ) -> Result<crate::MutationResult, ErrorCode> {
+        self.replace_history_with_text_layouts(bytes, None)
+    }
+
+    pub fn replace_history_with_text_layouts(
+        &mut self,
+        bytes: &[u8],
+        measure: Option<&mut TextLayoutMeasurer<'_>>,
+    ) -> Result<crate::MutationResult, ErrorCode> {
         let replacement =
-            Self::from_serialized_document_history_with_config(bytes, self.config.clone())?;
+            Self::restore_history_with_text_layouts(bytes, self.config.clone(), measure)?;
+        self.style_preview = None;
         self.model = replacement.model;
         self.history = replacement.history;
         self.speech_bubble_layout_origin = None;
@@ -233,6 +291,71 @@ mod tests {
         WatermarkConfig, WatermarkTemplateApplicationTime,
     };
     use snow_draw_engine_editor::ActiveTool;
+
+    #[test]
+    fn bound_creation_styles_round_trip_and_legacy_sessions_seed_from_standalone() {
+        use crate::{BoundCreationStyles, TextCreationScenario};
+        use snow_draw_engine_document::{TextHorizontalAlign, TextVerticalAlign};
+        let mut engine = Engine::default();
+        let mut text = engine.text_creation_style(TextCreationScenario::Standalone);
+        text.font_size = 33.0;
+        text.horizontal_align = TextHorizontalAlign::Right;
+        text.vertical_align = TextVerticalAlign::Bottom;
+        let mut arrow = engine.editor.arrow_style(&engine.model);
+        arrow.stroke_width = 9.0;
+        let seed = BoundCreationStyles::from_standalone(&text, arrow);
+        let mut custom = seed.clone();
+        custom.serial_number_text.italic = true;
+        custom.shape_text.bold = true;
+        custom.speech_bubble_text.vertical_align = TextVerticalAlign::Top;
+        custom.arrow_text.font_size = 43.0;
+        custom.serial_number_arrow.stroke_width = 11.0;
+        engine
+            .set_text_and_arrow_creation_styles(text, arrow, custom.clone())
+            .unwrap();
+        let bytes = engine.serialize_document_session().unwrap();
+        let mut legacy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        legacy["schemaVersion"] = 16.into();
+        legacy["editor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("boundStyles")
+            .unwrap();
+        for (payload, profiles) in [
+            (bytes, custom),
+            (serde_json::to_vec(&legacy).unwrap(), seed),
+        ] {
+            let restored = Engine::from_serialized_document_session(&payload).unwrap();
+            assert_eq!(
+                restored
+                    .text_creation_style(TextCreationScenario::Standalone)
+                    .font_size,
+                33.0
+            );
+            assert_eq!(
+                restored.text_creation_style(TextCreationScenario::Shape),
+                profiles.shape_text
+            );
+            assert_eq!(
+                restored.text_creation_style(TextCreationScenario::SerialNumber),
+                profiles.serial_number_text
+            );
+            assert_eq!(
+                restored.text_creation_style(TextCreationScenario::Arrow),
+                profiles.arrow_text
+            );
+            assert_eq!(
+                restored.text_creation_style(TextCreationScenario::SpeechBubble),
+                profiles.speech_bubble_text
+            );
+            let saved: serde_json::Value =
+                serde_json::from_slice(&restored.serialize_document_session().unwrap()).unwrap();
+            assert_eq!(
+                saved["editor"]["boundStyles"],
+                serde_json::to_value(profiles).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn current_snapshot_and_checkpoint_ignore_oversized_history() {
@@ -658,18 +781,23 @@ mod tests {
         );
     }
 
-    fn remove_watermark_template_fields(value: &mut serde_json::Value) {
+    fn remove_new_watermark_fields(value: &mut serde_json::Value) {
         match value {
             serde_json::Value::Object(object) => {
-                object.remove("template_value");
-                object.remove("template_application_time");
+                if object.contains_key("template_value") {
+                    object.remove("template_value");
+                    object.remove("template_application_time");
+                    object.remove("bold");
+                    object.remove("italic");
+                    object.remove("horizontal_align");
+                }
                 for child in object.values_mut() {
-                    remove_watermark_template_fields(child);
+                    remove_new_watermark_fields(child);
                 }
             }
             serde_json::Value::Array(array) => {
                 for child in array {
-                    remove_watermark_template_fields(child);
+                    remove_new_watermark_fields(child);
                 }
             }
             _ => {}
@@ -795,8 +923,11 @@ mod tests {
         let mut engine = Engine::new(RuntimeEngineConfig::default());
         let viewport = engine.create_viewport(Default::default()).unwrap();
         let expected = WatermarkConfig {
-            text: "draft".to_owned(),
-            template_value: "{text} {YYYY-MM-DD_HH-mm-ss}".to_owned(),
+            text: "draft\n\nsecond line\n".to_owned(),
+            template_value: "{text}\n{YYYY-MM-DD_HH-mm-ss}".to_owned(),
+            bold: true,
+            italic: true,
+            horizontal_align: snow_draw_engine_document::TextHorizontalAlign::Right,
             template_application_time: Some(WatermarkTemplateApplicationTime {
                 year: 2026,
                 month: 9,
@@ -842,13 +973,18 @@ mod tests {
                 serde_json::from_slice(&legacy_source.serialize_document_session().unwrap())
                     .unwrap();
             legacy_session["schemaVersion"] = serde_json::json!(schema_version);
-            remove_watermark_template_fields(&mut legacy_session);
+            remove_new_watermark_fields(&mut legacy_session);
             let restored = Engine::from_serialized_document_session(
                 &serde_json::to_vec(&legacy_session).unwrap(),
             )
             .unwrap();
             assert!(restored.watermark_config().template_value.is_empty());
             assert_eq!(restored.watermark_config().template_application_time, None);
+            assert!(!restored.watermark_config().bold && !restored.watermark_config().italic);
+            assert_eq!(
+                restored.watermark_config().horizontal_align,
+                snow_draw_engine_document::TextHorizontalAlign::Center
+            );
             assert_eq!(
                 restored.watermark_config().resolved_text(),
                 restored.watermark_config().text
@@ -858,13 +994,17 @@ mod tests {
                 serde_json::from_slice(&legacy_source.serialize_document_history().unwrap())
                     .unwrap();
             legacy_history["schemaVersion"] = serde_json::json!(schema_version);
-            remove_watermark_template_fields(&mut legacy_history);
+            remove_new_watermark_fields(&mut legacy_history);
             let restored = Engine::from_serialized_document_history(
                 &serde_json::to_vec(&legacy_history).unwrap(),
             )
             .unwrap();
             assert!(restored.watermark_config().template_value.is_empty());
             assert_eq!(restored.watermark_config().template_application_time, None);
+            assert_eq!(
+                restored.watermark_config().horizontal_align,
+                snow_draw_engine_document::TextHorizontalAlign::Center
+            );
         }
     }
 

@@ -19,6 +19,7 @@
     "SystemTrayController",
     "TitleBarWidget",
     "snow_shot::app::ApplicationController",
+    "snow_shot::presentation::RadialMenuPopup",
     "snow_shot::presentation::SystemTrayController"
   ],
   "settings": [
@@ -40,6 +41,7 @@
     "MainWindowSkin",
     "PermissionGuide",
     "PinnedToolbarEditorSettingsWidget",
+    "RadialMenuEditor",
     "RecordingToolbarEditorSettingsWidget",
     "ScreenshotMcpSettings",
     "ScreenshotToolbarEditorSettingsWidget",
@@ -78,7 +80,8 @@
   "annotation": [
     "ScreenshotQuickTextAnnotationToolbar",
     "snow_shot::presentation::GlobalCanvasController",
-    "ScreenshotToolPalette"
+    "ScreenshotToolPalette",
+    "SerialNumberToolbar"
   ],
   "export": [
     "ScreenshotClipboardService",
@@ -132,6 +135,7 @@
   ],
   "history": [
     "CaptureHistoryRepository",
+    "HistoryBatchExport",
     "ImageStitchingDocument",
     "ImageStitchingEditorWidget",
     "ImageStitchingPdfExport",
@@ -141,6 +145,7 @@
     "ImageStitchingWindow",
     "HistoryEntryWidget",
     "HistoryFileLocation",
+    "HistoryView",
     "ImageEditingWindow",
     "ImageSplitDocument",
     "ImageSplitEditorWidget",

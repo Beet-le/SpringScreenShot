@@ -10,7 +10,10 @@ pub mod source;
 pub mod trim;
 pub mod video_index;
 pub mod webcam;
-pub use trim::{FixedFrameTimeline, PlaybackSpeed, RetimedFrameTiming, TrimRange};
+pub use trim::{
+    AudioSampleTiming, FixedFrameTimeline, PlaybackSpeed, RetimedFrameTiming, SourceFrameClock,
+    TrimRange,
+};
 pub use webcam::{WebcamOrientation, WebcamShape, WebcamStyle};
 
 pub use artifact::{
@@ -18,13 +21,14 @@ pub use artifact::{
     RecordingArtifact, SessionManifest,
 };
 pub use bundle::{
-    BundleAssetKind, BundleAssetRecord, RecordingBundleAsset, RecordingBundleFooter,
-    read_recording_bundle_asset, read_recording_bundle_footer, write_recording_bundle,
+    BundleAssetKind, BundleAssetRecord, BundleAudioReader, RecordingBundleAsset,
+    RecordingBundleFooter, read_recording_bundle_asset, read_recording_bundle_footer,
+    write_recording_bundle, write_recording_bundle_with_compact_audio,
 };
 pub use error::{RecordingModelError, Result};
 pub use input::{
-    InputMouseButton, InputStoreReader, InputStoreWriter, KeyEventRecord, PointerTransform,
-    RecordedInput, RecordedInputEvent, RecordedMouseClick,
+    InputMouseButton, InputStoreReader, InputStoreWriter, KeyEventRecord, PointerSample,
+    PointerTransform, RecordedInput, RecordedInputEvent, RecordedMouseClick,
 };
 pub use model::StoredFrame;
 pub use mouse::{

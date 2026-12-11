@@ -15,18 +15,21 @@ class QWidget;
 // recording selection windows. All potentially blocking native disposal is off-thread.
 class RecordingRenderJob final : public QObject {
   public:
-    enum class Outcome { Succeeded, Kept, Discarded };
+    enum class Outcome { Succeeded, UsedOriginal, Kept, Discarded };
+    enum class FailurePolicy { AwaitDecision, KeepSource };
     RecordingRenderJob(SnowRecordingSource* source, bool showDialog, QScreen* screen,
                        QObject* parent, const QRect& anchorGeometry = {},
-                       QWidget* windowOwner = nullptr);
+                       QWidget* windowOwner = nullptr, bool originalAvailable = false);
     ~RecordingRenderJob() override;
     void start();
     // Detach before the recording area is hidden or destroyed, preserving the job's UI.
     void detachWindowOwner();
+    void setFailurePolicy(FailurePolicy policy);
     // Retain native work until process exit; terminal shutdown must not cancel or join it.
     void prepareForSessionEnd();
     bool cancel();
     bool retry();
+    bool useOriginalRecording();
     bool release(bool discard);
     [[nodiscard]] QJsonObject state() const;
     [[nodiscard]] QString sourcePath() const;

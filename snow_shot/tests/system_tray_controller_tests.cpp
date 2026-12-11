@@ -4,6 +4,8 @@
 #include "snow_shot/presentation/pinnedwindowgroupmanager.h"
 #include "snow_shot/presentation/settings/settingsregistry.h"
 #include "snow_shot/presentation/systemtraycontroller.h"
+#include "snow_shot/presentation/components/icons/iconrenderutils.h"
+#include "snow_shot/presentation/components/icons/snowshoticons.h"
 #include "../src/presentation/services/systemtraymenuposition.h"
 #include "../src/presentation/capture/screenshotcaptureinputblockers.h"
 #include "snow_shot/presentation/mainwindowskincontroller.h"
@@ -203,15 +205,35 @@ void verifyTraySkinDestruction(snow_shot::presentation::SystemTrayController& co
             "restore skin opacity");
 }
 
+#ifdef Q_OS_MACOS
+void requireScreenshotMenuPalette(QAction* action, const QPalette& palette) {
+    const auto ref = snow_shot::presentation::icons::custom::twotone::ScreenshotFeature();
+    for (const auto mode : {QIcon::Normal, QIcon::Selected, QIcon::Disabled}) {
+        const QColor ink =
+            mode == QIcon::Disabled   ? palette.color(QPalette::Disabled, QPalette::Text)
+            : mode == QIcon::Selected ? palette.color(QPalette::Active, QPalette::HighlightedText)
+                                      : palette.color(QPalette::Active, QPalette::Text);
+        const QSize size(16, 16);
+        const auto icon = action->icon().pixmap(size, 1.0, mode);
+        const auto expected =
+            snow_shot::presentation::icons::renderTintedIconPixmap(ref, size, 1.0, ink, mode);
+        require(!expected.isNull() && icon.toImage() == expected.toImage(),
+                "the screenshot frame should follow its menu state and retain its purple corner");
+    }
+}
+#endif
+
 void verifyConfiguredTrayMenuOptions(snow_shot::presentation::SystemTrayController& controller) {
     using snow_shot::storage::TraySettings;
     using Action = snow_shot::presentation::GlobalShortcutAction;
+    const auto radialId = QStringLiteral("quick.radial-menu");
     const auto stitchId = QStringLiteral("quick.stitch-selected-images");
     const auto splitId = QStringLiteral("quick.split-selected-images");
     const auto editId = QStringLiteral("quick.edit-selected-images");
     const auto compressId = QStringLiteral("quick.compress-selected-images");
     const auto mouseToggleId = QStringLiteral("quick.toggle-global-mouse");
     const auto defaults = TraySettings().menuOptions();
+    require(!defaults.contains(radialId), "the wheel menu is opt-in");
     require(!defaults.contains(mouseToggleId), "the mouse toggle is omitted from default settings");
 #ifdef Q_OS_WIN
     const auto topmostId = QStringLiteral("quick.toggle-window-under-cursor-always-on-top");
@@ -249,12 +271,19 @@ void verifyConfiguredTrayMenuOptions(snow_shot::presentation::SystemTrayControll
     QPointer<adqt::widgets::AdContextMenu> menu = controller.createContextMenu();
     QApplication::processEvents();
     QStringList visible;
+    QAction* radial = nullptr;
     QAction* stitching = nullptr;
     QAction* splitting = nullptr;
     QAction* editing = nullptr;
     QAction* compression = nullptr;
     QAction* mouseToggle = nullptr;
     for (auto* action : menu->actions()) {
+#ifdef Q_OS_MACOS
+        if (action->data().toString() == QStringLiteral("quick.screenshot"))
+            requireScreenshotMenuPalette(action, menu->palette());
+#endif
+        if (action->data().toString() == radialId)
+            radial = action;
         if (action->data().toString() == stitchId)
             stitching = action;
         if (action->data().toString() == splitId)
@@ -305,6 +334,13 @@ void verifyConfiguredTrayMenuOptions(snow_shot::presentation::SystemTrayControll
                 imageActions.last() == Action::ToggleWindowUnderCursorAlwaysOnTop,
             "the optional topmost tray entry dispatches its own action exactly once");
 #endif
+    require(radial && radial->isVisible() && radial->text() == QStringLiteral("Wheel menu") &&
+                adqt::icons::describeIcon(menu->actionIcon(radial)).key.name ==
+                    QStringLiteral("wheel-menu"),
+            "the configured tray entry displays the wheel menu name and icon");
+    radial->trigger();
+    require(imageActions.last() == Action::RadialMenu,
+            "the wheel menu tray entry dispatches its own command");
     const auto mouseToggleIndex = visible.indexOf(mouseToggleId);
     require(mouseToggleIndex > 0 &&
                 visible.at(mouseToggleIndex - 1) == QStringLiteral("quick.toggle-global-hotkeys"),
@@ -579,20 +615,6 @@ void verifyTraySkins(snow_shot::presentation::SystemTrayController& controller,
                  {QStringLiteral("interface/tray_menu_skin_position"), QStringLiteral("center")}}),
             "restore skin settings");
 }
-
-#ifdef Q_OS_MACOS
-bool containsOpaqueColor(const QImage& image, const QColor& color) {
-    for (int y = 0; y < image.height(); ++y) {
-        for (int x = 0; x < image.width(); ++x) {
-            const QColor pixel = image.pixelColor(x, y);
-            if (pixel.alpha() == 255 && pixel.rgb() == color.rgb()) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-#endif
 
 bool hasTrayMenu() {
     for (auto* widget : QApplication::topLevelWidgets())
@@ -1576,14 +1598,7 @@ int main(int argc, char* argv[]) {
     requireActionText(screenshotMenuAction, QStringLiteral("Screenshot"),
                       "Screenshot should use its catalog label");
 #ifdef Q_OS_MACOS
-    const QImage screenshotMenuIcon =
-        screenshotMenuAction->icon().pixmap(QSize(32, 32), QIcon::Normal).toImage();
-    require(containsOpaqueColor(screenshotMenuIcon,
-                                menu->palette().color(QPalette::Active, QPalette::Text)) &&
-                containsOpaqueColor(screenshotMenuIcon, QColor(QStringLiteral("#9254de"))) &&
-                !containsOpaqueColor(screenshotMenuIcon, QColor(QStringLiteral("#1677ff"))),
-            "the native screenshot menu icon must use menu foreground with only its fixed purple "
-            "accent");
+    requireScreenshotMenuPalette(screenshotMenuAction, menu->palette());
 #endif
     requireActionText(delayedScreenshotMenuAction, QStringLiteral("Run after 3 seconds"),
                       "Delayed screenshot should use the canonical shortcut title");
@@ -2049,6 +2064,8 @@ int main(int argc, char* argv[]) {
     for (const auto& entry :
          {std::pair{QStringLiteral("quick.open-pin-to-screen-management"),
                     snow_shot::presentation::GlobalShortcutAction::OpenPinToScreenManagement},
+          std::pair{QStringLiteral("quick.radial-menu"),
+                    snow_shot::presentation::GlobalShortcutAction::RadialMenu},
           std::pair{QStringLiteral("quick.global-canvas"),
                     snow_shot::presentation::GlobalShortcutAction::GlobalCanvas},
           std::pair{QStringLiteral("quick.stitch-selected-images"),

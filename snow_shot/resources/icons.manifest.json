@@ -695,6 +695,22 @@
     },
     {
       "variant": "outlined",
+      "symbol": "ExpandHorizontal",
+      "name": "expand-horizontal",
+      "source": "../src/presentation/components/icons/resources/expand-horizontal.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "ExpandVertical",
+      "name": "expand-vertical",
+      "source": "../src/presentation/components/icons/resources/expand-vertical.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
       "symbol": "ExportConfiguration",
       "name": "export-configuration",
       "source": "../src/presentation/components/icons/resources/export-configuration.svg",
@@ -719,9 +735,33 @@
     },
     {
       "variant": "outlined",
+      "symbol": "FillCrosshatched",
+      "name": "fill-crosshatched",
+      "source": "../src/presentation/components/icons/resources/fill-crosshatched.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "FillHatched",
+      "name": "fill-hatched",
+      "source": "../src/presentation/components/icons/resources/fill-hatched.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
       "symbol": "FillSolid",
       "name": "fill-solid",
       "source": "../src/presentation/components/icons/resources/fill-solid.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "FitToWindow",
+      "name": "fit-to-window",
+      "source": "../src/presentation/components/icons/resources/fit-to-window.svg",
       "colorModel": "monochrome",
       "fit": "contain"
     },
@@ -935,6 +975,14 @@
     },
     {
       "variant": "outlined",
+      "symbol": "MagnifierSharp",
+      "name": "magnifier-sharp",
+      "source": "../src/presentation/components/icons/resources/magnifier-sharp.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
       "symbol": "Markdown",
       "name": "markdown",
       "source": "../src/presentation/components/icons/resources/markdown.svg",
@@ -962,14 +1010,6 @@
       "symbol": "MoveSelectionVertical",
       "name": "move-selection-vertical",
       "source": "../src/presentation/components/icons/resources/move-selection-vertical.svg",
-      "colorModel": "monochrome",
-      "fit": "contain"
-    },
-    {
-      "variant": "outlined",
-      "symbol": "OcrTranslate",
-      "name": "ocr-translate",
-      "source": "../src/presentation/components/icons/resources/ocr-translate.svg",
       "colorModel": "monochrome",
       "fit": "contain"
     },
@@ -1215,6 +1255,14 @@
     },
     {
       "variant": "outlined",
+      "symbol": "RecordingVolume",
+      "name": "recording-volume",
+      "source": "../src/presentation/components/icons/resources/recording-volume.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
       "symbol": "RefreshCapture",
       "name": "refresh-capture",
       "source": "../src/presentation/components/icons/resources/refresh-capture.svg",
@@ -1258,14 +1306,6 @@
       "symbol": "Save",
       "name": "save",
       "source": "../src/presentation/components/icons/resources/save.svg",
-      "colorModel": "monochrome",
-      "fit": "contain"
-    },
-    {
-      "variant": "outlined",
-      "symbol": "ScanQrcode",
-      "name": "scan-qrcode",
-      "source": "../src/presentation/components/icons/resources/scan-qrcode.svg",
       "colorModel": "monochrome",
       "fit": "contain"
     },
@@ -1394,14 +1434,6 @@
       "symbol": "SelectionLockAspect",
       "name": "selection-lock-aspect",
       "source": "../src/presentation/components/icons/resources/selection-lock-aspect.svg",
-      "colorModel": "monochrome",
-      "fit": "contain"
-    },
-    {
-      "variant": "outlined",
-      "symbol": "SelectionRadius",
-      "name": "selection-radius",
-      "source": "../src/presentation/components/icons/resources/selection-radius.svg",
       "colorModel": "monochrome",
       "fit": "contain"
     },
@@ -1543,6 +1575,54 @@
     },
     {
       "variant": "outlined",
+      "symbol": "StrokeArchitect",
+      "name": "stroke-architect",
+      "source": "../src/presentation/components/icons/resources/stroke-architect.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "StrokeArtist",
+      "name": "stroke-artist",
+      "source": "../src/presentation/components/icons/resources/stroke-artist.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "StrokeCartoonist",
+      "name": "stroke-cartoonist",
+      "source": "../src/presentation/components/icons/resources/stroke-cartoonist.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "StrokeDashed",
+      "name": "stroke-dashed",
+      "source": "../src/presentation/components/icons/resources/stroke-dashed.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "StrokeDotted",
+      "name": "stroke-dotted",
+      "source": "../src/presentation/components/icons/resources/stroke-dotted.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "StrokeSolid",
+      "name": "stroke-solid",
+      "source": "../src/presentation/components/icons/resources/stroke-solid.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
       "symbol": "TableRecognition",
       "name": "table-recognition",
       "source": "../src/presentation/components/icons/resources/table-recognition.svg",
@@ -1570,6 +1650,22 @@
       "symbol": "ToolArrow",
       "name": "tool-arrow",
       "source": "../src/presentation/components/icons/resources/tool-arrow.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "ToolCheckMark",
+      "name": "tool-check-mark",
+      "source": "../src/presentation/components/icons/resources/tool-check-mark.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "ToolCrossMark",
+      "name": "tool-cross-mark",
+      "source": "../src/presentation/components/icons/resources/tool-cross-mark.svg",
       "colorModel": "monochrome",
       "fit": "contain"
     },
@@ -1738,6 +1834,14 @@
       "symbol": "WatermarkGap",
       "name": "watermark-gap",
       "source": "../src/presentation/components/icons/resources/watermark-gap.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "WheelMenu",
+      "name": "wheel-menu",
+      "source": "../src/presentation/components/icons/resources/wheel-menu.svg",
       "colorModel": "monochrome",
       "fit": "contain"
     },

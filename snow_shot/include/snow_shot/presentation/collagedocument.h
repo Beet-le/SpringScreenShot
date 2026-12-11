@@ -187,6 +187,8 @@ struct ImageStitchingLayout final {
 };
 
 [[nodiscard]] QSize transformedSize(const ImageStitchingItem& item);
+// Fit within the collage preview bounds, normalize to sRGB when profiled, and use a pixel DPR of 1.
+[[nodiscard]] QImage prepareImageStitchingPreview(const QImage& image, const QImage& supplied = {});
 [[nodiscard]] QImage transformedPreview(const ImageStitchingItem& item);
 // Quantize once in output pixels so the preview and row exporter use identical placement.
 [[nodiscard]] QRect resolveImageStitchingStaticImageRect(const ImageStitchingItem& item,
@@ -205,6 +207,7 @@ class ImageStitchingDocument final : public QObject {
 
     [[nodiscard]] const QVector<ImageStitchingItem>& items() const;
     [[nodiscard]] int indexOf(quint64 id) const;
+    [[nodiscard]] qint64 previewBytes() const;
     // Changes only when the ordered image collection or one of its transforms changes.
     [[nodiscard]] quint64 contentRevision() const;
     [[nodiscard]] ImageStitchingSettings settings() const;
@@ -288,6 +291,11 @@ struct ImageStitchingResourceUsage final {
 // A single imported image is limited to 64 million pixels. Rendering reserves room for two
 // four-byte rasters; use the same admission policy before capturing or importing live pins.
 [[nodiscard]] qint64 imageStitchingImageImportBytes(QSize size, QString* error = nullptr);
+
+// Reserve the output before rendering and tie its charge to the shared QImage storage.
+[[nodiscard]] QImage retainImageStitchingRaster(QSize size, qint64 bytes,
+                                                const std::function<QImage()>& render,
+                                                QString* error = nullptr);
 
 // Admit pixels and painting scratch before capture() allocates its four-byte raster. The returned
 // immutable image owns the pixel reservation, including while queued or held by an export worker.

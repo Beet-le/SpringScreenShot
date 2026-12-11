@@ -119,11 +119,8 @@ QImage composeSelectionResultFromRuntime(SnowCanvasRuntime& runtime, const QRect
     SNOW_SHOT_CLIPBOARD_PERF_COUNTER("export.rendered_bytes", content.sizeInBytes());
     SNOW_SHOT_CLIPBOARD_PERF_SCOPE("export.compose_result");
     SNOW_SHOT_PIN_PERF_SCOPE("export.compose_result");
-    const QImage background =
-        renderScreenshotSelectionBackground(sources, selection, pixelSize, outputStyle, plan.get());
-    if (outputStyle.backgroundOpacityPercent > 0 && background.isNull())
-        return {};
-    QImage result = ScreenshotResultCompositor::compose(content, outputStyle, 1.0, 1.0, background);
+    QImage result = composeScreenshotSelectionWithBackground(content, sources, selection, pixelSize,
+                                                             outputStyle, plan.get());
     if (result.isNull()) {
         qWarning("Screenshot selection export failed: stage=compose_result width=%d height=%d",
                  content.width(), content.height());
@@ -276,7 +273,7 @@ ScreenshotExportService::freezeSelectionResult(const QRect& selection,
     QByteArray documentSession;
     {
         SNOW_SHOT_CLIPBOARD_PERF_SCOPE("export.serialize_document");
-        documentSession = m_context.runtime.serializeDocumentSession();
+        documentSession = m_context.runtime.serializeDocumentSnapshot();
     }
     auto spec = screenshotSelectionRenderSpec(m_context.displaySession, selection);
     spec.scale *= scale;
@@ -367,6 +364,10 @@ bool ScreenshotExportService::requestSelectionClipboard(const QRect& selection,
         return false;
     }
 
+    const QPointer<QObject> guardedReceiver(receiver);
+    const QPointer<QObject> guardedCompletionContext(m_completionContext);
+    if (!m_context.runtime.prepareForImageExport() || !guardedReceiver || !guardedCompletionContext)
+        return false;
     const snow_shot::presentation::clipboard_perf::Stopwatch requestTimer;
     const auto placement = prepareClipboardPlacement(selection, style, compaction);
     const auto encoding = snow_shot::presentation::screenshotEncodingOptions(
@@ -375,7 +376,7 @@ bool ScreenshotExportService::requestSelectionClipboard(const QRect& selection,
     QByteArray documentSession;
     {
         SNOW_SHOT_CLIPBOARD_PERF_SCOPE("export.serialize_document");
-        documentSession = m_context.runtime.serializeDocumentSession();
+        documentSession = m_context.runtime.serializeDocumentSnapshot();
     }
     const auto spec = screenshotSelectionRenderSpec(m_context.displaySession, selection);
     const auto plan = exportLayoutPlan(style, spec, compaction);
@@ -394,8 +395,7 @@ bool ScreenshotExportService::requestSelectionClipboard(const QRect& selection,
     }
 
     auto* worker = static_cast<ScreenshotExportWorker*>(m_worker);
-    const QPointer<QObject> guardedReceiver(receiver);
-    const QPointer<QObject> guardedCompletionContext(m_completionContext);
+
     const snow_shot::presentation::clipboard_perf::Stopwatch workerQueueTimer;
     const bool scheduled = QMetaObject::invokeMethod(
         worker,
@@ -523,7 +523,7 @@ ScreenshotExportService::PinnedSelectionRender ScreenshotExportService::freezePi
     {
         SNOW_SHOT_PIN_PERF_SCOPE("export.serialize_document");
         if (renderAnnotations) {
-            documentSession = m_context.runtime.serializeDocumentSession();
+            documentSession = m_context.runtime.serializeDocumentSnapshot();
             if (documentSession.isEmpty())
                 return {};
         }

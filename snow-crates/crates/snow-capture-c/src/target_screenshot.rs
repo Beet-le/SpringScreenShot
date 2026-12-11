@@ -31,7 +31,7 @@ unsafe fn plan(
         SnowCaptureScreenshotRequest,
         Target,
         CapturePixelFormat,
-        CaptureBackendKind,
+        ScreenshotBackendPreference,
     ),
     String,
 > {
@@ -66,11 +66,17 @@ unsafe fn plan(
         (window, None) if window != 0 => Target::Window(window),
         _ => return Err("target screenshot requires exactly one monitor or window".to_owned()),
     };
+    let preferred = match &target {
+        Target::Monitor(_) => parse_screenshot_backend(request.capture_backend)?,
+        Target::Window(_) => {
+            ScreenshotBackendPreference::Backend(parse_capture_backend(request.capture_backend)?)
+        }
+    };
     Ok((
         screenshot,
         target,
         parse_pixel_format(request.pixel_format)?,
-        parse_capture_backend(request.capture_backend)?,
+        preferred,
     ))
 }
 
@@ -83,20 +89,119 @@ fn monitor_matches(entry: &MonitorEntry, identity: &str) -> bool {
             .is_some_and(|id| identity == format!("display:{id}"))
 }
 
+#[cfg(target_os = "macos")]
+fn direct_display_id(name: &str) -> Option<u32> {
+    let id: u32 = name.strip_prefix("display:")?.parse().ok()?;
+    (id > 0 && name == format!("display:{id}")).then_some(id)
+}
+
+#[cfg(target_os = "macos")]
+fn capture_display_id(
+    identity: String,
+    display_id: u32,
+    options: CaptureOptions,
+    preferred: ScreenshotBackendPreference,
+    snapshot: TargetSnapshot,
+) -> Result<SnapshotFrame, CaptureFailure> {
+    let primary = snow_macos::content::main_display_id() == display_id;
+    let id = MonitorId::from_parts(
+        0,
+        u64::from(display_id),
+        display_id as isize,
+        identity,
+        primary,
+    );
+    let mut session = snapshot.open(|| {
+        let system = screenshot_capture_system(preferred)?;
+        system
+            .open_session(CaptureTarget::Monitor(id.clone()), options)
+            .map_err(|error| match error {
+                CaptureError::MonitorLost => {
+                    format!("capture monitor is unavailable: {}", id.name()).into()
+                }
+                other => other.into(),
+            })
+    })?;
+    let frame = snapshot.capture(&mut session)?;
+    let source = frame
+        .metadata()
+        .capture_transform()
+        .ok_or("missing display geometry")?
+        .source;
+    let id = id.with_desktop_geometry(snow_capture::monitor::MonitorDesktopGeometry {
+        x: source.x,
+        y: source.y,
+        width: source.width,
+        height: source.height,
+        pixel_width: frame.width(),
+        pixel_height: frame.height(),
+    });
+    Ok(SnapshotFrame {
+        entry: MonitorEntry {
+            stable_id: sanitize_cstring(id.stable_id()),
+            name: sanitize_cstring(id.name()),
+            id,
+            x: source.x.round() as i32,
+            y: source.y.round() as i32,
+            expected_width: source.width.round() as u32,
+            expected_height: source.height.round() as u32,
+            is_primary: primary,
+        },
+        frame: Arc::new(frame),
+    })
+}
+
+fn capture_monitor_snapshot(
+    identity: String,
+    options: CaptureOptions,
+    preferred: ScreenshotBackendPreference,
+    snapshot: TargetSnapshot,
+) -> Result<SnapshotFrame, CaptureFailure> {
+    #[cfg(target_os = "macos")]
+    if let Some(display_id) = direct_display_id(&identity) {
+        return capture_display_id(identity, display_id, options, preferred, snapshot);
+    }
+    let (entry, mut session) = snapshot.open(|| {
+        let system = screenshot_capture_system(preferred)?;
+        let entry = build_monitor_entries(&system)?
+            .into_iter()
+            .find(|entry| monitor_matches(entry, &identity))
+            .ok_or_else(|| format!("capture monitor is unavailable: {identity}"))?;
+        let session = system.open_session(CaptureTarget::Monitor(entry.id.clone()), options)?;
+        Ok((entry, session))
+    })?;
+    let frame = snapshot.capture(&mut session)?;
+    // Preserve the layout paired with acquisition. Re-inspecting a target
+    // after snapshot release can reject valid pixels after unplug/movement.
+    Ok(SnapshotFrame {
+        entry,
+        frame: Arc::new(frame),
+    })
+}
+
 fn capture_target(
     request: SnowCaptureScreenshotRequest,
     target: Target,
     pixel_format: CapturePixelFormat,
-    preferred: CaptureBackendKind,
-) -> Result<SnowCaptureScreenshotResultImpl, String> {
+    preferred: ScreenshotBackendPreference,
+) -> Result<SnowCaptureScreenshotResultImpl, CaptureFailure> {
     let cancellation = if request.cancellation_token.is_null() {
         CancellationToken::default()
     } else {
         unsafe { &*request.cancellation_token }.canceled.clone()
     };
     if cancellation.is_canceled() {
-        return Err("screenshot capture canceled".to_owned());
+        return Err("screenshot capture canceled".into());
     }
+    #[cfg(windows)]
+    let deadline = match &target {
+        Target::Monitor(identity) => {
+            FirstFrameDeadline::snapshot_named(identity.as_str(), Instant::now())
+        }
+        Target::Window(window) => {
+            FirstFrameDeadline::snapshot(&CaptureTarget::Window(native_window_id(*window)?))
+        }
+    };
     // Match desktop acquisition's one query per transaction, including native window alpha.
     #[cfg(windows)]
     let color_query = if request.flags & SCREENSHOT_REQUEST_RESTORE_ORIGINAL_COLORS != 0 {
@@ -111,70 +216,38 @@ fn capture_target(
     let correction = color_query.as_ref().map(|query| query.snapshot());
     #[cfg(not(windows))]
     let correction = None;
-    let include_cursor = request.flags & SCREENSHOT_REQUEST_INCLUDE_CURSOR != 0;
+    let snapshot = TargetSnapshot {
+        include_cursor: request.flags & SCREENSHOT_REQUEST_INCLUDE_CURSOR != 0,
+        cancellation: cancellation.clone(),
+        correction,
+        #[cfg(windows)]
+        deadline,
+    };
     let options = snapshot_options(1, 0, pixel_format)?;
     let result = match target {
         Target::Window(window) => SnowCaptureScreenshotResultImpl {
             frames: Vec::new(),
             focused_window: Some(capture_window_snapshot(
-                window,
-                options,
-                preferred,
-                include_cursor,
-                cancellation.clone(),
-                correction,
+                window, options, preferred, snapshot,
             )?),
         },
-        Target::Monitor(identity) => {
-            let system = screenshot_capture_system(preferred)?;
-            // Enumerating geometry opens no capture backend or worker. Only the selected
-            // monitor reaches open_session, preparation and pixel acquisition.
-            let entry = build_monitor_entries(&system)?
-                .into_iter()
-                .find(|entry| monitor_matches(entry, &identity))
-                .ok_or_else(|| format!("capture monitor is unavailable: {identity}"))?;
-            let mut session = system
-                .open_session(CaptureTarget::Monitor(entry.id.clone()), options)
-                .map_err(|error| error.to_string())?;
-            let mut frame = match correction {
-                Some(query) => session.capture_snapshot_with_color_query(
-                    include_cursor,
-                    cancellation.clone(),
-                    query,
-                ),
-                None => session.capture_snapshot(include_cursor, cancellation.clone()),
-            }
-            .map_err(|error| error.to_string())?;
-            if session.active_capture_access_count() != 0 {
-                let _ = session.reset_to_prepared();
-                return Err(
-                    "capture access remained active after targeted monitor capture".to_owned(),
-                );
-            }
-            if include_cursor {
-                frame.composite_attached_cursor();
-            }
-            // Preserve the layout paired with acquisition. Re-inspecting a target
-            // after snapshot release can reject valid pixels after unplug/movement.
-            SnowCaptureScreenshotResultImpl {
-                frames: vec![SnapshotFrame {
-                    entry,
-                    frame: Arc::new(frame),
-                }],
-                focused_window: None,
-            }
-        }
+        Target::Monitor(identity) => SnowCaptureScreenshotResultImpl {
+            frames: vec![capture_monitor_snapshot(
+                identity, options, preferred, snapshot,
+            )?],
+            focused_window: None,
+        },
     };
     if cancellation.is_canceled() {
-        return Err("screenshot capture canceled".to_owned());
+        return Err("screenshot capture canceled".into());
     }
     Ok(result)
 }
 
 fn with_target_admission<T>(
     input: &SnowCaptureTargetScreenshotRequest,
-    capture: impl FnOnce() -> Result<T, String>,
-) -> Result<T, String> {
+    capture: impl FnOnce() -> Result<T, CaptureFailure>,
+) -> Result<T, CaptureFailure> {
     let rejected = Arc::new(std::sync::Mutex::new(false));
     let policy = input.admit_raster.map(|callback| {
         let context = input.admission_context as usize;
@@ -194,7 +267,7 @@ fn with_target_admission<T>(
     let result = snow_core::raster_admission::with_policy(policy, capture);
     // Every target session (including its WGC worker) has been dropped/joined.
     if *rejected.lock().unwrap() {
-        Err("resource_limit".to_owned())
+        Err("resource_limit".into())
     } else {
         result
     }
@@ -207,20 +280,22 @@ fn with_target_admission<T>(
 pub unsafe extern "C" fn snow_capture_target_screenshot(
     request: *const SnowCaptureTargetScreenshotRequest,
 ) -> *mut SnowCaptureScreenshotResultImpl {
-    let result = unsafe { plan(request) }.and_then(|(capture, target, format, preferred)| {
-        // plan checked the complete versioned request before reading trailing fields.
-        let input = unsafe { &*request };
-        with_target_admission(input, || {
-            with_capture_autoreleasepool(|| capture_target(capture, target, format, preferred))
-        })
-    });
+    let result = unsafe { plan(request) }
+        .map_err(CaptureFailure::from)
+        .and_then(|(capture, target, format, preferred)| {
+            // plan checked the complete versioned request before reading trailing fields.
+            let input = unsafe { &*request };
+            with_target_admission(input, || {
+                with_capture_autoreleasepool(|| capture_target(capture, target, format, preferred))
+            })
+        });
     match result {
         Ok(result) => {
             clear_last_error();
             Box::into_raw(Box::new(result))
         }
         Err(error) => {
-            set_last_error(error);
+            set_capture_failure(error);
             ptr::null_mut()
         }
     }
@@ -229,6 +304,23 @@ pub unsafe extern "C" fn snow_capture_target_screenshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_the_canonical_native_display_name_uses_direct_resolution() {
+        assert_eq!(direct_display_id("display:7"), Some(7));
+        assert_eq!(direct_display_id("display:4294967295"), Some(u32::MAX));
+        for alias in [
+            "display:07",
+            "display:+7",
+            "display:0",
+            "display:4294967296",
+            "0000000000000000-0000000000000007",
+            "display:7 ",
+        ] {
+            assert_eq!(direct_display_id(alias), None, "{alias}");
+        }
+    }
 
     fn request() -> SnowCaptureTargetScreenshotRequest {
         SnowCaptureTargetScreenshotRequest {
@@ -260,7 +352,10 @@ mod tests {
         assert_eq!(target, Target::Monitor("display:7".into()));
         assert_eq!(capture.flags, input.screenshot.flags);
         assert_eq!(format, CapturePixelFormat::Bgra8);
-        assert_eq!(backend, CaptureBackendKind::Auto);
+        assert_eq!(
+            backend,
+            ScreenshotBackendPreference::Backend(CaptureBackendKind::Auto)
+        );
         input.screenshot.focused_window = 42;
         assert!(unsafe { plan(&input) }.is_err());
         input.monitor_utf8 = ptr::null();
@@ -285,6 +380,24 @@ mod tests {
         assert!(unsafe { plan(&input) }.is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn an_expired_target_never_opens_its_backend() {
+        let snapshot = TargetSnapshot {
+            cancellation: CancellationToken::default(),
+            include_cursor: false,
+            correction: None,
+            deadline: FirstFrameDeadline::snapshot_named(
+                "monitor",
+                Instant::now() - Duration::from_secs(2),
+            ),
+        };
+        let error = snapshot
+            .open::<()>(|| panic!("expired target opened"))
+            .unwrap_err();
+        assert_eq!(error.status, SnowCaptureErrorStatus::FirstFrameTimeout);
+    }
+
     #[test]
     fn target_cancellation_precedes_native_enumeration_and_acquisition() {
         let token = snow_capture_cancellation_token_create();
@@ -292,7 +405,7 @@ mod tests {
         let mut input = request();
         input.screenshot.cancellation_token = token;
         assert!(unsafe { snow_capture_target_screenshot(&input) }.is_null());
-        assert!(LAST_ERROR.with(|error| error.borrow().to_string_lossy().contains("canceled")));
+        assert!(LAST_ERROR.with(|error| error.borrow().0.to_string_lossy().contains("canceled")));
         unsafe { snow_capture_cancellation_token_destroy(token) };
     }
 
@@ -307,14 +420,28 @@ mod tests {
             (4, CaptureBackendKind::ScreenCaptureKit),
         ] {
             input.capture_backend = value;
-            assert_eq!(unsafe { plan(&input) }.unwrap().3, expected);
+            assert_eq!(
+                unsafe { plan(&input) }.unwrap().3,
+                ScreenshotBackendPreference::Backend(expected)
+            );
         }
-        for value in [5, u8::MAX] {
+        input.capture_backend = SCREENSHOT_BACKEND_DISPLAY_AUTO;
+        assert_eq!(
+            unsafe { plan(&input) }.unwrap().3,
+            ScreenshotBackendPreference::DisplayAuto
+        );
+        input.monitor_utf8 = ptr::null();
+        input.screenshot.focused_window = 42;
+        assert!(unsafe { plan(&input) }.is_err());
+
+        input = request();
+        for value in [6, u8::MAX] {
             input.capture_backend = value;
             assert!(unsafe { snow_capture_target_screenshot(&input) }.is_null());
             assert!(LAST_ERROR.with(|error| {
                 error
                     .borrow()
+                    .0
                     .to_string_lossy()
                     .contains("invalid capture backend")
             }));
@@ -357,7 +484,10 @@ mod tests {
         input.struct_size = valid.struct_size;
         input.screenshot = valid.screenshot;
         input.monitor_utf8 = valid.monitor_utf8;
-        assert_eq!(unsafe { plan(&input) }.unwrap().3, CaptureBackendKind::Auto);
+        assert_eq!(
+            unsafe { plan(&input) }.unwrap().3,
+            ScreenshotBackendPreference::Backend(CaptureBackendKind::Auto)
+        );
     }
 
     #[test]
@@ -408,7 +538,7 @@ mod tests {
             assert_eq!(frame.as_bytes().as_ptr(), before);
             Ok(())
         });
-        assert_eq!(result.unwrap_err(), "resource_limit");
+        assert_eq!(result.unwrap_err().message, "resource_limit");
         assert_eq!(context.calls.load(std::sync::atomic::Ordering::Relaxed), 2);
         assert!(snow_core::raster_admission::current().is_none());
         let mut frame = snow_capture::frame::Frame::empty();

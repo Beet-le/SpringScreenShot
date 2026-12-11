@@ -631,35 +631,38 @@ void ScreenshotTableEditor::redoEdit() {
 }
 
 void ScreenshotTableEditor::copySelection() {
-    if (copySelectionToClipboard()) {
-        emit copyCompleted();
-    }
+    if (const auto request = m_requestCopy)
+        request(ScreenshotRecognitionCopy::Result);
+    else
+        static_cast<void>(copySelectionToClipboard());
 }
 
 std::unique_ptr<QMimeData> ScreenshotTableEditor::clipboardMimeData() const {
-    if (m_previewOnly)
-        return {};
-    if (m_session == nullptr) {
+    if (m_previewOnly || m_session == nullptr) {
         return {};
     }
-    // A current cell is navigation state, not a text selection. Copy the
-    // complete recognized table when the selection model has no indexes.
-    const ScreenshotTableRange range =
-        selectionModel()->selectedIndexes().isEmpty()
-            ? ScreenshotTableRange{0, 0, m_session->document.rowCount() - 1,
-                                   m_session->document.columnCount() - 1}
-            : selectedRange();
-    if (!range.isValid()) {
+    return m_session->document.toClipboardMimeData();
+}
+
+std::unique_ptr<QMimeData> ScreenshotTableEditor::selectedCellsClipboardMimeData() const {
+    if (m_previewOnly || m_session == nullptr)
         return {};
-    }
-    return m_session->document.toClipboardMimeData(range);
+    return m_session->document.toClipboardMimeData(selectedRange());
 }
 
 bool ScreenshotTableEditor::copySelectionToClipboard() {
+    return copyTableToClipboard(ScreenshotRecognitionCopy::Preview);
+}
+
+bool ScreenshotTableEditor::copyTableToClipboard(ScreenshotRecognitionCopy intent) {
+    if (const auto request = m_requestCopy)
+        return request(intent);
     if (QApplication::clipboard() == nullptr) {
         return false;
     }
-    auto mimeData = clipboardMimeData();
+    auto mimeData = intent == ScreenshotRecognitionCopy::TableSelection
+                        ? selectedCellsClipboardMimeData()
+                        : clipboardMimeData();
     if (!mimeData) {
         return false;
     }
@@ -747,8 +750,8 @@ void ScreenshotTableEditor::keyPressEvent(QKeyEvent* event) {
         return;
     }
     if (snow_shot::shortcuts::matchesStandardShortcut(*event, QKeySequence::Copy)) {
-        copySelection();
         event->accept();
+        copySelection();
         return;
     }
     if (snow_shot::shortcuts::matchesStandardShortcut(*event, QKeySequence::Paste)) {
@@ -829,17 +832,19 @@ void ScreenshotTableEditor::showContextMenu(const QPoint& globalPosition,
         selectRange(m_session->document.spanRangeAt(clicked.row(), clicked.column()));
     }
 
-    adqt::widgets::AdContextMenu menu(this);
-    menu.setObjectName(QStringLiteral("screenshotTableContextMenu"));
-    QAction* copyAction = menu.addItem(tr("Copy"), adqt::icons::antd::outlined::Copy());
-    QAction* pasteAction = menu.addItem(tr("Paste"), adqt::icons::antd::outlined::Snippets());
+    auto* menu = new adqt::widgets::AdContextMenu(this);
+    menu->setDeleteOnHide();
+    menu->setObjectName(QStringLiteral("screenshotTableContextMenu"));
+    QAction* copyAction =
+        menu->addItem(tr("Copy selected cells"), adqt::icons::antd::outlined::Copy());
+    QAction* pasteAction = menu->addItem(tr("Paste"), adqt::icons::antd::outlined::Snippets());
     QAction* clearAction =
-        menu.addItem(tr("Clear contents"), adqt::icons::antd::outlined::IconDelete());
-    menu.addSeparator();
+        menu->addItem(tr("Clear contents"), adqt::icons::antd::outlined::IconDelete());
+    menu->addSeparator();
     QAction* mergeAction =
-        menu.addItem(tr("Merge cells"), adqt::icons::antd::outlined::MergeCells());
+        menu->addItem(tr("Merge cells"), adqt::icons::antd::outlined::MergeCells());
     QAction* splitAction =
-        menu.addItem(tr("Split cells"), adqt::icons::antd::outlined::SplitCells());
+        menu->addItem(tr("Split cells"), adqt::icons::antd::outlined::SplitCells());
     const ScreenshotTableCommandState state = commandState();
     copyAction->setEnabled(state.hasSelection);
     pasteAction->setEnabled(!m_previewOnly && QApplication::clipboard() != nullptr &&
@@ -849,15 +854,14 @@ void ScreenshotTableEditor::showContextMenu(const QPoint& globalPosition,
     splitAction->setEnabled(state.canSplit);
 
     connect(copyAction, &QAction::triggered, this, [this]() {
-        if (selectionModel() != nullptr && !selectionModel()->selectedIndexes().isEmpty()) {
-            static_cast<void>(copySelectionToClipboard());
-        }
+        if (commandState().hasSelection)
+            static_cast<void>(copyTableToClipboard(ScreenshotRecognitionCopy::TableSelection));
     });
     connect(pasteAction, &QAction::triggered, this, &ScreenshotTableEditor::pasteSelection);
     connect(clearAction, &QAction::triggered, this, &ScreenshotTableEditor::clearSelectionContents);
     connect(mergeAction, &QAction::triggered, this, &ScreenshotTableEditor::mergeSelection);
     connect(splitAction, &QAction::triggered, this, &ScreenshotTableEditor::splitSelection);
-    menu.execAt(globalPosition);
+    menu->popupAt(globalPosition);
 }
 
 void ScreenshotTableEditor::showCellEditorContextMenu(QPlainTextEdit* editor,
@@ -866,14 +870,15 @@ void ScreenshotTableEditor::showCellEditorContextMenu(QPlainTextEdit* editor,
         return;
     }
 
-    adqt::widgets::AdContextMenu menu(this);
-    menu.setObjectName(QStringLiteral("screenshotTableCellEditorContextMenu"));
-    QAction* copy = menu.addItem(tr("Copy"), adqt::icons::antd::outlined::Copy());
-    QAction* cut = menu.addItem(tr("Cut"), adqt::icons::antd::outlined::Scissor());
-    QAction* paste = menu.addItem(tr("Paste"), adqt::icons::antd::outlined::Snippets());
-    QAction* remove = menu.addItem(tr("Delete"), adqt::icons::antd::outlined::IconDelete());
-    menu.addSeparator();
-    QAction* selectAll = menu.addItem(tr("Select all"), adqt::icons::antd::outlined::Select());
+    auto* menu = new adqt::widgets::AdContextMenu(this);
+    menu->setDeleteOnHide();
+    menu->setObjectName(QStringLiteral("screenshotTableCellEditorContextMenu"));
+    QAction* copy = menu->addItem(tr("Copy"), adqt::icons::antd::outlined::Copy());
+    QAction* cut = menu->addItem(tr("Cut"), adqt::icons::antd::outlined::Scissor());
+    QAction* paste = menu->addItem(tr("Paste"), adqt::icons::antd::outlined::Snippets());
+    QAction* remove = menu->addItem(tr("Delete"), adqt::icons::antd::outlined::IconDelete());
+    menu->addSeparator();
+    QAction* selectAll = menu->addItem(tr("Select all"), adqt::icons::antd::outlined::Select());
 
     const bool hasSelection = editor->textCursor().hasSelection();
     const bool writable = !editor->isReadOnly();
@@ -903,7 +908,7 @@ void ScreenshotTableEditor::showCellEditorContextMenu(QPlainTextEdit* editor,
         }
     });
     connect(selectAll, &QAction::triggered, editor, &QPlainTextEdit::selectAll);
-    menu.execAt(globalPosition);
+    menu->popupAt(globalPosition);
 }
 
 void ScreenshotTableEditor::wheelEvent(QWheelEvent* event) {

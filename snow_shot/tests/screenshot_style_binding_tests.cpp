@@ -9,6 +9,7 @@
 #include <QInputMethodEvent>
 #include "widgets/button.h"
 #include "widgets/input_line_edit.h"
+#include "widgets/input_text_edit.h"
 #include "widgets/popover.h"
 #include "widgets/select.h"
 #include "widgets/slider.h"
@@ -125,6 +126,93 @@ QJsonArray documentSlots(const SnowCanvasRuntime& runtime) {
         .value(QStringLiteral("slots"))
         .toArray();
 }
+void boundDraftEditsReachOtherEditorsAndPreserveUneditedFields() {
+    namespace storage = snow_shot::storage;
+    auto& config = storage::ApplicationStorage::instance().configuration();
+    const auto saved = config.snapshot();
+    const auto restore =
+        qScopeGuard([&] { require(config.applySnapshot(saved), "restore styles"); });
+    require(storage::DrawingSettings().setSyncToolColors(false), "set independent tool colors");
+    const auto serial = QStringLiteral("drawing/serial_number_text_style");
+    const auto shape = QStringLiteral("drawing/shape_text_style");
+    const auto plainArrow = QStringLiteral("drawing/arrow_style");
+    const auto seqArrow = QStringLiteral("drawing/serial_number_arrow_style");
+    const auto size = QStringLiteral("font_size");
+    const auto width = QStringLiteral("stroke_width");
+    const auto marker = QStringLiteral("future_field");
+    const QJsonObject serialStyle{{size, 47}, {QStringLiteral("bold"), true}, {marker, 5}};
+    const QJsonObject shapeStyle{{size, 32}, {QStringLiteral("italic"), true}, {marker, 8}};
+    require(config.setValues({{serial, serialStyle},
+                              {shape, shapeStyle},
+                              {plainArrow, QJsonObject{{width, 2}, {marker, 1}}},
+                              {seqArrow, QJsonObject{{width, 9}, {marker, 2}}}}),
+            "seed independent styles with unknown future properties");
+    const auto initial = screenshotCanvasToolStyleDefaults();
+    SnowCanvasWidget canvas;
+    SnowCanvasWidget peer;
+    ScreenshotToolPalette palette(options());
+    ScreenshotToolPalette peerPalette(options());
+    ScreenshotStyleBinding binding(palette, canvas, &palette);
+    ScreenshotStyleBinding peerBinding(peerPalette, peer, &peerPalette);
+    const auto start = [](SnowCanvasWidget& editor) {
+        editor.resize(500, 310);
+        editor.show();
+        require(editor.setCanvasTool(SnowCanvasTool::SerialNumber), "start sequence label");
+        mouse(editor, QEvent::MouseButtonPress, {80, 80});
+        mouse(editor, QEvent::MouseMove, {220, 120});
+        mouse(editor, QEvent::MouseButtonRelease, {220, 120});
+        require(editor.hasActiveTextEditing(), "drag starts a new sequence label draft");
+    };
+    start(peer);
+    start(canvas);
+    auto patch = initial.text;
+    patch.fontSize = 38;
+    require(canvas.canvasStyleToolbarState().textStyle ==
+                    initial.resolvedBoundStyles().serialNumberText &&
+                canvas.commitStyleEdit(SnowCanvasTextEdit{patch, SnowCanvasTextStyleMixedFontSize}),
+            "a sequence draft accepts a font-size-only edit");
+    auto expected = serialStyle;
+    expected.insert(size, 38);
+    require(
+        config.value(serial) == expected && config.value(shape) == shapeStyle &&
+            screenshotCanvasToolStyleDefaults().text == initial.text &&
+            peer.canvasStyleToolbarState().textStyle.fontSize == 47 &&
+            peerPalette.creationStyleDefaults().resolvedBoundStyles().serialNumberText.fontSize ==
+                38,
+        "only the scenario and field change while a peer draft keeps its own appearance");
+    QKeyEvent cancel(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+    QApplication::sendEvent(&canvas, &cancel);
+    require(!canvas.hasActiveTextEditing() && canvas.undo() && config.value(serial) == expected,
+            "cancelling a draft and undoing its canvas gesture preserve its style preference");
+    require(canvas.setCanvasTool(SnowCanvasTool::SerialNumber), "activate sequence numbers");
+    mouse(canvas, QEvent::MouseButtonPress, {350, 200});
+    mouse(canvas, QEvent::MouseButtonRelease, {350, 200});
+    require(canvas.setCanvasTool(SnowCanvasTool::Select), "select the new badge");
+    mouse(canvas, QEvent::MouseButtonPress, {350, 200});
+    mouse(canvas, QEvent::MouseButtonRelease, {350, 200});
+    require(canvas.createSerialNumberText() && canvas.canvasStyleToolbarState().textStyle.bold &&
+                canvas.canvasStyleToolbarState().textStyle.fontSize == 38,
+            "Create Text uses the preference edited while dragging a sequence label");
+    patch.fontSize = 51;
+    require(persistScreenshotCanvasStyleEdit(
+                SnowCanvasTextEdit{patch, SnowCanvasTextStyleMixedFontSize,
+                                   SnowCanvasSerialNumberText | SnowCanvasShapeText}),
+            "apply one text edit across two scenarios");
+    auto expectedShape = shapeStyle;
+    expected.insert(size, 51);
+    expectedShape.insert(size, 51);
+    require(config.value(serial) == expected && config.value(shape) == expectedShape,
+            "bulk edits preserve the remaining properties of each label style");
+    auto arrow = initial.arrow;
+    arrow.strokeWidth = 6;
+    require(persistScreenshotCanvasStyleEdit(SnowCanvasShapeEdit{
+                arrow, SnowCanvasShapeStylePropertyStrokeWidth, SnowCanvasShapeKind::Arrow,
+                SnowCanvasStandaloneArrow | SnowCanvasSerialNumberArrow}) &&
+                config.value(plainArrow).toObject() == QJsonObject{{width, 6}, {marker, 1}} &&
+                config.value(seqArrow).toObject() == QJsonObject{{width, 6}, {marker, 2}},
+            "bulk arrow edits preserve each profile's other settings");
+}
+
 void arrowCreationDefaultsRestoreShaftAndRatio() {
     SnowCanvasWidget canvas;
     auto defaults = screenshotCanvasToolStyleDefaults();
@@ -1125,6 +1213,17 @@ struct WatermarkEditor {
         return editor;
     }
 
+    void editText(const QString& value) {
+        palette.show();
+        auto* popup = text()->findChild<adqt::widgets::AdPopover*>();
+        require(popup != nullptr, "the watermark text popover should exist");
+        popup->show();
+        auto* editor = popup->contentWidget()->findChild<adqt::widgets::AdTextEdit*>();
+        require(editor != nullptr && popup->isVisible(), "the watermark editor should open");
+        editor->setPlainText(value);
+        popup->hide();
+    }
+
     QLineEdit* templateText() {
         auto* select = palette.findChild<adqt::widgets::AdSelect*>(
             QStringLiteral("screenshotWatermarkTemplateSelect"));
@@ -1145,15 +1244,15 @@ void watermarkContentEditsPersistOnlyCommittedFields() {
     require(settings.setContent({}), "start watermark edits without saved content");
     WatermarkEditor editor;
     editor.activate();
-    editor.text()->setText(QStringLiteral("  版权所有 © 雪  "));
-    const QString text = QStringLiteral("版权所有 © 雪");
-    const QString templateValue = QStringLiteral("  {text} / {YYYY-MM-DD_HH-mm-ss}  ");
-    editor.editTemplate(templateValue);
+    const QString text = QStringLiteral("版权所有 © 雪\n\nSecond line\n");
+    editor.editText(text);
+    const QString templateValue = QStringLiteral("  {text}\n{YYYY-MM-DD_HH-mm-ss}  ");
+    editor.editTemplate(QStringLiteral(R"(  {text}\n{YYYY-MM-DD_HH-mm-ss}  )"));
     require(editor.binding.lastSaveSucceeded() == true &&
                 settings.content() == snow_shot::storage::WatermarkContent{text, templateValue} &&
                 editor.canvas.canvasWatermarkConfig().text == text &&
                 editor.canvas.canvasWatermarkConfig().templateValue == templateValue,
-            "successful editor commits save trimmed text and exact manual template whitespace");
+            "successful editor commits save line breaks and exact template whitespace");
     const auto stored = snow_shot::storage::ApplicationStorage::instance()
                             .configuration()
                             .value(QStringLiteral("drawing/watermark_content"))
@@ -1168,6 +1267,17 @@ void watermarkContentEditsPersistOnlyCommittedFields() {
                 SnowCanvasWatermarkEdit{stale, SnowCanvasWatermarkFontSize}) &&
                 settings.content() == snow_shot::storage::WatermarkContent{text, templateValue},
             "appearance-only commits preserve saved text and template");
+    stale.bold = true;
+    stale.italic = true;
+    stale.horizontalAlign = SnowCanvasTextHorizontalAlign::Right;
+    require(editor.canvas.commitStyleEdit(
+                SnowCanvasWatermarkEdit{stale, SnowCanvasWatermarkBold | SnowCanvasWatermarkItalic |
+                                                   SnowCanvasWatermarkHorizontalAlign}),
+            "save the watermark emphasis and alignment");
+    const auto style = screenshotCanvasToolStyleDefaults().watermark;
+    require(style.bold && style.italic && style.horizontalAlign == stale.horizontalAlign &&
+                settings.content() == snow_shot::storage::WatermarkContent{text, templateValue},
+            "watermark formatting should round-trip through creation preferences");
     stale.text = QStringLiteral("Updated");
     require(
         editor.canvas.commitStyleEdit(SnowCanvasWatermarkEdit{stale, SnowCanvasWatermarkText}) &&
@@ -1182,7 +1292,7 @@ void watermarkContentEditsPersistOnlyCommittedFields() {
                 plain.canvas.canvasWatermarkConfig().templateValue.isEmpty() &&
                 !plain.canvas.canvasWatermarkConfig().templateApplicationTime.has_value(),
             "plain text restores without a template or application time");
-    plain.text()->clear();
+    plain.editText({});
     require(settings.content() == snow_shot::storage::WatermarkContent{},
             "clearing text persists empty content");
     plain.reopen();
@@ -1304,7 +1414,7 @@ void rejectedWatermarkRestorationCanRetryWithoutSaving() {
         editor.palette.setWatermarkConfig(editor.canvas.canvasWatermarkConfig());
         return false;
     });
-    editor.text()->setText(QStringLiteral("Rejected"));
+    editor.editText(QStringLiteral("Rejected"));
     require(editor.canvas.canvasWatermarkConfig() == applied && settings.content() == saved &&
                 editor.text()->text() == applied.text,
             "rejected text edits preserve the document, saved content, and synchronized editor");
@@ -1343,6 +1453,7 @@ void runScreenshotStyleBindingTests() {
     textEmphasisButtonsPersistDefaultsWithoutEndingDrafts();
     propertyPatchesPreserveOtherEditorsAndProgrammaticState();
     allStyleFamiliesPersistOnlyTheirPatch();
+    boundDraftEditsReachOtherEditorsAndPreserveUneditedFields();
     toolbarAndCanvasShareFontCommit();
     sharedScreenshotRuntimeKeepsDraftEditsTransient();
     runScreenshotSelectedFilterStyleTests();
@@ -1765,6 +1876,19 @@ void runBracketStyleBindingTests() {
                     canvas.canvasBracketStyle().strokeWidth == limit,
                 "bracket boundary wheel is consumed without duplicate edits or saves");
     }
+
+    auto mark = canvas.canvasBracketStyle();
+    mark.symbolType = SnowCanvasSymbolType::CheckMark;
+    require(canvas.commitStyleEdit(
+                SnowCanvasBracketStyleEdit{mark, 4, SnowCanvasStyleEditTarget::Selection}),
+            "convert the selected bracket to a check mark");
+    const auto markWidth = canvas.canvasBracketStyle().symbolWidth;
+    const int previousSaves = saves;
+    require(hostWheel(0, 120) && canvas.canvasBracketStyle().symbolWidth == markWidth + 1 &&
+                canvas.canvasBracketStyle().strokeWidth == mark.strokeWidth &&
+                palette.creationStyleDefaults().bracket.symbolWidth == markWidth + 1 &&
+                saves == previousSaves + 1,
+            "a host wheel updates selected and future mark widths once");
 
     require(canvas.setCanvasTool(SnowCanvasTool::Select), "select bracket opacity");
     palette.setActiveTool(ScreenshotToolPalette::Tool::Select);

@@ -94,7 +94,7 @@ pub(crate) struct UiState {
     pub(crate) snap_guides: Vec<SnapGuide>,
     pub(crate) hovered_element: Option<ElementId>,
     pub(crate) hovered_arrow_handle: Option<ArrowHitTarget>,
-    pub(crate) free_draw_hover_position: Option<Point<f64>>,
+    pub(crate) endpoint_snap_marker: Option<crate::snapping::EndpointSnap>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -114,14 +114,20 @@ pub(crate) enum ArrowCreationPhase {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CreateArrowState {
+    pub(crate) arrow_styles: Option<crate::creation_styles::GestureArrowStyles>,
     /// A sequence-number gesture always finishes on release and keeps this tail binding.
     pub(crate) serial_number_source: Option<ElementId>,
     pub(crate) stroke_rendering_seed: u32,
     pub(crate) pointer_id: u32,
     pub(crate) committed_points: Vec<Point<f64>>,
+    pub(crate) line_start_snapped: bool,
+    /// Raw click position for confirming a snapped terminal point after releasing Ctrl.
+    pub(crate) line_last_snap_pointer: Option<Point<f64>>,
     pub(crate) press_view_position: Point<f64>,
     pub(crate) phase: ArrowCreationPhase,
     pub(crate) distance_pixel_scale: Point<f64>,
+    /// Raw symbol drag input lets type and style changes rebuild the same preview as release.
+    pub(crate) symbol_drag_input: Option<(Point<f64>, snow_draw_engine_interaction::Modifiers)>,
     pub(crate) angle_last_view_position: Option<Point<f64>>,
     pub(crate) angle_wheel_lock: Option<(Point<f64>, f64)>,
     pub(crate) suggested_binding: Option<ArrowSuggestedBinding>,
@@ -264,7 +270,6 @@ pub(crate) struct BeginSelectionEditRequest {
     pub(crate) original_bounds: SelectionBounds,
     pub(crate) target: SelectionHitTarget,
     pub(crate) canvas_point: Point<f64>,
-    pub(crate) frame_padding_override: Option<f64>,
 }
 
 pub(crate) struct BeginSelectionInteractionRequest {
@@ -276,7 +281,6 @@ pub(crate) struct BeginSelectionInteractionRequest {
     pub(crate) original_bounds: SelectionBounds,
     pub(crate) target: SelectionHitTarget,
     pub(crate) canvas_point: Point<f64>,
-    pub(crate) frame_padding: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -347,8 +351,9 @@ pub(crate) enum CanvasHit {
     Empty,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum PrimaryPointerIntent {
+    BeginSnappedLine { point: Point<f64> },
     BeginSerialNumberArrow { id: ElementId },
     BeginMagnifierLens { id: ElementId },
     ToggleSelection { id: ElementId },
@@ -463,6 +468,7 @@ pub(crate) enum InteractionState {
     CreatingRectangle(CreateRectangleState),
     CreatingPenHighlight(CreateRectangleState),
     CreatingArrow(CreateArrowState),
+    PlacedSymbol(u32),
     CreatingFreeDraw(CreateFreeDrawState),
     CreatingPenFilter(CreatePenFilterState),
     CreatingSerialNumber(CreateSerialNumberState),
@@ -475,16 +481,27 @@ pub(crate) enum InteractionState {
 }
 
 impl InteractionState {
-    /// Document-bound gestures must stop before their snapshots can outlive a removed target.
-    pub(crate) fn contains_missing_document_target(&self, document: &DocumentModel) -> bool {
-        let selection_has_missing_target =
-            |elements: &[SelectionRectState], arrows: &[SelectionArrowState]| {
-                elements
+    /// A gesture cannot replay an obsolete target snapshot on release.
+    pub(crate) fn has_invalid_document_target(&self, document: &DocumentModel) -> bool {
+        let invalid_arrow = |id, original: &ArrowData| {
+            !document.arrow(id).is_ok_and(|arrow| {
+                if original.is_fixed_symbol() {
+                    // A wheel edit can resize the symbol while its pointer drag is active.
+                    arrow == original
+                } else {
+                    arrow.linear_kind == original.linear_kind
+                }
+            })
+        };
+        let invalid_selection = |elements: &[SelectionRectState],
+                                 arrows: &[SelectionArrowState]| {
+            elements
+                .iter()
+                .any(|element| document.element(element.id).is_err())
+                || arrows
                     .iter()
-                    .map(|element| element.id)
-                    .chain(arrows.iter().map(|arrow| arrow.id))
-                    .any(|id| document.element(id).is_err())
-            };
+                    .any(|member| invalid_arrow(member.id, &member.arrow))
+        };
         match self {
             Self::CreatingSerialNumber(state) => {
                 document.serial_number(state.serial_id).is_err()
@@ -494,15 +511,16 @@ impl InteractionState {
                         .is_some_and(|(id, _)| document.text(*id).is_err())
             }
             Self::PendingSelectionMove(state) => {
-                selection_has_missing_target(&state.original_elements, &state.original_arrows)
+                invalid_selection(&state.original_elements, &state.original_arrows)
             }
             Self::EditingSelection(state) => {
-                selection_has_missing_target(&state.original_elements, &state.original_arrows)
+                invalid_selection(&state.original_elements, &state.original_arrows)
             }
-            Self::PendingArrowMove(state) => document.arrow(state.arrow_id).is_err(),
-            Self::EditingArrow(state) => document.arrow(state.arrow_id).is_err(),
+            Self::PendingArrowMove(state) => invalid_arrow(state.arrow_id, &state.original_arrow),
+            Self::EditingArrow(state) => invalid_arrow(state.arrow_id, &state.original_arrow),
             Self::EditingMagnifier(state) => document.magnifier(state.id).is_err(),
             Self::Idle
+            | Self::PlacedSymbol(_)
             | Self::CreatingRectangle(_)
             | Self::CreatingPenHighlight(_)
             | Self::CreatingArrow(_)
@@ -546,6 +564,7 @@ pub(crate) struct EditorState {
     pub(crate) default_rectangle_shape_style: RectangleShapeStyle,
     pub(crate) default_spotlight_shape: snow_draw_engine_document::HighlightShape,
     pub(crate) default_spotlight_corner_radii: CornerRadii,
+    pub(crate) bound_styles: std::sync::Arc<crate::BoundCreationStyles>,
     pub(crate) default_arrow_style: ArrowStyle,
     pub(crate) default_distance_style: crate::DistanceStyle,
     pub(crate) default_angle_style: crate::AngleStyle,
@@ -680,6 +699,10 @@ impl EditorState {
             default_bracket_style: default_styles.bracket,
             default_magnifier_style: default_styles.magnifier,
             distance_creation_generation: 0,
+            bound_styles: std::sync::Arc::new(crate::BoundCreationStyles::from_standalone(
+                &default_styles.text,
+                default_styles.arrow,
+            )),
             default_arrow_style: ArrowStyle {
                 arrow_ratio: snow_draw_engine_core::arrow::normalize_arrow_ratio(
                     default_styles.arrow.arrow_ratio,

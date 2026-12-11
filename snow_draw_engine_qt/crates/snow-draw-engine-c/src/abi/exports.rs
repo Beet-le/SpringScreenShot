@@ -17,14 +17,39 @@ pub unsafe extern "C" fn snow_runtime_create_with_config(
     config: *const SnowRuntimeConfig,
     out_runtime: *mut SnowRuntime,
 ) -> SnowError {
+    unsafe { snow_runtime_create_with_config_v2(config, 0, out_runtime) }
+}
+
+/// # Safety
+/// The pointers and handles follow the same contract as the original constructor.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_runtime_create_with_config_v2(
+    config: *const SnowRuntimeConfig,
+    symbol_type: u32,
+    out_runtime: *mut SnowRuntime,
+) -> SnowError {
+    unsafe { snow_runtime_create_with_config_v3(config, symbol_type, 24.0, out_runtime) }
+}
+
+/// # Safety
+/// Handles and pointers follow the contract of the preceding entry point.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_runtime_create_with_config_v3(
+    config: *const SnowRuntimeConfig,
+    symbol_type: u32,
+    symbol_width: f64,
+    out_runtime: *mut SnowRuntime,
+) -> SnowError {
     ffi_error(|| {
         if out_runtime.is_null() {
             return SnowError::InvalidArgument;
         }
-        let config = match runtime_config_from_c(unsafe { config.as_ref() }) {
-            Ok(config) => config,
-            Err(error) => return error,
-        };
+        let config =
+            match runtime_config_with_symbol(unsafe { config.as_ref() }, symbol_type, symbol_width)
+            {
+                Ok(config) => config,
+                Err(error) => return error,
+            };
         match Runtime::try_new(config) {
             Ok(runtime) => {
                 write_out(
@@ -64,16 +89,87 @@ pub unsafe extern "C" fn snow_runtime_clone_document_session_with_config(
     config: *const SnowRuntimeConfig,
     out_runtime: *mut SnowRuntime,
 ) -> SnowError {
+    unsafe { snow_runtime_clone_document_session_with_config_v2(source, config, 0, out_runtime) }
+}
+
+/// # Safety
+/// The pointers and handles follow the same contract as the original constructor.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_runtime_clone_document_session_with_config_v2(
+    source: SnowRuntime,
+    config: *const SnowRuntimeConfig,
+    symbol_type: u32,
+    out_runtime: *mut SnowRuntime,
+) -> SnowError {
+    unsafe {
+        snow_runtime_clone_document_session_with_config_v3(
+            source,
+            config,
+            symbol_type,
+            24.0,
+            out_runtime,
+        )
+    }
+}
+
+/// # Safety
+/// Handles and pointers follow the contract of the preceding entry point.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_runtime_clone_document_session_with_config_v3(
+    source: SnowRuntime,
+    config: *const SnowRuntimeConfig,
+    symbol_type: u32,
+    symbol_width: f64,
+    out_runtime: *mut SnowRuntime,
+) -> SnowError {
     ffi_error(|| {
         if source.is_null() || config.is_null() || out_runtime.is_null() {
             return SnowError::InvalidArgument;
         }
-        let config = match runtime_config_from_c(unsafe { config.as_ref() }) {
-            Ok(config) => config,
-            Err(error) => return error,
-        };
+        let config =
+            match runtime_config_with_symbol(unsafe { config.as_ref() }, symbol_type, symbol_width)
+            {
+                Ok(config) => config,
+                Err(error) => return error,
+            };
         let source = unsafe { &*source };
         match source.runtime.clone_document_session_with_config(config) {
+            Ok(runtime) => {
+                write_out(
+                    out_runtime,
+                    Box::into_raw(Box::new(SnowRuntimeImpl { runtime })),
+                );
+                SnowError::Ok
+            }
+            Err(error) => SnowError::from(error),
+        }
+    })
+}
+
+/// # Safety
+/// Source must be a live runtime and out_runtime writable. The caller owns the new runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_runtime_reoriented_document_session(
+    source: SnowRuntime,
+    turns: u8,
+    mirror: u8,
+    dx: f64,
+    dy: f64,
+    out_runtime: *mut SnowRuntime,
+) -> SnowError {
+    ffi_error(|| {
+        if source.is_null() || out_runtime.is_null() {
+            return SnowError::InvalidArgument;
+        }
+        write_out(out_runtime, std::ptr::null_mut());
+        let result =
+            snow_draw_engine::CanvasOrientation::new(turns, mirror != 0, Point::new(dx, dy))
+                .and_then(|orientation| {
+                    unsafe { &*source }
+                        .runtime
+                        .reoriented_document_session(orientation)
+                });
+        match result {
             Ok(runtime) => {
                 write_out(
                     out_runtime,
@@ -143,6 +239,19 @@ pub unsafe extern "C" fn snow_runtime_serialize_document_snapshot_bytes(
     out_bytes: *mut SnowSerializedBytes,
 ) -> SnowError {
     serialize_runtime_bytes(runtime, out_bytes, Runtime::serialize_document_snapshot)
+}
+
+/// Serializes the document and its undo/redo history into an owned snapshot.
+///
+/// # Safety
+/// `runtime` must be live and `out_bytes` must be writable. Destroy the returned handle
+/// with `snow_serialized_bytes_destroy`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_runtime_serialize_document_history_bytes(
+    runtime: SnowRuntime,
+    out_bytes: *mut SnowSerializedBytes,
+) -> SnowError {
+    serialize_runtime_bytes(runtime, out_bytes, Runtime::serialize_document_history)
 }
 
 /// Canonical current-document JSON bytes for comparison, not a hash or a session.
@@ -285,26 +394,7 @@ pub unsafe extern "C" fn snow_runtime_create_from_document_session_with_config(
     config: *const SnowRuntimeConfig,
     out_runtime: *mut SnowRuntime,
 ) -> SnowError {
-    ffi_error(|| {
-        if bytes.is_null() || size == 0 || config.is_null() || out_runtime.is_null() {
-            return SnowError::InvalidArgument;
-        }
-        let config = match runtime_config_from_c(unsafe { config.as_ref() }) {
-            Ok(config) => config,
-            Err(error) => return error,
-        };
-        let bytes = unsafe { std::slice::from_raw_parts(bytes, size) };
-        match Runtime::from_serialized_document_session_with_config(bytes, config) {
-            Ok(runtime) => {
-                write_out(
-                    out_runtime,
-                    Box::into_raw(Box::new(SnowRuntimeImpl { runtime })),
-                );
-                SnowError::Ok
-            }
-            Err(error) => SnowError::from(error),
-        }
-    })
+    unsafe { snow_runtime_create_from_drawing(bytes, size, config, 0, None, out_runtime) }
 }
 
 /// Serializes only the document elements and undo/redo history. Call with a
@@ -346,16 +436,94 @@ pub unsafe extern "C" fn snow_runtime_create_from_document_history_with_config(
     config: *const SnowRuntimeConfig,
     out_runtime: *mut SnowRuntime,
 ) -> SnowError {
+    unsafe { snow_runtime_create_from_drawing(bytes, size, config, 1, None, out_runtime) }
+}
+
+/// # Safety
+/// `bytes` and `config` must be readable, `out_runtime` writable, and the optional
+/// callback must consume the borrowed text and write the measurement synchronously.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_runtime_create_from_drawing(
+    bytes: *const u8,
+    size: usize,
+    config: *const SnowRuntimeConfig,
+    history_only: u8,
+    measure: Option<SnowTextLayoutMeasurer>,
+    out_runtime: *mut SnowRuntime,
+) -> SnowError {
+    unsafe {
+        snow_runtime_create_from_drawing_v2(
+            bytes,
+            size,
+            config,
+            history_only,
+            measure,
+            0,
+            out_runtime,
+        )
+    }
+}
+
+/// # Safety
+/// The pointers and handles follow the same contract as the original constructor.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_runtime_create_from_drawing_v2(
+    bytes: *const u8,
+    size: usize,
+    config: *const SnowRuntimeConfig,
+    history_only: u8,
+    measure: Option<SnowTextLayoutMeasurer>,
+    symbol_type: u32,
+    out_runtime: *mut SnowRuntime,
+) -> SnowError {
+    unsafe {
+        snow_runtime_create_from_drawing_v3(
+            bytes,
+            size,
+            config,
+            history_only,
+            measure,
+            symbol_type,
+            24.0,
+            out_runtime,
+        )
+    }
+}
+
+/// # Safety
+/// Handles and pointers follow the contract of the preceding entry point.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_runtime_create_from_drawing_v3(
+    bytes: *const u8,
+    size: usize,
+    config: *const SnowRuntimeConfig,
+    history_only: u8,
+    measure: Option<SnowTextLayoutMeasurer>,
+    symbol_type: u32,
+    symbol_width: f64,
+    out_runtime: *mut SnowRuntime,
+) -> SnowError {
     ffi_error(|| {
         if bytes.is_null() || size == 0 || config.is_null() || out_runtime.is_null() {
             return SnowError::InvalidArgument;
         }
-        let config = match runtime_config_from_c(unsafe { config.as_ref() }) {
-            Ok(config) => config,
-            Err(error) => return error,
-        };
+        let config =
+            match runtime_config_with_symbol(unsafe { config.as_ref() }, symbol_type, symbol_width)
+            {
+                Ok(config) => config,
+                Err(error) => return error,
+            };
         let bytes = unsafe { std::slice::from_raw_parts(bytes, size) };
-        match Runtime::from_serialized_document_history_with_config(bytes, config) {
+        let mut measure = measure.map(|callback| {
+            move |text: &snow_draw_engine::TextData| measure_restored_text(callback, text)
+        });
+        let measure = measure.as_mut().map(|callback| callback as &mut _);
+        let result = match history_only {
+            0 => Runtime::restore_session_with_text_layouts(bytes, config, measure),
+            1 => Runtime::restore_history_with_text_layouts(bytes, config, measure),
+            _ => return SnowError::InvalidArgument,
+        };
+        match result {
             Ok(runtime) => {
                 write_out(
                     out_runtime,
@@ -416,6 +584,63 @@ pub unsafe extern "C" fn snow_runtime_end_presentation_update_ex(
                 .runtime
                 .end_presentation_update()
                 .map_err(SnowError::from)?;
+            write_changed_viewports(out_changed_viewports, result.changed_viewports);
+            Ok(())
+        }))
+    })
+}
+
+/// # Safety
+/// The runtime and viewport handles must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_viewport_begin_style_preview_frame(
+    runtime: SnowRuntime,
+    viewport: SnowViewport,
+) -> SnowError {
+    ffi_error(|| {
+        ffi_status(with_runtime_impl_mut(runtime, |state| {
+            state
+                .runtime
+                .begin_style_preview_frame(viewport_id(viewport)?)
+                .map_err(SnowError::from)
+        }))
+    })
+}
+
+/// # Safety
+/// The runtime handle must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_runtime_end_style_preview_frame(runtime: SnowRuntime) -> SnowError {
+    ffi_error(|| {
+        ffi_status(with_runtime_impl_mut(runtime, |state| {
+            state
+                .runtime
+                .end_style_preview_frame()
+                .map_err(SnowError::from)
+        }))
+    })
+}
+
+/// # Safety
+/// Handles must be live and the output pointers writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_viewport_clear_style_preview_ex(
+    runtime: SnowRuntime,
+    viewport: SnowViewport,
+    out_target_current: *mut u8,
+    out_changed_viewports: *mut SnowChangedViewportList,
+) -> SnowError {
+    ffi_error(|| {
+        if out_target_current.is_null() || out_changed_viewports.is_null() {
+            return SnowError::InvalidArgument;
+        }
+        write_out(out_changed_viewports, std::ptr::null_mut());
+        ffi_status(with_runtime_impl_mut(runtime, |state| {
+            let (current, result) = state
+                .runtime
+                .clear_style_preview(viewport_id(viewport)?)
+                .map_err(SnowError::from)?;
+            write_out(out_target_current, u8::from(current));
             write_changed_viewports(out_changed_viewports, result.changed_viewports);
             Ok(())
         }))
@@ -980,7 +1205,7 @@ mod session_tests {
     }
 
     #[test]
-    fn current_content_bytes_are_owned_and_reject_bad_input() {
+    fn document_bytes_are_owned_and_reject_bad_input() {
         type Serialize = unsafe extern "C" fn(SnowRuntime, *mut SnowSerializedBytes) -> SnowError;
         unsafe {
             for (serialize, current_bytes) in [
@@ -992,6 +1217,10 @@ mod session_tests {
                 (
                     snow_runtime_document_checkpoint_bytes as Serialize,
                     Runtime::document_checkpoint,
+                ),
+                (
+                    snow_runtime_serialize_document_history_bytes as Serialize,
+                    Runtime::serialize_document_history,
                 ),
             ] {
                 let mut runtime = std::ptr::null_mut();

@@ -54,7 +54,7 @@ class CaptureRuntime final : public ScreenshotCaptureRuntimePort {
             ScreenshotCaptureResult result;
             result.requestId = request.requestId;
             result.purpose = request.purpose;
-            result.errorMessage = QStringLiteral("Synchronous capture setup failure");
+            result.failure = QStringLiteral("Synchronous capture setup failure");
             eventSink->handleCaptureFinished(result);
         }
     }
@@ -105,6 +105,7 @@ class CaptureRuntime final : public ScreenshotCaptureRuntimePort {
     }
     void clearSelectorSelection() override {}
     [[nodiscard]] bool updateSelectorSelectionAt(const QPoint& point) override {
+        operations.push_back(QStringLiteral("selector-hit-test"));
         queriedPoint = point;
         return acceptSelectorHitTest;
     }
@@ -183,6 +184,7 @@ class CaptureRuntime final : public ScreenshotCaptureRuntimePort {
     }
     void prewarmToolbarSurface(const ScreenshotDisplaySession&) override {
         ++prewarmToolbarSurfaceCalls;
+        operations.push_back(QStringLiteral("prewarm-toolbar"));
         prewarmToolbarSawDispatchedCapture = captureAllAsyncCalls > 0;
     }
 
@@ -923,36 +925,54 @@ void captureEndResetsPresentationBeforeDeferredCleanup() {
         ScreenshotIntelligentSelectionModel intelligent;
         CaptureRuntime runtime;
         int resets = 0;
+        int interactionStops = 0;
         ScreenshotCaptureWorkflowContext context{state,       runtime,   geometry,    displays,
                                                  interaction, selection, intelligent, {}};
+        context.presentation.endInteractions = [&]() {
+            require(runtime.hideOverlayImmediatelyCalls == interactionStops,
+                    "interactions must stop before concealing each capture");
+            ++interactionStops;
+        };
         context.presentation.resetPresentation = [&]() {
             ++resets;
             require(state.sessionId != 41 && interaction.inactive() &&
                         !selection.hasPixelSelection(),
                     "presentation retirement must observe the ended epoch and cleared models");
-            require(runtime.releaseColorPickerCalls == 0,
+            require(runtime.releaseColorPickerCalls == resets - 1,
                     "presentation snapshots must be retired before session resource cleanup");
+        };
+        context.captureTerminated = [&]() {
+            require(interactionStops > 0 && runtime.hideOverlayImmediatelyCalls == interactionStops,
+                    "every terminal path must close popups before retiring capture features");
         };
         ScreenshotCaptureWorkflow workflow(std::move(context));
         switch (ending) {
         case Ending::Cancel:
+            workflow.prepareToEndCapture(ScreenshotCaptureFocusDisposition::RestorePrevious);
+            workflow.prepareToEndCapture(ScreenshotCaptureFocusDisposition::RestorePrevious);
             workflow.cancelCapture();
             break;
         case Ending::Export:
+            workflow.prepareToEndCapture(ScreenshotCaptureFocusDisposition::KeepCurrent);
             workflow.cancelCaptureForExport();
             break;
         case Ending::Restart:
             workflow.startCapture();
             break;
         }
-        require(resets == 1,
-                "cancel, export and active restart must each retire presentation immediately");
+        require(resets == 1 && interactionStops == 1 && runtime.hideOverlayImmediatelyCalls == 1,
+                "cancel, export and active restart must each retire presentation once");
         if (ending == Ending::Export) {
             require(runtime.resetForNewCaptureCalls == 0,
                     "export presentation retirement must not force deferred native cleanup");
             workflow.completeDeferredExportCleanup();
             require(resets == 1,
                     "completing deferred exports must not retire the same presentation twice");
+        }
+        if (ending == Ending::Restart) {
+            workflow.cancelCapture();
+            require(interactionStops == 2 && runtime.hideOverlayImmediatelyCalls == 2,
+                    "a restarted capture must own a fresh presentation");
         }
     }
 }
@@ -1148,7 +1168,7 @@ void capturedOverlayWaitsForImageAndSelectionInEitherOrder() {
     }
 }
 
-void overlayCapturePrewarmsToolbarSurfaceAfterCaptureDispatch() {
+void overlayCaptureDispatchesSelectionBeforePreparingToolbar() {
     ScreenshotCaptureState state;
     state.sessionState = ScreenshotSessionState::IdlePrepared;
     ScreenshotDisplaySession displaySession;
@@ -1157,18 +1177,24 @@ void overlayCapturePrewarmsToolbarSurfaceAfterCaptureDispatch() {
     ScreenshotSelectionModel selection;
     ScreenshotIntelligentSelectionModel intelligentSelection;
     CaptureRuntime runtime;
+    runtime.seedActiveDisplayOnPrepare = false;
     auto workflow = makeWorkflow(state, displaySession, geometry, interaction, selection,
                                  intelligentSelection, runtime);
 
-    workflow.startCapture();
-    require(runtime.prewarmToolbarSurfaceCalls == 1 && runtime.prewarmToolbarSawDispatchedCapture,
-            "an overlay capture must prewarm the hidden toolbar surface after the capture is "
-            "dispatched");
-
-    workflow.startCapture();
-    require(runtime.prewarmToolbarSurfaceCalls == 2,
-            "every capture session must prewarm the toolbar surface again once the previous "
-            "session retired it");
+    for (int capture = 1; capture <= 2; ++capture) {
+        runtime.operations.clear();
+        workflow.startCapture();
+        require(
+            runtime.prewarmToolbarSurfaceCalls == capture - 1,
+            "normal capture must wait for the initial display layout before preparing the toolbar");
+        runtime.deliverLayout();
+        const qsizetype hitTest = runtime.operations.indexOf(QStringLiteral("selector-hit-test"));
+        const qsizetype toolbar = runtime.operations.indexOf(QStringLiteral("prewarm-toolbar"));
+        require(
+            runtime.prewarmToolbarSurfaceCalls == capture &&
+                runtime.prewarmToolbarSawDispatchedCapture && hitTest >= 0 && hitTest < toolbar,
+            "each normal capture must dispatch its initial hit test before preparing the toolbar");
+    }
 }
 
 void overlayCaptureDoesNotShowWarmSurfaceAfterCaptureDispatch() {
@@ -1832,7 +1858,27 @@ void initialCaptureSnapshotsScreenshotSettings() {
                 state.restoreOriginalScreenColors && runtime.lastCaptureRequest.captureCursor &&
                 state.captureCursor && displays.cursorVisible,
             "normal capture must honor the enabled cursor setting with smart selection");
-    workflow.startCapture(ScreenshotCaptureWorkflow::StartMode::ExternalDrag);
+    using Workflow = ScreenshotCaptureWorkflow;
+    int waits = 0;
+    const auto startWithWait = [&] {
+        workflow.startCapture(Workflow::StartMode::ExternalDrag,
+                              Workflow::ToolbarPreparation::Prewarm,
+                              Workflow::ToolbarVisibility::ShowAfterSelection,
+                              Workflow::PresentationMode::Visible, [&waits] { ++waits; });
+    };
+    startWithWait();
+    require(!waits && bool(runtime.lastCaptureRequest.beforeAcquisition),
+            "dispatch must transfer the compositor wait without blocking the caller");
+    runtime.lastCaptureRequest.beforeAcquisition();
+    require(waits == 1, "the acquisition worker receives the toolbar fence");
+    const int dispatches = runtime.captureAllAsyncCalls;
+    workflow.setCaptureSuspended(true);
+    startWithWait();
+    require(runtime.captureAllAsyncCalls == dispatches && waits == 1,
+            "a suspended start must drop its compositor wait without dispatch");
+    workflow.setCaptureSuspended(false);
+    workflow.startCapture(Workflow::StartMode::ExternalDrag);
+    require(!runtime.lastCaptureRequest.beforeAcquisition, "a hide fence belongs to one capture");
     require(runtime.lastCaptureRequest.restoreOriginalScreenColors &&
                 runtime.lastCaptureRequest.captureCursor && state.captureCursor,
             "external region drags must also observe the cursor setting");
@@ -1882,7 +1928,8 @@ void explicitToolCommandEnablesOnlyVisibleCaptureToolbar() {
     using Visibility = ScreenshotCaptureWorkflow::ToolbarVisibility;
     using Presentation = ScreenshotCaptureWorkflow::PresentationMode;
     for (const auto mode : {Mode::Normal, Mode::ExternalDrag}) {
-        for (const auto presentation : {Presentation::Visible, Presentation::Silent}) {
+        for (const auto presentation :
+             {Presentation::Visible, Presentation::Minimal, Presentation::Silent}) {
             ScreenshotCaptureState state;
             ScreenshotDisplaySession displays;
             ScreenshotGeometryMapper geometry;
@@ -1894,6 +1941,8 @@ void explicitToolCommandEnablesOnlyVisibleCaptureToolbar() {
                                          intelligent, runtime);
             workflow.startCapture(mode, Preparation::OnDemand, Visibility::Suppressed,
                                   presentation);
+            require(displays.minimalMode == (presentation == Presentation::Minimal),
+                    "capture startup latches minimal mode for the requested session");
             const quint64 sessionId = state.sessionId;
             const int captureRequests = runtime.captureAllAsyncCalls;
             workflow.enableCaptureToolbar();
@@ -1909,8 +1958,8 @@ void explicitToolCommandEnablesOnlyVisibleCaptureToolbar() {
                     "requested tool is active");
             workflow.cancelCapture();
             workflow.startCapture(mode, Preparation::OnDemand, Visibility::Suppressed);
-            require(workflow.suppressCaptureToolbar(),
-                    "an explicit tool override must not change the next quick capture's policy");
+            require(!displays.minimalMode && workflow.suppressCaptureToolbar(),
+                    "the next quick capture restores its ordinary presentation and toolbar policy");
         }
     }
 }
@@ -2012,6 +2061,8 @@ void externalDragBypassesSelectorAndPreparesBeforeReveal() {
         ScreenshotCaptureWorkflow* active = nullptr;
         int prepared = 0;
         int presented = 0;
+        int hoverPickerSamples = 0;
+        context.presentation.updateColorPicker = [&] { ++hoverPickerSamples; };
         context.presentation.beforeCapturePresented = [&]() {
             require(runtime.showOverlayCalls == 0 && !geometry.isEmpty(),
                     "external selection must prepare against final geometry before reveal");
@@ -2049,6 +2100,7 @@ void externalDragBypassesSelectorAndPreparesBeforeReveal() {
                     runtime.showOverlayCalls == (cancelBeforeReveal ? 0 : 1) &&
                     (cancelBeforeReveal || framePacedReveal),
                 "external capture must present once frame-paced, or stay hidden after cancel");
+        require(hoverPickerSamples == 0, "external reveal uses the drag endpoint for its picker");
         require(runtime.capturedImageShowCalls == 0,
                 "frame-paced external reveals must not take the synchronous reveal path");
         require(runtime.startWorkflowRefreshCalls == 0,
@@ -2199,7 +2251,7 @@ void recapturePreservesEditingStateAndRollsBackFailures() {
     ScreenshotCaptureResult failed;
     failed.requestId = runtime.lastCaptureRequest.requestId;
     failed.purpose = ScreenshotCapturePurpose::Recapture;
-    failed.errorMessage = QStringLiteral("capture failed");
+    failed.failure = QStringLiteral("capture failed");
     runtime.deliverResult(failed);
     require(completions == 2 && !lastSucceeded &&
                 displays.displayAt(0).image.pixelColor(0, 0) == QColor(Qt::blue) &&
@@ -2246,8 +2298,11 @@ void colorPickerFollowsCaptureSessionLifetime() {
     ScreenshotIntelligentSelectionModel intelligentSelection;
     CaptureRuntime runtime;
     runtime.seedActiveDisplayOnPrepare = true;
-    auto workflow = makeWorkflow(state, displays, geometry, interaction, selection,
-                                 intelligentSelection, runtime);
+    ScreenshotCaptureWorkflowContext context{
+        state, runtime, geometry, displays, interaction, selection, intelligentSelection, {}};
+    QStringList failures;
+    context.captureFailed = [&](const QString& reason) { failures.append(reason); };
+    ScreenshotCaptureWorkflow workflow(std::move(context));
     workflow.startCapture(ScreenshotCaptureWorkflow::StartMode::ExternalDrag,
                           ScreenshotCaptureWorkflow::ToolbarPreparation::OnDemand);
     require(runtime.colorPickerAlive && runtime.createColorPickerCalls == 1 &&
@@ -2277,7 +2332,10 @@ void colorPickerFollowsCaptureSessionLifetime() {
     ScreenshotCaptureResult failed;
     failed.requestId = runtime.lastCaptureRequest.requestId;
     failed.purpose = ScreenshotCapturePurpose::Initial;
+    failed.failure = QStringLiteral("Frame acquisition failed");
     runtime.deliverResult(failed);
+    require(failures == QStringList{QStringLiteral("The screen could not be captured")},
+            "capture failure must report the user-facing message");
     require(!runtime.colorPickerAlive && runtime.releaseColorPickerCalls == 3,
             "asynchronous capture failure must release the picker");
     const int preparations = runtime.prepareColorPickerCalls;
@@ -2777,7 +2835,7 @@ int main() {
     capturePresentedRunsAfterCapturedOverlayIsShown();
     presentationCallbacksCannotContinueIntoAnotherSession();
     capturedOverlayWaitsForImageAndSelectionInEitherOrder();
-    overlayCapturePrewarmsToolbarSurfaceAfterCaptureDispatch();
+    overlayCaptureDispatchesSelectionBeforePreparingToolbar();
     overlayCaptureDoesNotShowWarmSurfaceAfterCaptureDispatch();
     backingStorePreparationRequiresValidatedVisibleCapture();
     displayChangesRefreshWithoutCancelingIdleOrActiveCapture();

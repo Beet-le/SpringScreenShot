@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#include "snow_shot/storage/settingsadapters.h"
+#include <QScopeGuard>
+
+#include "saturated_export_queue.h"
 #include "snow_shot/presentation/collagewindow.h"
 #include "snow_shot/presentation/collagewindowcoordinator.h"
 #include "snow_shot/presentation/collagesettingsstore.h"
@@ -129,7 +133,8 @@ AdMessageHandle* statusMessage(ImageStitchingWindow& window) {
     auto* service = AdMessageService::instance(window.editor()->window());
     require(service != nullptr, "collage message service belongs to its window");
     for (auto* handle : service->findChildren<AdMessageHandle*>()) {
-        if (handle->key() == QStringLiteral("collageStatus") && handle->isOpen())
+        if (handle->isOpen() && (handle->key() == QStringLiteral("collageStatus") ||
+                                 handle->key() == QStringLiteral("collageExportResult")))
             return handle;
     }
     return nullptr;
@@ -241,6 +246,73 @@ void toolbarDropsAppendFilesAndInlineImage() {
                 items[1].image.pixelColor(0, 0) == QColor(Qt::green) &&
                 items[2].image.pixelColor(0, 0) == QColor(Qt::blue),
             "the existing stitching workspace appends each drop in order");
+}
+
+void unreadableShellImportsRetireWithoutBuildingUi() {
+    QTemporaryDir directory;
+    require(directory.isValid(), "isolate unreadable shell paths");
+    const auto missing = directory.filePath(QStringLiteral("missing.png"));
+    ImageStitchingWindowCoordinator coordinator;
+    for (int i = 0; i < 2; ++i) {
+        coordinator.presentFiles({missing}, true);
+        const QPointer<ImageStitchingWindow> pending(coordinator.window());
+        require(pending && pending->loading() && !pending->isOpen() && !pending->editor() &&
+                    !pending->modal(),
+                "an unreadable shell batch starts without allocating the modal or editor");
+        waitUntil([&] { return !pending && !coordinator.window(); },
+                  "an all-unreadable shell batch releases its hidden session");
+    }
+
+    SaturatedExportQueue occupied(coordinator);
+    coordinator.presentFiles({missing}, true);
+    const QPointer<ImageStitchingWindow> pending(coordinator.window());
+    require(pending && pending->loading() && !pending->findChild<AdModal*>(),
+            "a queued shell batch has no editor to close");
+    coordinator.shutdown();
+    require(!coordinator.window(), "shutdown immediately clears hidden session ownership");
+    flushEvents();
+    require(!pending, "shutdown deletes the hidden session while export workers are occupied");
+}
+
+void explorerBatchesWaitForExport() {
+    QTemporaryDir directory;
+    const auto file = directory.filePath(QStringLiteral("image.png"));
+    const auto missing = directory.filePath(QStringLiteral("missing.png"));
+    require(image({8, 6}, Qt::red).save(file), "save Explorer selection fixture");
+    Ports ports;
+    ImageStitchingWindowCoordinator coordinator(nullptr, ports.services());
+    SaturatedExportQueue occupied(coordinator);
+    coordinator.presentFiles({missing}, true);
+    auto* window = coordinator.window();
+    coordinator.presentFiles({file}, true);
+    require(window && coordinator.window() == window && !window->findChild<AdModal*>(),
+            "a readable batch can join a pending unreadable batch before any UI is built");
+    occupied.release();
+    waitUntil([&] { return !window->loading(); }, "first Explorer batch finishes");
+    require(window->modal()->isOpen() && window->document()->items().size() == 1,
+            "the stitching window opens on the first readable image");
+    auto* frame = window->editor()->window();
+    frame->showMinimized();
+    coordinator.presentFiles({missing}, true);
+    waitUntil([&] { return !window->loading(); }, "unreadable selection finishes");
+    require(frame->isMinimized(), "unreadable Explorer selections leave the window minimized");
+    window->copy();
+    waitUntil([&] { return !ports.copies.isEmpty(); }, "hold a stitching export");
+    coordinator.presentFiles({file, file}, true);
+    ports.copies.last().complete(true, {});
+    waitUntil([&] { return !window->loading(); }, "queued selection finishes after export");
+    require(coordinator.window() == window && window->modal()->isOpen() &&
+                window->document()->items().size() == 3,
+            "a second Explorer selection appends in the same window after successful export");
+    require(!frame->isMinimized(), "the first accepted image restores the existing window");
+    window->save();
+    waitUntil([&] { return !ports.saves.isEmpty(); }, "hold a stitching save");
+    coordinator.presentFiles({file}, true);
+    ports.saves.last().complete(false, QStringLiteral("disk full"));
+    waitUntil([&] { return !window->loading(); }, "selection finishes after failed export");
+    require(window->document()->items().size() == 4 &&
+                messageError(*window) == QStringLiteral("disk full"),
+            "deferred imports preserve the failed export report");
 }
 
 void selectedFilesOpenAndAppendInOrder() {
@@ -830,9 +902,14 @@ void windowPinStartsEnabledAndPreservesEdits() {
                 surface->windowFlags().testFlag(Qt::WindowStaysOnTopHint),
             "stitching opens pinned with a checked title-bar pin button");
     const auto pinPosition = pin->mapTo(surface, QPoint());
-    require(pinPosition.x() > surface->width() / 2 &&
-                pinPosition.y() < window.editor()->mapTo(surface, QPoint()).y(),
-            "stitching pin is in the top-right window header");
+    require(pinPosition.y() < window.editor()->mapTo(surface, QPoint()).y(),
+            "stitching pin is in the window header");
+#ifdef Q_OS_MACOS
+    require(pinPosition.x() + pin->width() < surface->width() / 2,
+            "stitching pin is on the traffic-light side of the title");
+#else
+    require(pinPosition.x() > surface->width() / 2, "stitching pin is on the right of the title");
+#endif
     const auto geometry = surface->geometry();
     const auto revision = window.document()->contentRevision();
     for (const bool pinned : {false, true}) {
@@ -862,6 +939,8 @@ void windowOpensCenteredOnCurrentScreen() {
     flushEvents();
     const QRect available = screen->availableGeometry();
     const QRect geometry = window.editor()->window()->geometry();
+    require(geometry.size() == QSize(1100, 660).boundedTo(available.size() - QSize(40, 40)),
+            "image stitching opens at the default size within the available screen");
     require(window.modal()->windowScreen() == screen && available.contains(geometry) &&
                 (geometry.center() - available.center()).manhattanLength() <= 2,
             "collage opens centered within the current screen's available area");
@@ -1252,6 +1331,11 @@ void pinnedRecordsImportSavedPixelsAndText(const QString& directory) {
 
 void pinnedRecordsPreferCurrentSnapshots() {
     resetSettings();
+    const storage::PinToScreenSettings settings;
+    const auto previous = settings.ignoredExportImageProcessing();
+    const auto restore = qScopeGuard([&] { settings.setIgnoredExportImageProcessing(previous); });
+    require(settings.setIgnoredExportImageProcessing({QStringLiteral("opacity")}),
+            "start the batch with window opacity ignored");
     auto& repository = storage::ApplicationStorage::instance().pinnedWindows();
     QVector<QString> ids;
     for (int index = 0; index < 3; ++index) {
@@ -1263,6 +1347,7 @@ void pinnedRecordsPreferCurrentSnapshots() {
         record.canvasSourceRect = record.image.rect();
         record.contentCanvasRect = record.canvasSourceRect;
         record.surfaceCanvasRect = record.canvasSourceRect;
+        record.opacityPercent = 50;
         require(repository.upsert(record).success, "persist a stale management-page donor");
         ids.append(record.id);
     }
@@ -1270,7 +1355,11 @@ void pinnedRecordsPreferCurrentSnapshots() {
     QVector<Completion> pending;
     QStringList requested;
     ImageStitchingWindowServices services;
-    services.requestPinnedSnapshot = [&](const QString& id, Completion complete) {
+    services.requestPinnedSnapshot = [&](const QString& id,
+                                         storage::PinnedImageExportOptions options,
+                                         Completion complete) {
+        if (requested.size() < 3)
+            require(options.ignoreOpacity, "every open pin receives the original batch options");
         requested.append(id);
         pending.append(std::move(complete));
     };
@@ -1278,6 +1367,7 @@ void pinnedRecordsPreferCurrentSnapshots() {
     window.presentPinnedRecords({ids[0], ids[1], ids[2]});
     require(window.loading() && requested == QStringList{ids[0]},
             "management imports wait for each current pin snapshot");
+    require(settings.setIgnoredExportImageProcessing({}), "change preferences during lookup");
     const QImage current = image({47, 29}, Qt::yellow);
     ScreenshotPinnedImageSnapshot snapshot;
     snapshot.source = ScreenshotExportSource::fromImage(current);
@@ -2794,6 +2884,9 @@ int main(int argc, char* argv[]) {
         return 0;
     }
     if (arguments.contains(QStringLiteral("--selected-files-only"))) {
+        timed("Unopened Explorer imports release their session",
+              unreadableShellImportsRetireWithoutBuildingUi);
+        timed("Explorer selection during export", explorerBatchesWaitForExport);
         timed("Toolbar drop imports", toolbarDropsAppendFilesAndInlineImage);
         timed("Selected-file ordered imports", selectedFilesOpenAndAppendInOrder);
         timed("Empty selections and query failures", emptySelectionsAndFailuresKeepWindowOpen);

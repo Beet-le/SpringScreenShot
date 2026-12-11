@@ -9,6 +9,7 @@
 #include "snow_canvas_text_edit_geometry.h"
 #include "snow_canvas_text_layout.h"
 #include "snow_canvas_text_render.h"
+#include "snow_canvas_text_paint_cache.h"
 #include "snow_canvas_fill_render.h"
 #include "snow_canvas_text_measurement.h"
 #include "snow_canvas_element_id.h"
@@ -42,6 +43,8 @@
 #include <QImage>
 #include <QInputMethodEvent>
 #include <QInputMethodQueryEvent>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QMouseEvent>
@@ -438,7 +441,7 @@ void textLayoutMapsDocumentRectsToLocalItemRects() {
     layout.itemWidth = 200.0;
     layout.itemHeight = 100.0;
     layout.topOffset = 10.0;
-    layout.resolution.scale = 2.0;
+    layout.documentToCanvasScale = 2.0;
     layout.document = std::make_unique<QTextDocument>();
     layout.document->setPlainText(QStringLiteral("abc"));
 
@@ -926,7 +929,8 @@ void bahnschriftCondensedMeasurementUsesDocumentHeight() {
     require(block.isValid() && block.layout() != nullptr && block.layout()->lineCount() == 1,
             "Bahnschrift Condensed natural measurement should produce one document line");
     requireNear(measuredSize.height(),
-                documentLayout.textDocument().size().height() * documentLayout.resolution.scale,
+                documentLayout.textDocument().size().height() *
+                    documentLayout.documentToCanvasScale,
                 "Bahnschrift Condensed measurement should use the painted document line height");
 }
 
@@ -2045,7 +2049,8 @@ void textFontWheelPreservesMixedSelectionStyles() {
             "empty and invalid patches must leave the draft unchanged");
 }
 
-void textToolInitialSelectionFrameRendersAndResizesThroughWidgetEvents() {
+void textToolInitialSelectionFrameRendersAndResizesThroughWidgetEvents(
+    bool exportWhileDragging = false) {
     SnowCanvasRuntime runtime;
     require(runtime.isValid(), "widget selection interaction runtime should be valid");
     SnowRuntime runtimeHandle = snow_canvas_runtime::Access::handle(runtime);
@@ -2136,6 +2141,25 @@ void textToolInitialSelectionFrameRendersAndResizesThroughWidgetEvents() {
             "pressing an editing-mode resize handle should not deselect the text");
     const QPointF resizedPosition = resizeHandlePosition - QPointF(24.0, 16.0);
     sendCanvasMouseEvent(canvas, QEvent::MouseMove, resizedPosition, Qt::NoButton, Qt::LeftButton);
+    if (exportWhileDragging) {
+        require(runtime.prepareForImageExport(), "export should finish the active resize");
+        SnowTextElementInfo committed{};
+        require(snow_runtime_get_text_element(runtimeHandle, targetId, &committed) == SNOW_OK &&
+                    committed.width != beforeResize.width,
+                "the exported document should contain the displayed handle position");
+        const auto checkpoint = runtime.documentCheckpoint();
+        sendCanvasMouseEvent(canvas, QEvent::MouseMove, resizedPosition - QPointF(10, 10),
+                             Qt::NoButton, Qt::LeftButton);
+        sendCanvasMouseEvent(canvas, QEvent::MouseButtonRelease, resizedPosition - QPointF(10, 10),
+                             Qt::LeftButton, Qt::NoButton);
+        require(runtime.documentCheckpoint() == checkpoint,
+                "the physical release cannot commit a second resize");
+        require(canvas.undo() &&
+                    snow_runtime_get_text_element(runtimeHandle, targetId, &committed) == SNOW_OK,
+                "undo should restore the size before the exported gesture");
+        requireNear(committed.width, beforeResize.width, "the exported resize is one undo step");
+        return;
+    }
     sendCanvasMouseEvent(canvas, QEvent::MouseButtonRelease, resizedPosition, Qt::LeftButton,
                          Qt::NoButton);
     QApplication::processEvents();
@@ -2188,6 +2212,101 @@ void textToolInitialSelectionFrameRendersAndResizesThroughWidgetEvents() {
                 "widget commit must preserve the engine's resized content width");
     requireNear(committed.content_height, afterResize.content_height,
                 "widget commit must preserve the engine's resized content height");
+}
+
+void imageExportFinishesTextInputAndOutlinePreview() {
+    SnowCanvasRuntime runtime;
+    SnowCanvasWidget canvas(runtime);
+    canvas.resize(480, 320);
+    canvas.show();
+    QApplication::processEvents();
+    auto creation = canvas.canvasStyleToolbarState().textStyle;
+    creation.stroke = QColor(40, 70, 160);
+    creation.strokeWidth = 5;
+    require(canvas.setCanvasTextStyle(creation), "configure the draft outline");
+    beginTextDraftWithContent(canvas);
+    QInputMethodEvent commit;
+    const QString accepted = QStringLiteral("中文输入");
+    commit.setCommitString(accepted);
+    QApplication::sendEvent(&canvas, &commit);
+    QInputMethodEvent preedit(QStringLiteral("pinyin"), {});
+    QApplication::sendEvent(&canvas, &preedit);
+    using snow_canvas_text_render::PaintCache;
+    renderCanvasWidget(canvas);
+    const auto editing = PaintCache::viewportStatistics(canvas);
+    require(editing.previewTiles > 0, "IME composition updates the live preview");
+    QElapsedTimer elapsed;
+    elapsed.start();
+    while (PaintCache::viewportStatistics(canvas).outlineTiles == editing.outlineTiles &&
+           elapsed.elapsed() < 4000) {
+        QApplication::processEvents(QEventLoop::AllEvents, 25);
+        QThread::msleep(2);
+    }
+    require(PaintCache::viewportStatistics(canvas).outlineTiles > editing.outlineTiles,
+            "a pause refines the current draft while the editor is still active");
+    const auto before = runtime.documentCheckpoint();
+    const auto snapshot = canvas.renderContentToImage(QSize(960, 640));
+    require(!snapshot.isNull() && before == runtime.documentCheckpoint() &&
+                !before.contains(accepted.toUtf8()),
+            "a content snapshot is full size and leaves the draft open");
+    require(runtime.prepareForImageExport(), "export should request an input-method commit");
+    const auto checkpoint = runtime.documentCheckpoint();
+    require(checkpoint.contains(accepted.toUtf8()) && !checkpoint.contains("pinyin"),
+            "export uses the text accepted by the input method");
+    const auto scene = runtime.serializeDocumentSnapshot();
+    SnowCanvasRuntime exported;
+    require(exported.restoreDocumentSession(scene),
+            "the frozen export should restore independently");
+    const QRectF world(-240, -160, 480, 320);
+    const QSize target(960, 640);
+    const auto image = exported.renderToImage(world, target, {});
+    require(image.size() == target && image == runtime.renderToImage(world, target, {}),
+            "snapshot and live export should render the same committed text at target resolution");
+
+    // Select the existing text in the same way as the style toolbar.
+    require(canvas.setCanvasTool(SnowCanvasTool::Select), "select committed text");
+    const QPointF center(87, 85);
+    sendCanvasMouseEvent(canvas, QEvent::MouseButtonPress, center, Qt::LeftButton, Qt::LeftButton);
+    sendCanvasMouseEvent(canvas, QEvent::MouseButtonRelease, center, Qt::LeftButton, Qt::NoButton);
+    auto style = canvas.canvasStyleToolbarState().textStyle;
+    require(canvas.canvasStyleToolbarState().source == SnowCanvasStyleToolbarSource::SelectedText,
+            "style preview targets the committed text");
+    SnowCanvasWidget peer(runtime);
+    peer.resize(canvas.size());
+    renderCanvasWidget(peer);
+    style.strokeWidth = 9;
+    style.stroke = QColor(218, 63, 30);
+    const SnowCanvasTextEdit edit{style, SnowCanvasTextStyleMixedStrokeWidth |
+                                             SnowCanvasTextStyleMixedStroke};
+    int finished = 0;
+    QObject::connect(&canvas, &SnowCanvasWidget::textStylePreviewFinishedForExport, &canvas,
+                     [&] { ++finished; });
+    require(canvas.previewStyleEdit(edit), "preview an outline before a document change");
+    const auto unrelated = runtime.applyAnnotationTransaction(
+        R"({"version":1,"operations":[{"type":"rectangle","bounds":[10,10,50,40]}]})");
+    require(!unrelated.isEmpty(), "add an unrelated annotation during the preview");
+    require(canvas.canvasStyleToolbarState().source == SnowCanvasStyleToolbarSource::SelectedText,
+            "the text remains selected");
+    const auto original = runtime.documentCheckpoint();
+    require(runtime.prepareForImageExport() && finished == 1 &&
+                runtime.documentCheckpoint() == original,
+            "export finishes the stale gesture and preserves the committed document");
+    require(runtime.prepareForImageExport() && finished == 1,
+            "export finishes each preview only once");
+
+    require(canvas.previewStyleEdit(edit), "preview the outline slider");
+    renderCanvasWidget(peer);
+    require(PaintCache::viewportStatistics(peer).previewTiles > 0,
+            "a second viewport uses the shared slider preview");
+    const auto preview = canvas.renderContentToImage(target);
+    require(runtime.prepareForImageExport() && finished == 2,
+            "export should consume the displayed outline once");
+    require(canvas.renderContentToImage(target) == preview &&
+                runtime.documentCheckpoint() != original,
+            "the export should retain the exact width and color shown in the live draft");
+    require(runtime.prepareForImageExport() && finished == 2 && canvas.undo() &&
+                runtime.documentCheckpoint() == original,
+            "one undo restores the style before the exported slider gesture");
 }
 
 void textEditorDoesNotSynthesizeSelectionControlsWithoutEngineOverlay() {
@@ -3012,7 +3131,7 @@ void connectorAnchorIgnoresPillEdgeAtZoom(double zoom) {
     item.text_utf8_len = 4;
 
     const QFont baseFont = QApplication::font();
-    const QSizeF measured = snow_canvas_text_layout::measureNaturalText(text, baseFont, item, zoom);
+    const QSizeF measured = snow_canvas_text_layout::measureNaturalText(text, baseFont, item);
     item.width = measured.width();
     item.height = measured.height();
     item.center_x = 200.0;
@@ -3039,7 +3158,8 @@ void connectorAnchorIgnoresPillEdgeAtZoom(double zoom) {
     requireNear(connector.arrow_points[0].y, inkBottom,
                 "connector baseline should sit on the ink bottom edge, ignoring the fill padding");
 
-    const QSize imageSize(640, 480);
+    const QSize imageSize(qCeil((item.center_x + item.width / 2.0 + fillOutset.x) * zoom) + 2,
+                          qCeil(contractBottom * zoom) + 2);
     QImage image(imageSize, QImage::Format_ARGB32_Premultiplied);
     image.fill(Qt::transparent);
     {
@@ -3047,8 +3167,8 @@ void connectorAnchorIgnoresPillEdgeAtZoom(double zoom) {
         painter.setFont(baseFont);
         const double width = item.width * zoom;
         const double height = item.height * zoom;
-        const QRectF localRect(200.0 * zoom - width / 2.0, 150.0 * zoom - height / 2.0, width,
-                               height);
+        const QRectF localRect(item.center_x * zoom - width / 2.0,
+                               item.center_y * zoom - height / 2.0, width, height);
         snow_canvas_text_render::drawBackground(painter, item, baseFont, localRect, zoom);
     }
 
@@ -3071,6 +3191,7 @@ void connectorAnchorIgnoresPillEdgeAtZoom(double zoom) {
 void connectorAnchorIgnoresPillEdge() {
     connectorAnchorIgnoresPillEdgeAtZoom(1.0);
     connectorAnchorIgnoresPillEdgeAtZoom(2.5);
+    connectorAnchorIgnoresPillEdgeAtZoom(snow_canvas_viewport::defaultEngineConfig().max_zoom);
 }
 
 void wrappedConnectorAnchorIgnoresPillEdge() {
@@ -3576,7 +3697,7 @@ void textDecorationsFollowAlignedLines() {
                                                                  zoom, Qt::blue, 1.0);
                 }
                 const auto outset = snow_scene_text_fill_outset(&item);
-                const double scale = layout.resolution.scale;
+                const double scale = layout.documentToViewScale();
                 auto& document = layout.textDocument();
                 for (auto block = document.begin(); block.isValid(); block = block.next()) {
                     const auto blockRect = document.documentLayout()->blockBoundingRect(block);
@@ -3602,7 +3723,9 @@ void textDecorationsFollowAlignedLines() {
                                     std::abs(fillPixels.right() + 1.0 -
                                              (right + outset.x * zoom)) <= 2.0,
                                 "each background must follow its aligned text line");
-                        const int bottom = qRound(top + line.height() * scale);
+                        // QTextLine::height() rounds up in document units. Project the
+                        // fractional font metrics before rounding to a viewport pixel.
+                        const int bottom = qRound(top + (line.ascent() + line.descent()) * scale);
                         const QRect underlinePixels = alphaPixelBounds(
                             underline.copy(QRect(0, bottom - 2, underline.width(), 5)));
                         require(!underlinePixels.isEmpty() &&
@@ -3938,6 +4061,17 @@ void adjacentSameTypeFiltersShareTheirPreGroupScene() {
             "mosaic rendering should tolerate a negative tile origin");
 }
 
+bool hasVisiblePixel(const QImage& image) {
+    for (int y = 0; y < image.height(); ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+            if (qAlpha(image.pixel(x, y)) > 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void watermarkRendererIsViewportAnchoredAndSkipsLowAlpha() {
     snow_canvas_renderer::resetWatermarkRenderCacheForCurrentThread();
     snow_canvas_renderer::resetWatermarkRenderDiagnosticsForCurrentThread();
@@ -3988,17 +4122,6 @@ void watermarkRendererIsViewportAnchoredAndSkipsLowAlpha() {
                 reusedDiagnostics.shapeMissCount == 0 && reusedDiagnostics.unitMissCount == 0 &&
                 reusedDiagnostics.tintBuildCount == 0,
             "multiple canvases should reuse the process-wide shaped and tinted unit");
-    const auto hasVisiblePixel = [](const QImage& image) {
-        for (int y = 0; y < image.height(); ++y) {
-            for (int x = 0; x < image.width(); ++x) {
-                if (image.pixelColor(x, y).alpha() > 0) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    };
-
     const QRect partialArea(90, 50, 140, 80);
     QImage partial(320, 180, QImage::Format_ARGB32_Premultiplied);
     partial.fill(Qt::transparent);
@@ -4225,9 +4348,6 @@ void watermarkWorkerRenderingMatchesGuiWithColdCache() {
     info.surface_width = 640;
     info.surface_height = 360;
     info.watermark_color = SnowColorRgba8{20, 80, 140, 255};
-    const QByteArray text("EXPORT");
-    std::copy(text.begin(), text.end(), info.watermark_text.begin());
-    info.watermark_text_len = static_cast<std::uint16_t>(text.size());
     info.watermark_font_size = 72;
     info.watermark_gap = 56;
     info.watermark_angle = 24;
@@ -4244,22 +4364,153 @@ void watermarkWorkerRenderingMatchesGuiWithColdCache() {
         painter.end();
         return image;
     };
-    snow_canvas_renderer::resetWatermarkRenderCacheForCurrentThread();
-    const QImage expected = render(snow_canvas_renderer::WatermarkRenderPurpose::Widget);
-    snow_canvas_renderer::resetWatermarkRenderCacheForCurrentThread();
-    QImage actual;
-    std::atomic<bool> completed{false};
-    std::thread worker([&]() {
-        actual = render(snow_canvas_renderer::WatermarkRenderPurpose::ImageExport);
-        completed.store(true, std::memory_order_release);
-    });
-    while (!completed.load(std::memory_order_acquire)) {
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
-        QThread::msleep(1);
+    const QByteArray tallWatermark = QByteArrayLiteral("Tall\n\nSecond\n\nThird\n\nFourth\n\nEnd");
+    const QByteArray oversizedWatermark = QByteArrayLiteral("WWWWWWWWWW\n").repeated(20);
+    for (const QByteArray& text :
+         {QByteArrayLiteral("EXPORT"), tallWatermark, oversizedWatermark}) {
+        std::copy(text.begin(), text.end(), info.watermark_text.begin());
+        info.watermark_text_len = static_cast<std::uint16_t>(text.size());
+        const bool multiline = text.contains('\n');
+        info.watermark_font_size = text == oversizedWatermark ? 180.0 : 72.0;
+        info.watermark_bold = multiline;
+        info.watermark_italic = multiline;
+        info.watermark_horizontal_align =
+            multiline ? SNOW_WATERMARK_ALIGN_RIGHT : SNOW_WATERMARK_ALIGN_CENTER;
+        snow_canvas_renderer::resetWatermarkRenderCacheForCurrentThread();
+        snow_canvas_renderer::resetWatermarkRenderDiagnosticsForCurrentThread();
+        const QImage expected = render(snow_canvas_renderer::WatermarkRenderPurpose::Widget);
+        if (text == tallWatermark) {
+            const auto diagnostics =
+                snow_canvas_renderer::watermarkRenderDiagnosticsForCurrentThread();
+            require(diagnostics.selectedStrategy ==
+                        snow_canvas_renderer::WatermarkRenderStrategy::SegmentedSparse,
+                    "a tall watermark should use raster chunks");
+        } else if (text == oversizedWatermark) {
+            const auto diagnostics =
+                snow_canvas_renderer::watermarkRenderDiagnosticsForCurrentThread();
+            require(diagnostics.selectedStrategy ==
+                            snow_canvas_renderer::WatermarkRenderStrategy::GlyphFallback &&
+                        diagnostics.tintBuildCount == 0 &&
+                        snow_canvas_renderer::watermarkPatternCacheBytesForCurrentThread() == 0,
+                    "a watermark exceeding the raster budget should draw without cached images");
+            snow_canvas_renderer::resetWatermarkRenderDiagnosticsForCurrentThread();
+            require(render(snow_canvas_renderer::WatermarkRenderPurpose::Widget) == expected,
+                    "repainting an oversized watermark should produce the same pixels");
+            const auto repaint = snow_canvas_renderer::watermarkRenderDiagnosticsForCurrentThread();
+            require(repaint.unitHitCount == 1 && repaint.unitMissCount == 0,
+                    "repainting an oversized watermark should reuse its cached layout");
+        }
+        snow_canvas_renderer::resetWatermarkRenderCacheForCurrentThread();
+        QImage actual;
+        std::atomic<bool> completed{false};
+        std::thread worker([&]() {
+            actual = render(snow_canvas_renderer::WatermarkRenderPurpose::ImageExport);
+            completed.store(true, std::memory_order_release);
+        });
+        while (!completed.load(std::memory_order_acquire)) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+            QThread::msleep(1);
+        }
+        worker.join();
+        require(hasVisiblePixel(expected) && actual == expected,
+                "cold-cache worker export must preserve the GUI watermark's size and appearance");
     }
-    worker.join();
-    require(actual == expected,
-            "cold-cache worker export must preserve the GUI watermark's size and appearance");
+}
+
+void watermarkAlignsLinesWithinTheBlock() {
+    const QSize size(360, 240);
+    WatermarkDisplayInfo info;
+    info.surface_width = size.width();
+    info.surface_height = size.height();
+    info.watermark_color = SnowColorRgba8{0, 0, 0, 255};
+    info.watermark_font_size = 22.0;
+    info.watermark_opacity = 1.0;
+    info.watermark_angle = 0.0;
+    info.watermark_gap = 200.0;
+    const QByteArray text("MMMMM\n\nM");
+    std::copy(text.begin(), text.end(), info.watermark_text.begin());
+    info.watermark_text_len = static_cast<std::uint16_t>(text.size());
+    const auto render = [&] {
+        QImage image(size, QImage::Format_ARGB32_Premultiplied);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        snow_canvas_renderer::renderWatermark(painter, info);
+        painter.end();
+        return image;
+    };
+    const auto lineBounds = [](const QImage& image) {
+        QVector<QRect> lines;
+        bool newLine = true;
+        for (int y = image.height() / 2; y < image.height(); ++y) {
+            QRect row;
+            for (int x = image.width() / 2; x < image.width(); ++x) {
+                if (qAlpha(image.pixel(x, y)) > 32) {
+                    row = row.united(QRect(x, y, 1, 1));
+                }
+            }
+            if (row.isEmpty()) {
+                newLine = true;
+            } else if (newLine) {
+                lines.append(row);
+                newLine = false;
+            } else {
+                lines.last() = lines.last().united(row);
+            }
+        }
+        require(lines.size() == 2 && lines[1].top() - lines[0].bottom() > 20,
+                "the repeated watermark block should contain two ink lines with a blank line");
+        return lines;
+    };
+    info.watermark_horizontal_align = SNOW_WATERMARK_ALIGN_LEFT;
+    const auto left = lineBounds(render());
+    require(qAbs(left[0].left() - left[1].left()) <= 1, "left alignment should align line starts");
+    info.watermark_horizontal_align = SNOW_WATERMARK_ALIGN_CENTER;
+    const QImage regular = render();
+    const auto center = lineBounds(regular);
+    require(qAbs(center[0].center().x() - center[1].center().x()) <= 1,
+            "center alignment should center the shorter line");
+    info.watermark_horizontal_align = SNOW_WATERMARK_ALIGN_RIGHT;
+    const auto right = lineBounds(render());
+    require(qAbs(right[0].right() - right[1].right()) <= 1,
+            "right alignment should align line ends");
+
+    info.watermark_horizontal_align = SNOW_WATERMARK_ALIGN_CENTER;
+    info.watermark_bold = true;
+    const QImage bold = render();
+    info.watermark_italic = true;
+    const QImage boldItalic = render();
+    require(bold != regular && boldItalic != bold && hasVisiblePixel(boldItalic),
+            "font emphasis should change the glyphs and invalidate the cached layout");
+}
+
+void watermarkDraftPreviewUsesResolvedTemplateText() {
+    SnowCanvasWidget canvas;
+    canvas.resize(320, 200);
+    canvas.show();
+    QCoreApplication::processEvents();
+    SnowCanvasWatermarkConfig committed;
+    committed.text = QStringLiteral("Original");
+    committed.templateValue = QStringLiteral("Header\n{text}↵{YYYY}");
+    committed.templateApplicationTime = SnowCanvasWatermarkTemplateApplicationTime{2026, 1, 1};
+    committed.angle = 0.0;
+    committed.opacity = 1.0;
+    committed.fontSize = 28.0;
+    committed.bold = true;
+    committed.italic = true;
+    require(canvas.setCanvasWatermarkConfig(committed), "set a templated watermark");
+    const QImage before = canvas.grab().toImage();
+
+    auto draft = committed;
+    draft.text = QStringLiteral("Draft\nLine 2");
+    canvas.previewCanvasWatermarkConfig(draft);
+    const QImage preview = canvas.grab().toImage();
+    require(canvas.canvasWatermarkConfig() == committed && preview != before,
+            "draft preview should paint the edited text without committing it");
+    canvas.previewCanvasWatermarkConfig(committed);
+    require(canvas.grab().toImage() == before, "reverting a draft should clear its preview");
+    require(canvas.commitStyleEdit(SnowCanvasWatermarkEdit{draft, SnowCanvasWatermarkText, true}) &&
+                canvas.grab().toImage() == preview,
+            "the draft and committed watermark should use identical template text and styling");
 }
 
 void watermarkPreviewMatchesExportAtDisplayScale() {
@@ -4536,7 +4787,7 @@ void drawUncachedTextPhase(QPainter& painter, const SnowSceneDisplayItem& item,
                                                item.text_color.b, item.text_color.a)));
         } else {
             QPen outline(QColor(item.stroke.r, item.stroke.g, item.stroke.b, item.stroke.a),
-                         item.stroke_width * zoom / layout.resolution.scale, Qt::SolidLine,
+                         item.stroke_width / layout.documentToCanvasScale, Qt::SolidLine,
                          Qt::RoundCap, Qt::RoundJoin);
             outline.setMiterLimit(2.0);
             format.setTextOutline(outline);
@@ -4546,10 +4797,10 @@ void drawUncachedTextPhase(QPainter& painter, const SnowSceneDisplayItem& item,
     }
     painter.save();
     painter.translate(localRect.left(), localRect.top() + layout.topOffset);
-    painter.scale(layout.resolution.scale, layout.resolution.scale);
+    painter.scale(layout.documentToViewScale(), layout.documentToViewScale());
     if (phase == 0) {
         const auto outset = snow_scene_text_fill_outset(&item);
-        const double scale = layout.safeZoom / layout.resolution.scale;
+        const double scale = 1.0 / layout.documentToCanvasScale;
         const double radius =
             qMax(qMax(item.corner_radii.top_left, item.corner_radii.top_right),
                  qMax(item.corner_radii.bottom_left, item.corner_radii.bottom_right)) *
@@ -4568,7 +4819,10 @@ void drawUncachedTextPhase(QPainter& painter, const SnowSceneDisplayItem& item,
                 }
                 auto rect = line.naturalTextRect().translated(blockRect.topLeft());
                 rect.setWidth(qMax(1.0, rect.width()));
-                rect.setHeight(qMax(1.0, rect.height()));
+                const double bottom = index + 1 == lines->lineCount()
+                                          ? blockRect.bottom()
+                                          : blockRect.top() + lines->lineAt(index + 1).y();
+                rect.setBottom(qMax(rect.top() + 1.0, bottom));
                 rect.adjust(-outset.x * scale, -outset.y * scale, outset.x * scale,
                             outset.y * scale);
                 QPainterPath path;
@@ -4919,6 +5173,130 @@ void replaceWrappingText(SnowCanvasTextEditorSession& session, const QString& te
     event.setCommitString(text);
     require(session.handleInputMethodEvent(&event, QApplication::font()),
             "the wrapping editor should accept committed replacement text");
+}
+
+void automaticTextKeepsItsLineBreaksAcrossZoom() {
+    const QFont font = QApplication::font();
+    const QString text = QStringLiteral("Snow Shot annotation preview");
+    SnowTextStyle style = wrappingTextStyle();
+    style.font_size = 14.0;
+    for (const bool constrainWidth : {false, true}) {
+        SnowCanvasTextEditorSession session;
+        const double availableWidth = constrainWidth ? 90.0 : 360.0;
+        session.setTextEditingBounds(QRectF(0.0, 0.0, availableWidth, 240.0), font);
+        require(session.begin(snow_canvas_text::newTextInfoAt(QPointF(0.0, 30.0), font, style),
+                              nullptr, font, &style),
+                "begin a 14 px text draft inside the canvas bounds");
+        replaceWrappingText(session, text);
+        const auto* preview = session.previewItem();
+        require(preview != nullptr, "the 14 px draft should expose a preview");
+
+        const auto native =
+            snow_canvas_text_layout::createDocumentLayout(*preview, font, 1.0, text, false);
+        const int lineCount = native.textDocument().begin().layout()->lineCount();
+        require(constrainWidth ? lineCount > 1 : lineCount == 1,
+                "the fixture should only wrap when the canvas width requires it");
+        const int end = static_cast<int>(text.size());
+        const auto nativeRanges =
+            snow_canvas_text_layout::rangeRectsInDocument(native.textDocument(), 0, end);
+        for (const double zoom : {0.03, 0.5, 0.75, 1.37, 2.0}) {
+            const auto layout =
+                snow_canvas_text_layout::createDocumentLayout(*preview, font, zoom, text, false);
+            require(layout.textDocument().begin().layout()->lineCount() == lineCount,
+                    "zooming the canvas must preserve the draft's line breaks");
+            require(snow_canvas_text_layout::rangeRectsInDocument(layout.textDocument(), 0, end) ==
+                        nativeRanges,
+                    "zooming the canvas must preserve text selection geometry in document units");
+            const auto transform =
+                snow_canvas_text_layout::documentToViewTransform(*preview, QPointF(), layout);
+            requireNear(layout.textDocument().size().height() * transform.m22(),
+                        preview->height * zoom, "the painted draft height must match measurement");
+            const int cursorPosition = end - 2;
+            const QRectF caret = snow_canvas_text_edit_geometry::cursorRectForTextPosition(
+                *preview, font, QPointF(), zoom, text, cursorPosition);
+            require(snow_canvas_text_edit_geometry::cursorPositionForViewPoint(
+                        *preview, font, QPointF(), zoom, caret.center(), text) == cursorPosition,
+                    "clicking the zoomed draft must resolve to the painted cursor position");
+        }
+    }
+}
+
+void restoredLegacyTextUsesCanvasLayoutThroughoutHistory() {
+    SnowCanvasRuntime source;
+    const SnowRuntime sourceHandle = snow_canvas_runtime::Access::handle(source);
+    SnowCanvasViewport viewport;
+    require(viewport.create(sourceHandle, snow_canvas_viewport::defaultEngineConfig()),
+            "create the legacy document's viewport");
+
+    const QByteArray text("Snow Shot annotation preview");
+    SnowTextCommitDraft draft{};
+    draft.center_x = 100.0;
+    draft.center_y = 100.0;
+    draft.text_utf8 = text.constData();
+    draft.text_utf8_len = static_cast<std::uint32_t>(text.size());
+    // Reproduce a saved one-line height with a width that needs more lines at
+    // canvas font size, regardless of the platform's default typeface.
+    draft.measured_layout = {80.0, 16.0, 79.0, 16.0};
+    draft.style = wrappingTextStyle();
+    draft.style.font_size = 14.0;
+    ScopedChangedViewportList changes;
+    require(snow_viewport_commit_text_draft_payload_ex(sourceHandle, viewport.get(), &draft,
+                                                       changes.outParam()) == SNOW_OK,
+            "commit text with legacy metrics");
+    SnowElementId id{};
+    std::uint8_t hit = 0;
+    require(snow_viewport_hit_text(sourceHandle, viewport.get(), draft.center_x, draft.center_y,
+                                   &id, &hit) == SNOW_OK &&
+                hit != 0,
+            "resolve the legacy text");
+    SnowTextElementInfo original{};
+    require(snow_runtime_get_text_element(sourceHandle, id, &original) == SNOW_OK,
+            "read the legacy text geometry");
+    const auto item = snow_canvas_text::defaultPreviewItem(original);
+    const auto measured = snow_canvas_text_layout::measureWrappedTextLayout(
+        QString::fromUtf8(text), QFont(), item, original.width);
+    require(measured.layout.height() > original.height, "the legacy box should be too short");
+
+    const auto legacyPayload = [](const QByteArray& bytes) {
+        QJsonObject root = QJsonDocument::fromJson(bytes).object();
+        QJsonObject document = root.value(QStringLiteral("document")).toObject();
+        require(document.take(QStringLiteral("canvas_text_layouts")).toBool(),
+                "remove the layout marker");
+        root.insert(QStringLiteral("document"), document);
+        return QJsonDocument(root).toJson(QJsonDocument::Compact);
+    };
+    const auto requireMigrated = [&](const SnowCanvasRuntime& runtime) {
+        SnowTextElementInfo restored{};
+        require(snow_runtime_get_text_element(snow_canvas_runtime::Access::handle(runtime), id,
+                                              &restored) == SNOW_OK,
+                "read the restored annotation");
+        requireNear(restored.width, original.width, "migration should preserve the wrap width");
+        requireNear(restored.height, measured.layout.height(),
+                    "migration should update the height");
+        requireNear(restored.content_width, measured.content.width(), "update the ink width");
+        requireNear(restored.content_height, measured.content.height(), "update the ink height");
+        requireNear(restored.center_x, original.center_x, "preserve the saved horizontal position");
+        requireNear(restored.center_y, original.center_y, "preserve the saved vertical position");
+    };
+
+    SnowCanvasRuntime restored;
+    require(restored.restoreDocumentSession(legacyPayload(source.serializeDocumentSession())),
+            "restore the legacy session and its undo history");
+    requireMigrated(restored);
+    require(restored.undo() && restored.redo(), "undo and redo the migrated text");
+    requireMigrated(restored);
+    require(restored.restoreDocumentSession(restored.serializeDocumentSnapshot()),
+            "round-trip the migrated snapshot");
+    requireMigrated(restored);
+
+    require(source.undo(), "create a legacy redo entry");
+    const auto history = legacyPayload(source.serializeDocumentHistory());
+    require(restored.restoreDocumentHistory(history) && restored.redo(),
+            "recover and replay legacy drawing history");
+    requireMigrated(restored);
+    require(restored.restoreDocumentHistoryPreservingEditorStyles(history) && restored.redo(),
+            "apply legacy history to a live runtime");
+    requireMigrated(restored);
 }
 
 void requireWrappedPreview(const SnowCanvasTextEditorSession& session, double width,
@@ -5289,7 +5667,7 @@ void automaticTextWrappingPublishesBoundsAndPreservesHistory() {
             "corner resizing should scale wrapped automatic text without unwrapping it");
     const auto resizedLayout = snow_canvas_text_layout::measureWrappedTextLayout(
         resizedText, canvas.font(), snow_canvas_text::defaultPreviewItem(afterResize),
-        afterResize.width, 1.5);
+        afterResize.width);
     requireNear(afterResize.height, resizedLayout.layout.height(),
                 "resizing should measure the complete unsaved draft instead of committed text");
     require(canvas.resetEditingState(), "commit the resized automatic text");
@@ -5593,7 +5971,7 @@ void automaticTextWrappingMeasurementsPreserveExcludedPoliciesAndCompleteText() 
     info.font_size = style.font_size;
     info.measure_natural_width = 1;
     const auto resized = snow_canvas_text_measurement::measureResizeLayout(
-        {info, font, 1.0, QRectF(-100.0, -100.0, 200.0, 200.0),
+        {info, font, QRectF(-100.0, -100.0, 200.0, 200.0),
          snow_canvas_text::completeTextFromElementInfo(info, handle)});
     const auto resizedLayout = snow_canvas_text_layout::measureWrappedTextLayout(
         completeText, font, completeItem, info.width);
@@ -5603,6 +5981,8 @@ void automaticTextWrappingMeasurementsPreserveExcludedPoliciesAndCompleteText() 
 }
 
 void runAutomaticTextWrappingTests() {
+    automaticTextKeepsItsLineBreaksAcrossZoom();
+    restoredLegacyTextUsesCanvasLayoutThroughoutHistory();
     automaticTextWrappingCapsAllAlignmentsAndShrinks();
     automaticTextWrappingHandlesTypingPasteAndInputMethods();
     automaticTextWrappingReflowsStyleAndBoundsChanges();
@@ -5645,8 +6025,24 @@ int main(int argc, char** argv) {
             "the watermark renderer test requires a system TrueType font");
 #endif
 
+    if (app.arguments().contains(QStringLiteral("--watermark-only"))) {
+        watermarkRendererIsViewportAnchoredAndSkipsLowAlpha();
+        watermarkAlignsLinesWithinTheBlock();
+        watermarkWorkerRenderingMatchesGuiWithColdCache();
+        watermarkPreviewMatchesExportAtDisplayScale();
+        watermarkCacheSupportsConcurrentImagesAndGuiPixmapLifecycle();
+        watermarkPreviewCoalescesAndCommitCancelsQueuedPreview();
+        watermarkDraftPreviewUsesResolvedTemplateText();
+        watermarkIsIncludedInRuntimeExport();
+        return 0;
+    }
+
     if (app.arguments().contains(QStringLiteral("--text-wrap-only"))) {
         runAutomaticTextWrappingTests();
+        return 0;
+    }
+    if (app.arguments().contains(QStringLiteral("--text-zoom-only"))) {
+        automaticTextKeepsItsLineBreaksAcrossZoom();
         return 0;
     }
 
@@ -5662,6 +6058,11 @@ int main(int argc, char** argv) {
         textEditorConnectorBuildsSerialBoundConnector();
         return 0;
     }
+    if (app.arguments().contains(QStringLiteral("--text-export-only"))) {
+        imageExportFinishesTextInputAndOutlinePreview();
+        textToolInitialSelectionFrameRendersAndResizesThroughWidgetEvents(true);
+        return 0;
+    }
     if (app.arguments().contains(QStringLiteral("--text-render-cache-only"))) {
         preparedTextLayoutsMatchUncachedPixelsAndTrackPaintInputs();
         preparedTextLayoutsAreBoundedAndReleasedWithRenderingState();
@@ -5671,6 +6072,7 @@ int main(int argc, char** argv) {
         textDecorationsFollowAlignedLines();
         multilineTextHoverRendererDrawsEveryLineUnderline();
         paintBoundsFollowAlignedWrappedInk();
+        connectorAnchorIgnoresPillEdge();
         resizedAlignedTextKeepsCaretClickAndSelectionGeometryConsistent();
         return 0;
     }
@@ -5746,11 +6148,13 @@ int main(int argc, char** argv) {
     filterRendererClipsEffectAndPreservesContentAboveIt();
     filterRendererAppliesToBackgroundContent();
     watermarkRendererIsViewportAnchoredAndSkipsLowAlpha();
+    watermarkAlignsLinesWithinTheBlock();
     watermarkWorkerRenderingMatchesGuiWithColdCache();
     watermarkPreviewMatchesExportAtDisplayScale();
     watermarkCacheSupportsConcurrentImagesAndGuiPixmapLifecycle();
     adjacentSameTypeFiltersShareTheirPreGroupScene();
     watermarkPreviewCoalescesAndCommitCancelsQueuedPreview();
+    watermarkDraftPreviewUsesResolvedTemplateText();
     watermarkIsIncludedInRuntimeExport();
     freeDrawMoveBurstsAreFrameBounded();
     eraserMoveBurstsUseTheLatestSamplePerFrame();

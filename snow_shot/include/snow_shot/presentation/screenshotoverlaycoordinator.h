@@ -2,6 +2,7 @@
 #define SNOW_SHOT_PRESENTATION_SCREENSHOTOVERLAYCOORDINATOR_H
 
 #include "snow_shot/presentation/screenshotselectiondisplayunit.h"
+#include "snow_shot/presentation/screenshotscrollingtypes.h"
 #include "snow_shot/presentation/screenshottypes.h"
 #include "snow_shot/presentation/screenshotselectiongeometry.h"
 #include "snow_shot/presentation/screenshotselectorworkflowports.h"
@@ -14,6 +15,7 @@
 #include <QImage>
 #include <QPoint>
 #include <QPointF>
+#include <QPointer>
 #include <QRect>
 #include <QRectF>
 #include <QVector>
@@ -21,6 +23,7 @@
 #include <cstdint>
 #include <optional>
 
+class CanvasStatusReadout;
 class ScreenshotColorPickerWindow;
 class ScreenshotDisplaySession;
 class ScreenshotOverlayEventSink;
@@ -66,9 +69,11 @@ class ScreenshotOverlayCoordinator final : public ScreenshotOverlayExclusionPort
                             bool intelligentSelecting, bool manualSelecting, bool dragging,
                             bool updateCursors = true);
     void setScrollingCaptureMode(const ScreenshotDisplaySession& displaySession, bool enabled);
+    void setScrollingSelectionMoveHint(const ScreenshotDisplaySession& displaySession,
+                                       const QRectF& canvasSelection);
     void setScrollingResultPreview(const ScreenshotDisplaySession& displaySession,
                                    const QImage& image, const QRectF& canvasRect,
-                                   std::optional<Qt::Orientation> cropGuide = std::nullopt);
+                                   const ScreenshotScrollingCropGuides& cropGuides = {});
     void clearScrollingResultPreview(const ScreenshotDisplaySession& displaySession);
     void updateOverlayCursors(const ScreenshotDisplaySession& displaySession, bool selecting,
                               bool dragging) const;
@@ -87,6 +92,8 @@ class ScreenshotOverlayCoordinator final : public ScreenshotOverlayExclusionPort
                                      const QColor& cursorColor, const QColor& monitorCenterColor,
                                      const QColor& selectionCenterColor = Qt::transparent) const;
     void clearGuideLines(const ScreenshotDisplaySession& displaySession) const;
+    void updateSelectionGridGuide(ScreenshotOverlayWindow* owner, const QRectF& bounds,
+                                  const QColor& color) const;
     void setOverlayCursor(ScreenshotOverlayWindow* overlay,
                           ScreenshotSelectionDragMode dragMode) const;
     void setCanvasInteractionEnabled(const ScreenshotDisplaySession& displaySession,
@@ -94,7 +101,8 @@ class ScreenshotOverlayCoordinator final : public ScreenshotOverlayExclusionPort
     void setCanvasTool(const ScreenshotDisplaySession& displaySession, SnowCanvasTool tool);
     void refreshCanvasCreationStyles(const ScreenshotDisplaySession& displaySession,
                                      const SnowCanvasStyleDefaults& defaults) const;
-    [[nodiscard]] bool resetEditingState(const ScreenshotDisplaySession& displaySession) const;
+    [[nodiscard]] bool resetEditingState(const ScreenshotDisplaySession& displaySession,
+                                         bool preserveTool = false) const;
     [[nodiscard]] bool tryCurrentRectangleStyle(const ScreenshotDisplaySession& displaySession,
                                                 SnowCanvasShapeStyle* outStyle) const;
     SnowCanvasShapeStyle
@@ -186,6 +194,7 @@ class ScreenshotOverlayCoordinator final : public ScreenshotOverlayExclusionPort
     void flushDeferredOverlayMaintenance(const ScreenshotDisplaySession& displaySession);
 
     ScreenshotOverlayUiHost m_uiHost;
+    QPointer<CanvasStatusReadout> m_scrollingMoveHint;
     QPoint m_colorPickerInitialCursorGlobalPosition;
     ScreenshotOverlayPool m_overlayPool;
     ScreenshotOverlayCanvasPresenter m_canvasPresenter;

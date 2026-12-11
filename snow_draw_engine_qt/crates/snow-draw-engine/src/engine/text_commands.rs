@@ -227,9 +227,9 @@ impl Engine {
                 text_style_from_text(self.model.text(text_id)?),
             )));
         }
-        let mut style = self.editor.text_style(&self.model);
-        style.horizontal_align = snow_draw_engine_document::TextHorizontalAlign::Center;
-        style.vertical_align = snow_draw_engine_document::TextVerticalAlign::Center;
+        let style = self
+            .editor
+            .text_creation_style(crate::TextCreationScenario::Arrow);
         Ok(Some((
             TextElementInfo {
                 id: ElementId::default(),
@@ -450,8 +450,12 @@ impl Engine {
         source_viewport_id: ViewportId,
     ) -> Result<Option<(TextElementInfo, TextStyle)>, ErrorCode> {
         self.ensure_viewport(source_viewport_id)?;
-        Ok(self
-            .editor
+        let (model, editor) = self
+            .displayed_style_preview(source_viewport_id)
+            .map_or((&self.model, &self.editor), |preview| {
+                (&preview.model, &preview.editor)
+            });
+        Ok(editor
             .active_text_draft_display_presentation()
             .map(|draft| {
                 let style = text_style_from_text(&draft.text);
@@ -460,21 +464,21 @@ impl Engine {
                     snow_draw_engine_editor::ActiveTextDraftTarget::NewArrow(id) => Some(id),
                     _ => draft
                         .existing_id()
-                        .and_then(|id| self.model.arrow_id_for_text(id)),
+                        .and_then(|id| model.arrow_id_for_text(id)),
                 };
                 info.arrow_width = info
                     .arrow_id
-                    .and_then(|id| self.model.arrow(id).ok())
+                    .and_then(|id| model.arrow(id).ok())
                     .map_or(0.0, |arrow| arrow.width);
                 info.bubble_id = match draft.target {
                     snow_draw_engine_editor::ActiveTextDraftTarget::NewSpeechBubble(id) => Some(id),
                     _ => draft
                         .existing_id()
-                        .and_then(|id| self.model.speech_bubble_id_for_text(id)),
+                        .and_then(|id| model.speech_bubble_id_for_text(id)),
                 };
                 info.bubble_body = info
                     .bubble_id
-                    .and_then(|id| self.editor.speech_bubble_draft_body(&self.model, id));
+                    .and_then(|id| editor.speech_bubble_draft_body(model, id));
                 info.text_ink_reserve = draft.text.text_ink_reserve;
                 (info, style)
             }))
@@ -912,9 +916,9 @@ impl Engine {
                 text_style_from_text(self.model.text(text)?),
             )));
         }
-        let mut style = self.editor.text_style(&self.model);
-        style.horizontal_align = TextHorizontalAlign::Center;
-        style.vertical_align = TextVerticalAlign::Center;
+        let style = self
+            .editor
+            .text_creation_style(crate::TextCreationScenario::SpeechBubble);
         let text = TextData {
             center: bubble.body.center,
             rotation: bubble.body.rotation,

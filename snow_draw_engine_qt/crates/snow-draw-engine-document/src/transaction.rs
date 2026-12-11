@@ -8,6 +8,12 @@ use crate::document::{
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Operation {
+    /// Runtime-only geometry operation. Stroke vertices stay in local coordinates.
+    #[serde(skip)]
+    SetStripStrokeOrigin {
+        id: ElementId,
+        origin: snow_draw_engine_core::Point<f64>,
+    },
     UpdateAutoFilterRegions {
         record: Option<crate::AutoFilterRegionRecord>,
     },
@@ -50,6 +56,24 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    pub fn update_text_layouts(
+        &mut self,
+        update: &mut impl FnMut(&mut TextData) -> Result<(), snow_draw_engine_core::ErrorCode>,
+    ) -> Result<(), snow_draw_engine_core::ErrorCode> {
+        for operation in &mut self.operations {
+            let data = match operation {
+                Operation::InsertElement { data, .. }
+                | Operation::UpdateElementData { data, .. } => data,
+                Operation::RestoreElement { element, .. } => &mut element.data,
+                _ => continue,
+            };
+            if let ElementData::Text(text) = data {
+                update(text)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn normalize_angle_invariants(&mut self) -> Result<(), snow_draw_engine_core::ErrorCode> {
         for operation in &mut self.operations {
             match operation {

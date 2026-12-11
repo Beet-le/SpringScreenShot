@@ -575,11 +575,15 @@ SnowShapeStyle toEngineShapeStyle(const SnowCanvasShapeStyle& style) {
 }
 
 bool validBracketStyle(const SnowCanvasBracketStyle& style) {
-    return style.stroke.isValid() && std::isfinite(style.strokeWidth) && style.strokeWidth >= 1.0 &&
+    return enumInRange(style.symbolType, SnowCanvasSymbolType::Bracket,
+                       SnowCanvasSymbolType::Cross) &&
+           style.stroke.isValid() && std::isfinite(style.strokeWidth) && style.strokeWidth >= 1.0 &&
            style.strokeWidth <= 72.0;
 }
-SnowCanvasBracketStyle toCanvasBracketStyle(const SnowBracketStyle& style) {
-    return {toQColor(style.stroke), style.stroke_width};
+SnowCanvasBracketStyle toCanvasBracketStyle(const SnowBracketStyle& style,
+                                            SnowSymbolType symbolType, double symbolWidth) {
+    return {toQColor(style.stroke), style.stroke_width,
+            static_cast<SnowCanvasSymbolType>(symbolType), symbolWidth};
 }
 SnowBracketStyle toEngineBracketStyle(const SnowCanvasBracketStyle& style) {
     return {toEngineColor(style.stroke), style.strokeWidth};
@@ -621,7 +625,8 @@ SnowCanvasMagnifierStyle toCanvasMagnifierStyle(const SnowMagnifierStyle& style)
             style.source_outline != 0,
             toCanvasArrowhead(style.leader_arrowhead),
             toCanvasCornerRadii(style.corner_radii),
-            style.arrow_ratio};
+            style.arrow_ratio,
+            style.sharp_magnification != 0};
 }
 
 SnowMagnifierStyle toEngineMagnifierStyle(const SnowCanvasMagnifierStyle& style) {
@@ -632,6 +637,7 @@ SnowMagnifierStyle toEngineMagnifierStyle(const SnowCanvasMagnifierStyle& style)
     result.factor = style.factor;
     result.connection_type = static_cast<SnowMagnifierConnectionType>(style.connectionType);
     result.source_outline = style.sourceOutline ? 1 : 0;
+    result.sharp_magnification = style.sharpMagnification ? 1 : 0;
     result.leader_arrowhead = toEngineArrowhead(style.leaderArrowhead);
     result.arrow_ratio = style.arrowRatio;
     result.corner_radii = toEngineCornerRadii(style.cornerRadii);
@@ -764,7 +770,9 @@ SnowSerialNumberStyle toEngineSerialNumberStyle(const SnowCanvasSerialNumberStyl
     return engineStyle;
 }
 
-SnowCanvasStyleToolbarState toCanvasStyleToolbarState(const SnowStyleToolbarState& state) {
+SnowCanvasStyleToolbarState toCanvasStyleToolbarState(const SnowStyleToolbarState& state,
+                                                      SnowSymbolType symbolType,
+                                                      double symbolWidth) {
     return SnowCanvasStyleToolbarState{
         toCanvasStyleToolbarSource(state.source),
         state.selected_element_count,
@@ -786,7 +794,7 @@ SnowCanvasStyleToolbarState toCanvasStyleToolbarState(const SnowStyleToolbarStat
         toCanvasDistanceStyle(state.distance_style),
         state.distance_style_mixed,
         toCanvasAngleStyle(state.angle_style),
-        toCanvasBracketStyle(state.bracket_style),
+        toCanvasBracketStyle(state.bracket_style, symbolType, symbolWidth),
         state.angle_style_mixed,
         state.bracket_style_mixed,
         state.distance_measured_length,
@@ -875,8 +883,23 @@ SnowCanvasWatermarkConfig toCanvasWatermarkConfig(const SnowWatermarkConfig& con
     canvasConfig.fontFamily = snow_canvas_utf8::stringFromField(
         config.font_family_utf8, config.font_family_utf8_len, sizeof(config.font_family_utf8));
     canvasConfig.angle = config.angle;
+    canvasConfig.mirrored = config.mirrored != 0;
+    canvasConfig.canvasQuarterTurns = config.canvas_quarter_turns;
+    canvasConfig.canvasMirrored = fromFlag(config.canvas_mirrored);
     canvasConfig.gap = config.gap;
     canvasConfig.opacity = config.opacity;
+    canvasConfig.bold = fromFlag(config.bold);
+    canvasConfig.italic = fromFlag(config.italic);
+    switch (config.horizontal_align) {
+    case SNOW_WATERMARK_ALIGN_LEFT:
+        canvasConfig.horizontalAlign = SnowCanvasTextHorizontalAlign::Left;
+        break;
+    case SNOW_WATERMARK_ALIGN_RIGHT:
+        canvasConfig.horizontalAlign = SnowCanvasTextHorizontalAlign::Right;
+        break;
+    default:
+        break;
+    }
     return canvasConfig;
 }
 
@@ -884,9 +907,9 @@ SnowWatermarkConfig toEngineWatermarkConfig(const SnowCanvasWatermarkConfig& con
     SnowWatermarkConfig engineConfig{};
     engineConfig.color = toEngineColor(config.color);
     std::uint8_t truncated = 0;
-    snow_canvas_utf8::copyStringToField(config.text.trimmed(), engineConfig.text_utf8,
-                                        engineConfig.text_utf8_len, truncated,
-                                        sizeof(engineConfig.text_utf8));
+    snow_canvas_utf8::copyStringToField(snowCanvasNormalizeWatermarkText(config.text),
+                                        engineConfig.text_utf8, engineConfig.text_utf8_len,
+                                        truncated, sizeof(engineConfig.text_utf8));
     snow_canvas_utf8::copyStringToField(config.templateValue, engineConfig.template_value_utf8,
                                         engineConfig.template_value_utf8_len, truncated,
                                         sizeof(engineConfig.template_value_utf8));
@@ -895,8 +918,24 @@ SnowWatermarkConfig toEngineWatermarkConfig(const SnowCanvasWatermarkConfig& con
                            engineConfig.font_family_utf8_len, truncated,
                            sizeof(engineConfig.font_family_utf8));
     engineConfig.angle = config.angle;
+    engineConfig.mirrored = config.mirrored;
+    engineConfig.canvas_quarter_turns = config.canvasQuarterTurns;
+    engineConfig.canvas_mirrored = toFlag(config.canvasMirrored);
     engineConfig.gap = config.gap;
     engineConfig.opacity = config.opacity;
+    engineConfig.bold = toFlag(config.bold);
+    engineConfig.italic = toFlag(config.italic);
+    switch (config.horizontalAlign) {
+    case SnowCanvasTextHorizontalAlign::Left:
+        engineConfig.horizontal_align = SNOW_WATERMARK_ALIGN_LEFT;
+        break;
+    case SnowCanvasTextHorizontalAlign::Center:
+        engineConfig.horizontal_align = SNOW_WATERMARK_ALIGN_CENTER;
+        break;
+    case SnowCanvasTextHorizontalAlign::Right:
+        engineConfig.horizontal_align = SNOW_WATERMARK_ALIGN_RIGHT;
+        break;
+    }
     if (config.templateApplicationTime.has_value()) {
         const SnowCanvasWatermarkTemplateApplicationTime& time = *config.templateApplicationTime;
         engineConfig.has_template_application_time = 1;
@@ -911,6 +950,39 @@ SnowWatermarkConfig toEngineWatermarkConfig(const SnowCanvasWatermarkConfig& con
         };
     }
     return engineConfig;
+}
+
+static_assert(SnowCanvasStandaloneText == SNOW_TEXT_SCENARIO_STANDALONE &&
+              SnowCanvasSerialNumberText == SNOW_TEXT_SCENARIO_SERIAL_NUMBER &&
+              SnowCanvasSpeechBubbleText == SNOW_TEXT_SCENARIO_SPEECH_BUBBLE &&
+              SnowCanvasShapeText == SNOW_TEXT_SCENARIO_SHAPE &&
+              SnowCanvasArrowText == SNOW_TEXT_SCENARIO_ARROW);
+static_assert(SnowCanvasStandaloneArrow == SNOW_ARROW_SCENARIO_STANDALONE &&
+              SnowCanvasSerialNumberArrow == SNOW_ARROW_SCENARIO_SERIAL_NUMBER);
+
+bool toEngineTextAndArrowCreationStyles(const SnowCanvasStyleDefaults& defaults,
+                                        SnowTextAndArrowCreationStyles& styles) {
+    const auto bound = defaults.resolvedBoundStyles();
+    for (const auto* text : {&defaults.text, &bound.serialNumberText, &bound.shapeText,
+                             &bound.speechBubbleText, &bound.arrowText}) {
+        if (!text->color.isValid() || !text->stroke.isValid() || !text->fill.isValid() ||
+            !validFillStyle(text->fillStyle) ||
+            !enumInRange(text->horizontalAlign, SnowCanvasTextHorizontalAlign::Left,
+                         SnowCanvasTextHorizontalAlign::Right) ||
+            !enumInRange(text->verticalAlign, SnowCanvasTextVerticalAlign::Top,
+                         SnowCanvasTextVerticalAlign::Bottom))
+            return false;
+    }
+    for (const auto* arrow : {&defaults.arrow, &bound.serialNumberArrow}) {
+        if (!validShapeStyleEnums(*arrow) || !arrow->stroke.isValid() ||
+            !arrow->arrowOutlineColor.isValid())
+            return false;
+    }
+    styles = {toEngineTextStyle(defaults.text),           toEngineTextStyle(bound.serialNumberText),
+              toEngineTextStyle(bound.speechBubbleText),  toEngineTextStyle(bound.shapeText),
+              toEngineTextStyle(bound.arrowText),         toEngineShapeStyle(defaults.arrow),
+              toEngineShapeStyle(bound.serialNumberArrow)};
+    return true;
 }
 
 bool toEngineStyleDefaults(const SnowCanvasStyleDefaults& defaults,

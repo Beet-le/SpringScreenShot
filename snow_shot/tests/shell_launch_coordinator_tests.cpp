@@ -52,6 +52,16 @@ void classificationPreservesLaunchPolicy() {
 
 void prospectiveAdmissionAndReplayOwnDifferentStates() {
     Coordinator coordinator;
+    const QStringList batch = {QStringLiteral("--explorer-selection"),
+                               QStringLiteral("{be2c0d98-226f-4dd2-b3b7-f57b8ee36c7a}")};
+    coordinator.retainStorage(Coordinator::parse(batch));
+    require(coordinator.takeStorage().replayArguments() == batch,
+            "storage replay preserves the selection token");
+    require(coordinator.retainUpdate(Coordinator::parse(batch)).replayArguments() == batch &&
+                coordinator.takeUpdate().replayArguments() == batch,
+            "updater replay preserves the selection token");
+    require(!Coordinator::parse({batch.first(), QStringLiteral("../file")}).valid,
+            "batch IDs must be GUIDs");
     const QString first = QDir::temp().filePath(QStringLiteral("first.png"));
     const QString second = QDir::temp().filePath(QStringLiteral("second.md"));
     const auto firstRequest = files({first});
@@ -88,6 +98,41 @@ void prospectiveAdmissionAndReplayOwnDifferentStates() {
     require(Coordinator::parse(rollback.replayArguments()).paths == rollback.paths &&
                 Coordinator::parse(rollback.replayArguments()).foreground,
             "normal replay preserves supported paths and activation without private update flags");
+}
+
+void classicActionsSurviveDeferredReplay() {
+    const auto image = QDir::temp().filePath(QStringLiteral("图片 one.PNG"));
+    const auto document = QDir::temp().filePath(QStringLiteral("notes.MD"));
+    const auto stitch = QStringLiteral("--explorer-file=stitch_images");
+    const auto annotate = QStringLiteral("--explorer-file=pin_to_screen_and_annotate");
+    const auto first = Coordinator::parse({stitch, image, stitch, document});
+    const auto second = Coordinator::parse({annotate, document});
+    const auto text = QDir::temp().filePath(QStringLiteral("notes.TXT"));
+    const auto compress = QStringLiteral("--explorer-file=compress_images");
+    const auto skipped = Coordinator::parse({compress, text});
+    const auto mixed = Coordinator::parse({compress, image, compress, text});
+    require(skipped.valid && skipped.filesRequested && !skipped.foreground &&
+                skipped.fileArguments.isEmpty() && !mixed.foreground &&
+                mixed.fileArguments == QStringList{compress, image},
+            "compression silently skips text and only dispatches the selected PNG");
+    require(first.valid && first.paths == QStringList{image} &&
+                first.unsupportedPaths == QStringList{document} &&
+                second.paths == QStringList{document},
+            "only pin actions accept document paths");
+
+    Coordinator coordinator;
+    coordinator.retainStorage(first);
+    coordinator.retainStorage(second);
+    coordinator.retainStorage(first);
+    const QStringList ordered{stitch, image, annotate, document, stitch, image};
+    require(coordinator.takeStorage().replayArguments() == ordered,
+            "storage replay preserves the arrival order and repeated actions");
+
+    static_cast<void>(coordinator.retainUpdate(first));
+    static_cast<void>(coordinator.retainUpdate(second));
+    require(coordinator.retainUpdate(first).replayArguments() == ordered &&
+                coordinator.takeUpdate().replayArguments() == ordered,
+            "updater replay preserves classic action IDs and operands exactly");
 }
 
 void cumulativeAdmissionUsesSerializedTransferBudget() {
@@ -134,6 +179,7 @@ int main(int argc, char** argv) {
     QCoreApplication application(argc, argv);
     classificationPreservesLaunchPolicy();
     prospectiveAdmissionAndReplayOwnDifferentStates();
+    classicActionsSurviveDeferredReplay();
     cumulativeAdmissionUsesSerializedTransferBudget();
     firstFileCompletionFollowsPresentationOwnership();
     return EXIT_SUCCESS;

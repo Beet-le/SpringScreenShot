@@ -26,6 +26,7 @@ class ScreenshotToolbarWindow final : public ScreenshotFloatingToolPaletteWindow
     void setActiveTool(ScreenshotToolPalette::Tool tool);
     void setScreenshotRegionType(ScreenshotRegionType type);
     void setSelectionBackgroundOpacityState(int percent, bool available);
+    void setSelectionBackgroundBlurPercent(int percent);
     void setLayoutCompactionState(ScreenshotLayoutCompaction options, bool available,
                                   bool canvasUsesPoints);
     void setSelectionDisplayUnit(ScreenshotSelectionDisplayUnit unit);
@@ -59,7 +60,7 @@ class ScreenshotToolbarWindow final : public ScreenshotFloatingToolPaletteWindow
     void setTextTransformSelections(const QString& formatting, const QString& punctuation);
     void setTextTargetLanguage(const QString& language);
     void setPlacementContext(QScreen* screen, const QRect& logicalBounds,
-                             const QRect& physicalBounds = QRect());
+                             const QRect& physicalBounds = QRect(), bool preserveSurface = false);
     void setMovementBounds(const QRect& logicalBounds, const QRect& physicalBounds = QRect());
     void resetPositionForSelection(const QPoint& position);
 

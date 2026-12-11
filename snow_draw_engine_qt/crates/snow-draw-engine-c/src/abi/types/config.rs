@@ -297,13 +297,18 @@ pub struct SnowWatermarkConfig {
     pub font_size: f64,
     pub font_family_utf8_len: u32,
     pub font_family_utf8: [std::ffi::c_char; SNOW_FONT_FAMILY_UTF8_CAPACITY],
+    pub mirrored: u8,
+    pub canvas_quarter_turns: u8,
+    pub canvas_mirrored: u8,
     pub angle: f64,
     pub gap: f64,
     pub opacity: f64,
     pub template_value_utf8_len: u32,
     pub template_value_utf8: [std::ffi::c_char; SNOW_WATERMARK_TEMPLATE_UTF8_CAPACITY],
     pub has_template_application_time: u8,
-    pub reserved0: [u8; 3],
+    pub bold: u8,
+    pub italic: u8,
+    pub horizontal_align: u8,
     pub template_application_time: SnowWatermarkTemplateApplicationTime,
 }
 
@@ -323,13 +328,18 @@ impl Default for SnowWatermarkConfig {
             font_size: 16.0,
             font_family_utf8_len: 0,
             font_family_utf8: [0; SNOW_FONT_FAMILY_UTF8_CAPACITY],
+            mirrored: 0,
+            canvas_quarter_turns: 0,
+            canvas_mirrored: 0,
             angle: 30.0,
             gap: 56.0,
             opacity: 0.16,
             template_value_utf8_len: 0,
             template_value_utf8: [0; SNOW_WATERMARK_TEMPLATE_UTF8_CAPACITY],
             has_template_application_time: 0,
-            reserved0: [0; 3],
+            bold: 0,
+            italic: 0,
+            horizontal_align: 0,
             template_application_time: SnowWatermarkTemplateApplicationTime::default(),
         }
     }
@@ -502,7 +512,8 @@ pub struct SnowMagnifierStyle {
     pub factor: f64,
     pub connection_type: SnowMagnifierConnectionType,
     pub source_outline: u8,
-    pub reserved: [u8; 3],
+    pub sharp_magnification: u8,
+    pub reserved: [u8; 2],
     pub leader_arrowhead: SnowArrowhead,
     pub corner_radii: SnowCornerRadii,
     pub arrow_ratio: f64,
@@ -521,7 +532,8 @@ pub const SNOW_MAGNIFIER_STYLE_PROPERTY_LEADER_ARROWHEAD: u32 = 32;
 pub const SNOW_MAGNIFIER_STYLE_PROPERTY_CORNER_RADII: u32 = 64;
 pub const SNOW_MAGNIFIER_STYLE_PROPERTY_ARROW_RATIO: u32 = 128;
 pub const SNOW_MAGNIFIER_STYLE_PROPERTY_SOURCE_OUTLINE: u32 = 256;
-pub const SNOW_MAGNIFIER_STYLE_PROPERTY_ALL: u32 = 511;
+pub const SNOW_MAGNIFIER_STYLE_PROPERTY_SHARP_MAGNIFICATION: u32 = 1 << 9;
+pub const SNOW_MAGNIFIER_STYLE_PROPERTY_ALL: u32 = (1 << 10) - 1;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -546,6 +558,18 @@ pub struct SnowStyleToolbarState {
     pub distance_measured_length: f64,
     pub magnifier_style: SnowMagnifierStyle,
     pub magnifier_style_mixed: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SnowTextAndArrowCreationStyles {
+    pub text: SnowTextStyle,
+    pub serial_number_text: SnowTextStyle,
+    pub speech_bubble_text: SnowTextStyle,
+    pub shape_text: SnowTextStyle,
+    pub arrow_text: SnowTextStyle,
+    pub arrow: SnowShapeStyle,
+    pub serial_number_arrow: SnowShapeStyle,
 }
 
 #[repr(C)]

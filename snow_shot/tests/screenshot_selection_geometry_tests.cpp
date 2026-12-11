@@ -1246,11 +1246,13 @@ void globalMouseDesktopPointsMapAcrossMixedScaleDisplays() {
                 canvasPoint,
             "global drag mapping must invert display presentation without quantizing the pointer");
     snow_shot::capture_detail::ScrollingSelectionMovement movement;
-    require(movement.begin(ScreenshotScrollingRecognitionMode::Horizontal,
-                           ScreenshotScrollingRecognitionMode::Horizontal,
-                           QRect(199, 199, 600, 400), begin),
-            "begin mixed-DPI scrolling movement");
-    require(movement.update(finish, QRect(0, 0, 4320, 1800)) == QRect(2700, 199, 600, 400),
+    require(
+        movement.begin(ScreenshotScrollingRecognitionMode::Horizontal,
+                       ScreenshotScrollingRecognitionMode::Horizontal, QRect(199, 199, 600, 400),
+                       geometry.canvasPositionForLogicalPoint(displays, QPointF(-1100.5, -100.5))),
+        "begin mixed-DPI scrolling movement");
+    require(movement.update(geometry.canvasPositionForLogicalPoint(displays, QPoint(300, 200)),
+                            QRect(0, 0, 4320, 1800)) == QRect(2700, 199, 600, 400),
             "scrolling movement must cross mixed-DPI displays without scaling or off-axis drift");
     ScreenshotDisplaySession empty;
     require(geometry.physicalPositionForLogicalPoint(empty, QPoint(-10, 20)) == QPoint(-10, 20),
@@ -1486,6 +1488,48 @@ void toolbarAtDisplaySeamStaysOutsideTheSelection() {
             }
         }
     }
+}
+
+void screenshotToolbarInsetsRightAndBottomOnlyInFallback() {
+    constexpr int gap = 4;
+    const ScreenshotGeometryMapper geometry;
+    CapturedDisplayModel display;
+    display.active = true;
+    display.logicalRect = QRect(-1200, -900, 1200, 900);
+    display.canvasRect = QRect(0, 0, 1800, 1350);
+    const QRect& bounds = display.logicalRect;
+    ScreenshotToolbarPlacementSnapshot toolbar;
+    toolbar.bottom = {QRect(100, 0, 200, 40), QRect(0, 44, 300, 36), QRect(0, 0, 300, 80)};
+    toolbar.top = {QRect(100, 40, 200, 40), QRect(0, 0, 300, 36), QRect(0, 0, 300, 80)};
+
+    const auto place = [&](const QRect& selection) {
+        ScreenshotToolbarPresentationState state;
+        state.selectionPixels = selection;
+        state.selectionCanvas = selection;
+        return snow_shot::presentation::screenshotToolbarPlacement(state, geometry, &display,
+                                                                   toolbar, bounds, gap);
+    };
+
+    for (const auto& [selectionWidth, expectedRightGap] :
+         {std::pair{1800, gap}, std::pair{1794, gap}, std::pair{1785, 9}}) {
+        const auto placement = place(QRect(0, 0, selectionWidth, 1350));
+        const QRect occupied =
+            toolbar.bottom.occupiedContentRect.translated(placement.contentPosition);
+        require(!placement.usesTopRightPlacement && bounds.contains(occupied),
+                "fallback must use the bottom layout and keep both toolbar rows on the display");
+        require(bounds.right() - occupied.right() == expectedRightGap &&
+                    bounds.bottom() - occupied.bottom() == gap,
+                "fallback must apply the logical margin independently to both occupied edges");
+    }
+
+    const auto below = place(QRect(0, 150, 1800, 300));
+    const auto above = place(QRect(0, 1200, 1800, 150));
+    require(!below.usesTopRightPlacement && above.usesTopRightPlacement &&
+                toolbar.bottom.occupiedContentRect.translated(below.contentPosition).right() ==
+                    bounds.right() &&
+                toolbar.top.occupiedContentRect.translated(above.contentPosition).right() ==
+                    bounds.right(),
+            "fitting bottom and top anchors must keep their original display-edge positions");
 }
 
 void logicalPinSelectionUsesDesktopBounds() {
@@ -2050,6 +2094,7 @@ int main() {
     logicalPinSelectionUsesDesktopBounds();
     shadowWidthPreservesSelectionAndToolbarPlacement();
     toolbarAtDisplaySeamStaysOutsideTheSelection();
+    screenshotToolbarInsetsRightAndBottomOnlyInFallback();
     lockedAspectRatioAppliesToEveryResizeHandle();
     lockedResizeStaysInsideBoundsWithoutDistorting();
     lockedResizeAllowsFlippingAcrossOppositeEdges();

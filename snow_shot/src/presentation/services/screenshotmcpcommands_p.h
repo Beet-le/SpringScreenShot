@@ -18,6 +18,8 @@ void ScreenshotController::mcpCancelCommand() {
     }
     s.m_mcpFileJob.cancel();
     s.m_mcpCompletion = {};
+    if (s.m_pendingScrollingStart && s.m_pendingScrollingStart->fromMcp)
+        s.cancelPendingScrollingStart(true);
     if (s.m_ocrController)
         s.m_ocrController->cancelWorkflow();
     if (s.m_autoFilterController && s.m_autoFilterController->detecting())
@@ -176,17 +178,17 @@ void ScreenshotController::mcpCommand(const QString& method, const QJsonObject& 
                               ? ScreenshotScrollingRecognitionMode::Horizontal
                               : ScreenshotScrollingRecognitionMode::Vertical;
         if (action == QStringLiteral("start")) {
-            if (scrolling) {
+            if (scrolling || s.m_pendingScrollingStart) {
                 completion({}, QStringLiteral("busy"));
                 return;
             }
-            s.startScrollingScreenshot();
-            if (!s.m_scrollingCaptureController || !s.m_scrollingCaptureController->active()) {
+            const auto* command = snow_shot::presentation::captureCommandForAction(
+                &ScreenshotToolbarCommandSink::startScrollingScreenshot);
+            if (!command || !s.commandState(*command).enabled ||
+                !s.requestScrollingScreenshot(mode, true)) {
                 completion({}, QStringLiteral("capture_unavailable"));
                 return;
             }
-            if (mode == ScreenshotScrollingRecognitionMode::Horizontal)
-                static_cast<void>(s.m_scrollingCaptureController->setRecognitionMode(mode));
         } else {
             if (!scrolling) {
                 completion({}, QStringLiteral("scrolling_not_ready"));
@@ -240,29 +242,28 @@ void ScreenshotController::mcpCommand(const QString& method, const QJsonObject& 
             }
         }
     } else if (method == QStringLiteral("snow_shot_screenshot_recapture")) {
-        if (!s.canRecapture()) {
+        if (!s.invoke(&ScreenshotToolbarCommandSink::requestRecapture)) {
             completion({}, QStringLiteral("action_unavailable"));
             return;
         }
-        s.requestRecapture();
     } else if (method == QStringLiteral("snow_shot_screenshot_recognize")) {
         const auto kind = params.value(QStringLiteral("kind")).toString();
-        if (kind == QStringLiteral("text"))
-            s.setOcrTool();
-        else if (kind == QStringLiteral("table"))
-            s.setTableTool();
-        else if (kind == QStringLiteral("qr"))
-            s.setQrTool();
-        else if (kind == QStringLiteral("latex"))
-            s.setLatexTool();
-        else if (kind == QStringLiteral("document"))
-            s.setDocumentTool();
-        else if (kind == QStringLiteral("markdown"))
-            s.setMarkdownTool();
-        else if (kind == QStringLiteral("html"))
-            s.setHtmlTool();
-        else {
+        using Sink = ScreenshotToolbarCommandSink;
+        static const QHash<QString, Sink::Action> actions{
+            {QStringLiteral("text"), &Sink::setOcrTool},
+            {QStringLiteral("table"), &Sink::setTableTool},
+            {QStringLiteral("qr"), &Sink::setQrTool},
+            {QStringLiteral("latex"), &Sink::setLatexTool},
+            {QStringLiteral("document"), &Sink::setDocumentTool},
+            {QStringLiteral("markdown"), &Sink::setMarkdownTool},
+            {QStringLiteral("html"), &Sink::setHtmlTool}};
+        const auto command = actions.constFind(kind);
+        if (command == actions.cend()) {
             fail();
+            return;
+        }
+        if (!s.invoke(*command)) {
+            completion({}, QStringLiteral("action_unavailable"));
             return;
         }
     } else if (method == QStringLiteral("snow_shot_screenshot_translate")) {
@@ -286,7 +287,7 @@ void ScreenshotController::mcpCommand(const QString& method, const QJsonObject& 
                 return;
             }
         s.m_mcpOperationError.clear();
-        s.setAutoFilterTool();
+        s.setCanvasTool(SnowCanvasTool::AutoFilter);
         if (!s.m_autoFilterController) {
             completion({}, QStringLiteral("unavailable"));
             return;
@@ -394,7 +395,7 @@ void ScreenshotController::mcpCommand(const QString& method, const QJsonObject& 
                 error = QStringLiteral("capture_unavailable");
         } else if (method == QStringLiteral("snow_shot_screenshot_scrolling")) {
             ready = s.m_scrollingCaptureController->state().value(QStringLiteral("ready")).toBool();
-            if (!s.m_scrollingCaptureController->active()) {
+            if (!s.m_pendingScrollingStart && !s.m_scrollingCaptureController->active()) {
                 ready = true;
                 error = QStringLiteral("capture_unavailable");
             }

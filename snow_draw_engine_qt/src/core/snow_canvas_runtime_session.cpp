@@ -5,9 +5,15 @@
 #include "snow_canvas_ffi_handles.h"
 #include "snow_canvas_fill_render.h"
 #include "snow_canvas_pressure_mask_atlas.h"
+#include "snow_canvas_text.h"
+#include "snow_canvas_text_layout.h"
 #include "snow_canvas_text_render.h"
 #include "snow_canvas_type_conversions.h"
 #include "snow_canvas_watermark_renderer.h"
+
+#include <cmath>
+
+#include <QGuiApplication>
 
 #include <condition_variable>
 #include <deque>
@@ -20,12 +26,32 @@
 namespace snow_canvas_runtime {
 namespace {
 
+std::uint8_t measureRestoredText(const SnowSceneDisplayItem* item,
+                                 SnowTextLayoutSize* measured) noexcept {
+    try {
+        const auto layout = snow_canvas_text_layout::measureWrappedTextLayout(
+            snow_canvas_text::textFromSceneItem(*item), QFont(), *item, item->width);
+        *measured = {layout.layout.width(), layout.layout.height(), layout.content.width(),
+                     layout.content.height()};
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+SnowTextLayoutMeasurer restoredTextMeasurer() {
+    return qobject_cast<QGuiApplication*>(QCoreApplication::instance()) != nullptr
+               ? &measureRestoredText
+               : nullptr;
+}
+
 void clearDrawingCachesForCurrentThread() {
     // Export sessions have no canvas clients, and their threads outlive the document.
     snow_canvas_fill_render::resetHatchTextureCacheForCurrentThread();
     snow_canvas_renderer::resetWatermarkRenderCacheForCurrentThread();
     snow_canvas_text_render::clearRenderCacheForCurrentThread();
     snow_canvas_pressure_mask::clearCacheForCurrentThread();
+    snow_clear_speech_bubble_geometry_cache_for_current_thread();
 }
 
 QByteArray serializedRuntimeBytes(SnowRuntime runtime,
@@ -48,6 +74,17 @@ QByteArray serializedRuntimeBytes(SnowRuntime runtime,
     return QByteArray(reinterpret_cast<const char*>(data), static_cast<int>(size));
 }
 
+SnowSymbolType defaultSymbolType(const SnowCanvasRuntimeConfig& config) {
+    return config.styleDefaults
+               ? static_cast<SnowSymbolType>(config.styleDefaults->bracket.symbolType)
+               : SNOW_SYMBOL_BRACKET;
+}
+
+double defaultSymbolWidth(const SnowCanvasRuntimeConfig& config) {
+    return config.styleDefaults ? config.styleDefaults->bracket.symbolWidth
+                                : SnowCanvasBracketStyle{}.symbolWidth;
+}
+
 bool toEngineRuntimeConfig(const SnowCanvasRuntimeConfig& config, SnowStyleDefaults& styleDefaults,
                            SnowRuntimeConfig& engineConfig) {
     engineConfig = SnowRuntimeConfig{};
@@ -67,6 +104,16 @@ std::uint64_t drawingToolMask(const QSet<SnowCanvasTool>& tools) {
         mask |= std::uint64_t{1} << static_cast<unsigned>(snow_canvas_types::toEngineTool(tool));
     }
     return mask;
+}
+
+bool applyInitialBoundStyles(SnowRuntime runtime, const SnowCanvasRuntimeConfig& config) {
+    if (!config.styleDefaults || !config.styleDefaults->bound)
+        return true;
+    SnowTextAndArrowCreationStyles styles{};
+    ScopedChangedViewportList changes;
+    return snow_canvas_types::toEngineTextAndArrowCreationStyles(*config.styleDefaults, styles) &&
+           snow_runtime_set_text_and_arrow_creation_styles_ex(runtime, &styles,
+                                                              changes.outParam()) == SNOW_OK;
 }
 
 void applyDrawingPolicy(SnowRuntime runtime, const SnowCanvasRuntimeConfig& config) {
@@ -95,7 +142,10 @@ ScopedRuntimeHandle createRuntime(const SnowCanvasRuntimeConfig& config) {
     SnowStyleDefaults styleDefaults{};
     SnowRuntimeConfig engineConfig{};
     if (!toEngineRuntimeConfig(config, styleDefaults, engineConfig) ||
-        snow_runtime_create_with_config(&engineConfig, runtime.outParam()) != SNOW_OK) {
+        snow_runtime_create_with_config_v3(&engineConfig, defaultSymbolType(config),
+                                           defaultSymbolWidth(config),
+                                           runtime.outParam()) != SNOW_OK ||
+        !applyInitialBoundStyles(runtime.get(), config)) {
         runtime.reset();
     }
     if (runtime.get() != nullptr) {
@@ -112,8 +162,9 @@ ScopedRuntimeHandle cloneRuntimeFrom(SnowRuntime source, const SnowCanvasRuntime
     SnowStyleDefaults styleDefaults{};
     SnowRuntimeConfig engineConfig{};
     if (!toEngineRuntimeConfig(config, styleDefaults, engineConfig) ||
-        snow_runtime_clone_document_session_with_config(source, &engineConfig,
-                                                        runtime.outParam()) != SNOW_OK) {
+        snow_runtime_clone_document_session_with_config_v3(
+            source, &engineConfig, defaultSymbolType(config), defaultSymbolWidth(config),
+            runtime.outParam()) != SNOW_OK) {
         runtime.reset();
     }
     if (runtime.get() != nullptr) {
@@ -132,9 +183,10 @@ ScopedRuntimeHandle runtimeFromSerializedSession(const QByteArray& payload,
                  static_cast<long long>(payload.size()));
         return runtime;
     }
-    const auto status = snow_runtime_create_from_document_session_with_config(
+    const auto status = snow_runtime_create_from_drawing_v3(
         reinterpret_cast<const std::uint8_t*>(payload.constData()),
-        static_cast<std::size_t>(payload.size()), &engineConfig, runtime.outParam());
+        static_cast<std::size_t>(payload.size()), &engineConfig, 0, restoredTextMeasurer(),
+        defaultSymbolType(config), defaultSymbolWidth(config), runtime.outParam());
     if (status != SNOW_OK) {
         qWarning("Canvas session restoration failed: stage=deserialize status=%d bytes=%lld",
                  static_cast<int>(status), static_cast<long long>(payload.size()));
@@ -152,10 +204,11 @@ ScopedRuntimeHandle runtimeFromSerializedHistory(const QByteArray& payload,
     SnowStyleDefaults styleDefaults{};
     SnowRuntimeConfig engineConfig{};
     if (payload.isEmpty() || !toEngineRuntimeConfig(config, styleDefaults, engineConfig) ||
-        snow_runtime_create_from_document_history_with_config(
+        snow_runtime_create_from_drawing_v3(
             reinterpret_cast<const std::uint8_t*>(payload.constData()),
-            static_cast<std::size_t>(payload.size()), &engineConfig,
-            runtime.outParam()) != SNOW_OK) {
+            static_cast<std::size_t>(payload.size()), &engineConfig, 1, restoredTextMeasurer(),
+            defaultSymbolType(config), defaultSymbolWidth(config), runtime.outParam()) != SNOW_OK ||
+        !applyInitialBoundStyles(runtime.get(), config)) {
         runtime.reset();
     }
     if (runtime.get() != nullptr) {
@@ -348,23 +401,7 @@ bool RuntimeSession::restoreDocumentSession(const QByteArray& payload) {
 }
 
 QByteArray RuntimeSession::serializeDocumentHistory() const {
-    if (m_runtime.get() == nullptr) {
-        return {};
-    }
-    std::size_t size = 0;
-    if (snow_runtime_serialize_document_history(m_runtime.get(), nullptr, 0, &size) != SNOW_OK ||
-        size == 0 || size > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-        return {};
-    }
-    QByteArray payload(static_cast<int>(size), Qt::Uninitialized);
-    std::size_t written = 0;
-    if (snow_runtime_serialize_document_history(m_runtime.get(),
-                                                reinterpret_cast<std::uint8_t*>(payload.data()),
-                                                size, &written) != SNOW_OK ||
-        written != size) {
-        return {};
-    }
-    return payload;
+    return serializedRuntimeBytes(m_runtime.get(), &snow_runtime_serialize_document_history_bytes);
 }
 
 bool RuntimeSession::restoreDocumentHistory(const QByteArray& payload) {
@@ -376,9 +413,10 @@ bool RuntimeSession::restoreDocumentHistoryPreservingEditorStyles(const QByteArr
         return false;
     }
     ScopedChangedViewportList changedViewports;
-    if (snow_runtime_restore_document_history_preserving_editor_styles(
+    if (snow_runtime_replace_history_with_text_layouts(
             m_runtime.get(), reinterpret_cast<const std::uint8_t*>(payload.constData()),
-            static_cast<std::size_t>(payload.size()), changedViewports.outParam()) != SNOW_OK) {
+            static_cast<std::size_t>(payload.size()), restoredTextMeasurer(),
+            changedViewports.outParam()) != SNOW_OK) {
         return false;
     }
     m_checkpointRevision.reset();
@@ -418,10 +456,29 @@ bool RuntimeSession::clearDocumentPreservingViewports() {
     return true;
 }
 
+bool RuntimeSession::prepareForImageExport() {
+    const auto engine = retainHandle();
+    const std::weak_ptr<const int> lifetime = m_lifetime;
+    return engine && m_clients.prepareForImageExport() && !lifetime.expired() &&
+           engine == m_runtime;
+}
+
 void RuntimeSession::clearRenderState() {
     m_smartErase.clearCache();
     m_clients.clearRenderState();
     clearDrawingCachesForCurrentThread();
+}
+
+bool RuntimeSession::setTextAndArrowCreationStyles(const SnowCanvasStyleDefaults& defaults) {
+    SnowTextAndArrowCreationStyles styles{};
+    ScopedChangedViewportList changes;
+    if (!m_runtime || !snow_canvas_types::toEngineTextAndArrowCreationStyles(defaults, styles) ||
+        snow_runtime_set_text_and_arrow_creation_styles_ex(m_runtime.get(), &styles,
+                                                           changes.outParam()) != SNOW_OK)
+        return false;
+    m_creationPreferences = styles;
+    syncChangedViewports(changes.get());
+    return true;
 }
 
 bool RuntimeSession::setSharedCreationColor(const std::optional<QColor>& color) {
@@ -547,12 +604,45 @@ void RuntimeSession::syncChangedViewportIds(const std::vector<std::uint64_t>& ch
     m_clients.syncChangedViewports(std::move(publishedViewportIds));
 }
 
-bool RuntimeSession::replaceRuntime(ScopedRuntimeHandle replacement) {
+bool RuntimeSession::reorientDocument(const QTransform& transform,
+                                      const std::function<bool()>& commitGeometry) {
+    if (!transform.isAffine() || !std::isfinite(transform.dx()) || !std::isfinite(transform.dy()))
+        return false;
+    const bool mirror = transform.determinant() < 0;
+    const int x = qRound(mirror ? -transform.m11() : transform.m11());
+    const int y = qRound(mirror ? -transform.m12() : transform.m12());
+    const uint8_t turns = x == 1 ? 0 : y == 1 ? 1 : x == -1 ? 2 : 3;
+    const QTransform axes =
+        QTransform::fromScale(mirror ? -1 : 1, 1) * QTransform().rotate(90 * turns);
+    const QTransform linear(transform.m11(), transform.m12(), transform.m21(), transform.m22(), 0,
+                            0);
+    if (!qFuzzyCompare(linear, axes))
+        return false;
+    ScopedRuntimeHandle replacement;
+    if (snow_runtime_reoriented_document_session(handle(), turns, mirror, transform.dx(),
+                                                 transform.dy(), replacement.outParam()) != SNOW_OK)
+        return false;
+    applyDrawingPolicy(replacement.get(), m_config);
+    return replaceRuntime(std::move(replacement), commitGeometry);
+}
+
+bool RuntimeSession::replaceRuntime(ScopedRuntimeHandle replacement,
+                                    const std::function<bool()>& commitGeometry) {
     if (replacement.get() == nullptr) {
         return false;
     }
 
     const std::weak_ptr<const int> lifetime = m_lifetime;
+    if (m_creationPreferences) {
+        ScopedChangedViewportList changes;
+        if (snow_runtime_set_text_and_arrow_creation_styles_ex(
+                replacement.get(), &*m_creationPreferences, changes.outParam()) != SNOW_OK)
+            return false;
+    }
+    const auto previousGeneration = m_replacementGeneration;
+    if (commitGeometry &&
+        (!commitGeometry() || lifetime.expired() || previousGeneration != m_replacementGeneration))
+        return false;
     const auto replacementGeneration = ++m_replacementGeneration;
     const auto isCurrent = [this, lifetime, replacementGeneration] {
         return !lifetime.expired() && m_replacementGeneration == replacementGeneration;
