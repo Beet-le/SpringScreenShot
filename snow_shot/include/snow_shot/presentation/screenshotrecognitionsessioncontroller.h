@@ -7,8 +7,10 @@
 #include "snow_shot/translation/translationservice.h"
 #endif
 #include "snow_shot/presentation/screenshotocrrecognitionservice.h"
+#include "snow_shot/presentation/screenshotclipboardservice.h"
 #include "snow_shot/presentation/screenshotqrrecognitionservice.h"
 #include "snow_shot/presentation/screenshotrecognitionresults.h"
+#include "snow_shot/presentation/screenshotrecognitionimage.h"
 #include "snow_shot/presentation/screenshotrecognitionmodel.h"
 #include "snow_shot/presentation/screenshotrecognitionfileexport.h"
 
@@ -113,6 +115,7 @@ struct ScreenshotRecognitionSessionActions {
     std::function<bool()> shouldRenderTextBackground{};
     // Hosts with a separate display presentation propagate prepared colors to it.
     std::function<void(const ScreenshotOcrPresentation&)> applyOcrColors{};
+    Qt::WindowModality translationSettingsModality = Qt::WindowModal;
 };
 
 class ScreenshotRecognitionSessionController final : public QObject {
@@ -152,12 +155,16 @@ class ScreenshotRecognitionSessionController final : public QObject {
     void seedRecognitionResults(ScreenshotRecognitionResults results);
     // A lightweight view of the current target's original OCR, without serializing other modes.
     [[nodiscard]] std::optional<ScreenshotOcrRecognitionResult> cachedTextRecognitionResult() const;
+    [[nodiscard]] QString cachedCompletedTranslationText() const;
     [[nodiscard]] ScreenshotRecognitionResults cachedRecognitionResults() const;
     [[nodiscard]] ScreenshotRecognitionResults recognitionResultsSnapshot() const;
     [[nodiscard]] bool hasTarget() const;
     void prefetchText();
+    // Copies the current target's original text independently of its displayed view or draft.
+    bool copySourceTextToClipboard(ScreenshotClipboardService::PublicationId publication = 0,
+                                   std::function<void(bool published)> finished = {});
     void renderTextBackground();
-    void activate(Mode mode);
+    void activate(Mode mode, ScreenshotClipboardService::PublicationId copySourceOnReady = 0);
     void setRecognitionModel(const QString& selection);
     void retryRecognition();
     [[nodiscard]] QString recognitionModelSelection(Mode mode) const;
@@ -202,6 +209,11 @@ class ScreenshotRecognitionSessionController final : public QObject {
     [[nodiscard]] bool originalImageTranslationActive() const;
     // Image-based OCR presentation is visible and eligible for recognition-image export.
     [[nodiscard]] bool originalImageVisible() const;
+    // Freeze the attached on-image view and its currently displayed background for image output.
+    [[nodiscard]] std::optional<ScreenshotRecognitionImageSnapshot>
+    imageExportSnapshot(QImage image, const QRectF& canvasRect, QImage filteredImage,
+                        const QRectF& filteredCanvasRect,
+                        const ScreenshotResultStyle& style = {}) const;
     void setShowOriginalImage(bool show);
     [[nodiscard]] bool showOriginalImage() const {
         return m_showOriginalImage;
@@ -235,6 +247,8 @@ class ScreenshotRecognitionSessionController final : public QObject {
   signals:
     void textEditingChanged(bool editing);
     void textResultChanged(bool available);
+    void translationCompleted();
+    void translationTypographyChanged();
     void textDraftChanged(const QString& text);
     void recognitionResultsChanged();
     void workflowStateChanged() const;
@@ -255,6 +269,9 @@ class ScreenshotRecognitionSessionController final : public QObject {
     prepareParagraphs(const QString& key,
                       std::function<void(std::shared_ptr<ScreenshotOcrPresentation>)> completion);
     void cancelParagraphPreparations();
+    void copyPendingSourceText();
+    ScreenshotClipboardService::PublicationId m_pendingSourceCopy = 0;
+    ScreenshotClipboardCommitHandle m_sourceCopyCommit;
     [[nodiscard]] bool canPublishUi() const;
     // Asset downloads can surface before recognition acquires a view. Only the current
     // host may publish those prompts, including their eventual cleanup.
@@ -320,6 +337,7 @@ class ScreenshotRecognitionSessionController final : public QObject {
             TranslationStatus status = TranslationStatus::Absent;
             bool failureReported = false;
             bool captured = false;
+            bool complete = false;
             QSet<int> streamingLines;
         };
 #endif
@@ -430,6 +448,7 @@ class ScreenshotRecognitionSessionController final : public QObject {
     void reportOverlayTranslationFailure();
     void failTranslationPreparation(const QString& message);
 #if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+    bool eventFilter(QObject* watched, QEvent* event) override;
     bool finishOverlayTranslationLines(snow_shot::translation::TranslationJob* job);
     bool publishOverlayUpdates(const QString& key, ScreenshotOcrPresentation& presentation,
                                const QVector<ScreenshotOcrTextUpdate>& updates);

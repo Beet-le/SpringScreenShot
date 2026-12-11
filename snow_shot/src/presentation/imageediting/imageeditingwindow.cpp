@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "snow_shot/presentation/imageeditingwindow.h"
+#include "snow_shot/presentation/components/windowconfirmation.h"
+#include "snow_shot/shortcuts/annotationoptionshortcut.h"
 #include "snow_shot/presentation/screenshotpinnedrenderpreparation.h"
 #include "snow_shot/presentation/canvasdrawingpreferences.h"
 #include "imageeditingexportcontroller.h"
@@ -21,6 +23,7 @@
 #include <QtMath>
 #include <QMouseEvent>
 #include "snow_shot/presentation/screenshotcanvasoperations.h"
+#include "snow_shot/presentation/screenshotcanvastoolstyles.h"
 #include "snow_shot/presentation/screenshotcanvastools.h"
 #include "snow_shot/presentation/screenshotstylebinding.h"
 #include "snow_shot/presentation/screenshotfloatingtoolpalettewindow.h"
@@ -156,6 +159,7 @@ ScreenshotToolPalette::Options editorOptions() {
     auto options = screenshotDrawingToolbarOptions();
     options.moveToolPresentation = ScreenshotToolPalette::MoveToolPresentation::Pan;
     options.showCropTools = true;
+    options.showAirDropButton = true;
     options.actions = ScreenshotToolPalette::CopyAction | ScreenshotToolPalette::PinAction;
     options.copyButtonWithNeutralIcon = false;
     options.separatorBeforeConfirm = false;
@@ -230,7 +234,7 @@ struct ImageEditingWindow::Impl {
           shortcuts(&q), autoFilter(new ScreenshotAutoFilterController(
                              [this] { return document.bounds(); },
                              [this](auto done) { done(document.image()); }, &q)),
-          exporter(services.printing, &q, services.pin) {
+          exporter(services.printing, &q, services.pin, services.airDrop) {
         surface->setObjectName(QStringLiteral("imageEditingPreview"));
         surface->installEventFilter(&q);
         canvas->installEventFilter(&q);
@@ -239,15 +243,8 @@ struct ImageEditingWindow::Impl {
         stack->addWidget(canvas);
         emptyState = new components::ImageDropSurface(false, surface);
         emptyState->setObjectName(QStringLiteral("imageEditingEmptyState"));
-        addImages = new AdButton(emptyState);
+        addImages = emptyState->addImageButton();
         addImages->setObjectName(QStringLiteral("imageEditingAddImages"));
-        addImages->setIconRef(adqt::icons::antd::outlined::Plus());
-        addImages->setButtonStyle(AdButton::ButtonStyle::Solid);
-        addImages->setAccentRole(AdButton::AccentRole::Primary);
-        addImages->setFocusPolicy(Qt::StrongFocus);
-        auto* emptyLayout = static_cast<QVBoxLayout*>(emptyState->layout());
-        emptyLayout->insertSpacing(emptyLayout->count() - 1, 8);
-        emptyLayout->insertWidget(emptyLayout->count() - 1, addImages, 0, Qt::AlignHCenter);
         stack->addWidget(emptyState);
         stack->setCurrentWidget(emptyState);
         dropHint = new components::ImageDropSurface(true, surface);
@@ -309,7 +306,7 @@ struct ImageEditingWindow::Impl {
                          [this] { drawing(ImageEditingCanvas::Mode::CropRows); });
         QObject::connect(palette, &ScreenshotToolPalette::cropColumnsRequested, &q,
                          [this] { drawing(ImageEditingCanvas::Mode::CropColumns); });
-        QObject::connect(fit, &AdButton::clicked, canvas, &ImageEditingCanvas::fit);
+        QObject::connect(fit, &AdButton::clicked, canvas, [this] { canvas->fit(true); });
         QObject::connect(actual, &AdButton::clicked, canvas, &ImageEditingCanvas::actualSize);
         QObject::connect(palette, &ScreenshotToolPalette::moveRequested, &q,
                          [this] { drawing(ImageEditingCanvas::Mode::Pan); });
@@ -437,6 +434,10 @@ struct ImageEditingWindow::Impl {
                          [this] { exportContent(ExportOperation::Print); });
         QObject::connect(palette, &ScreenshotToolPalette::cloudUploadRequested, &q,
                          [this] { exportContent(ExportOperation::Upload); });
+#ifdef Q_OS_MACOS
+        QObject::connect(palette, &ScreenshotToolPalette::airDropRequested, &q,
+                         [this] { exportContent(ExportOperation::AirDrop); });
+#endif
         WindowShortcutManager::Binding paste;
         paste.id = QStringLiteral("imageEditingPaste");
         for (const auto& sequence : QKeySequence::keyBindings(QKeySequence::Paste)) {
@@ -520,11 +521,11 @@ struct ImageEditingWindow::Impl {
                 if (!drawing &&
                     !QStringList{
                         QStringLiteral("table_recognition"), QStringLiteral("qr_code_recognition"),
-                        QStringLiteral("text_recognition"), QStringLiteral("text_translation"),
-                        QStringLiteral("copy_to_clipboard"), QStringLiteral("save_as_file"),
-                        QStringLiteral("quick_save"), QStringLiteral("print"),
-                        QStringLiteral("upload_to_cloud"), QStringLiteral("move_tool"),
-                        QStringLiteral("pin_to_screen")}
+                        QStringLiteral("text_recognition"), QStringLiteral("text_recognition_copy"),
+                        QStringLiteral("text_translation"), QStringLiteral("copy_to_clipboard"),
+                        QStringLiteral("save_as_file"), QStringLiteral("quick_save"),
+                        QStringLiteral("print"), QStringLiteral("upload_to_cloud"),
+                        QStringLiteral("move_tool"), QStringLiteral("pin_to_screen")}
                          .contains(it.key()))
                     continue;
                 WindowShortcutManager::Binding binding;
@@ -535,13 +536,27 @@ struct ImageEditingWindow::Impl {
                 binding.priority =
                     drawing ? WindowShortcutManager::StandardPriority::DrawingShortcut
                             : WindowShortcutManager::StandardPriority::ScreenshotShortcut;
-                binding.canActivate = [this](const auto& context) {
-                    return !document.image().isNull() && !loading && !cropBusy && !closing &&
-                           !(colorSampling && colorSampling->active()) &&
-                           !WindowShortcutManager::focusAcceptsTextInput(context.focusWidget) &&
-                           !canvas->hasActiveTextEditing();
+                binding.canActivate = [this, id = it.key()](const auto& context) {
+                    if (document.image().isNull() || loading || cropBusy || closing ||
+                        (colorSampling && colorSampling->active()) ||
+                        WindowShortcutManager::focusAcceptsTextInput(context.focusWidget) ||
+                        canvas->hasActiveTextEditing())
+                        return false;
+                    if (id == QStringLiteral("text_recognition_copy"))
+                        return palette->canActivateScreenshotShortcut(
+                            QStringLiteral("text_recognition"));
+                    if (id != snow_shot::shortcuts::kCycleAnnotationToolOptions)
+                        return true;
+                    return !WindowShortcutManager::inputTargetsPopup(context) &&
+                           palette->canActivateDrawingShortcut(id);
                 };
                 binding.activate = [this, id = it.key(), drawing](const auto&) {
+                    if (id == QStringLiteral("text_recognition_copy")) {
+                        activate(Session::Mode::Text, false,
+                                 ScreenshotClipboardService::reservePublication(
+                                     QApplication::clipboard()));
+                        return true;
+                    }
                     return drawing ? palette->activateDrawingShortcut(id)
                                    : palette->activateScreenshotShortcut(id);
                 };
@@ -805,7 +820,9 @@ struct ImageEditingWindow::Impl {
                             : document.baseState() == 0 ? initialRecognition
                                                         : ScreenshotRecognitionResults{};
         const bool sized = screenshotOcrImageWithinPixelLimit(document.image().size());
-        palette->setOcrEnabled((sized && providers.recognition) || cached.text.has_value());
+        const auto textSession = sessions.value(document.baseState()).controller;
+        palette->setOcrEnabled((sized && providers.recognition) || cached.text.has_value() ||
+                               (textSession && textSession->hasTextResult()));
         palette->setTableEnabled((sized && providers.tableRecognition) ||
                                  !cached.tableEntries.isEmpty() || cached.table.has_value());
         palette->setQrEnabled((sized && providers.qrRecognition) || cached.qr.has_value());
@@ -919,7 +936,8 @@ struct ImageEditingWindow::Impl {
         syncPalette();
     }
     void bindRecognition();
-    void activate(Session::Mode mode, bool translate = false);
+    void activate(Session::Mode mode, bool translate = false,
+                  ScreenshotClipboardService::PublicationId copySourceOnReady = 0);
     Session* ensureSession();
     void pruneRecognitionSessions(bool replaceDocument = false) {
         for (auto it = sessions.begin(); it != sessions.end();) {
@@ -1221,7 +1239,9 @@ Session* ImageEditingWindow::Impl::ensureSession() {
     });
     return session;
 }
-void ImageEditingWindow::Impl::activate(Session::Mode mode, bool translate) {
+void ImageEditingWindow::Impl::activate(
+    Session::Mode mode, bool translate,
+    ScreenshotClipboardService::PublicationId copySourceOnReady) {
     if (loading || cropBusy || document.image().isNull())
         return;
     const QPointer<ImageEditingWindow> lifetime(&q);
@@ -1239,7 +1259,7 @@ void ImageEditingWindow::Impl::activate(Session::Mode mode, bool translate) {
     current->setShowOriginalImage(false);
     if (!lifetime || !current || current != session)
         return;
-    current->activate(mode);
+    current->activate(mode, copySourceOnReady);
     if (!lifetime || !current || current != session)
         return;
     syncAvailability();
@@ -1354,113 +1374,177 @@ void ImageEditingWindow::Impl::bindRecognition() {
 }
 
 bool ImageEditingWindow::Impl::exportContent(ExportOperation operation) {
-    if (loading || cropBusy || exporter.busy() || closing || document.image().isNull())
+    if (loading || cropBusy || !exporter.canStart(operation) || closing ||
+        document.image().isNull())
         return false;
-    if (!q.preparePendingEdits())
+
+    const QPointer<ImageEditingWindow> lifetime(&q);
+    const bool copying = operation == ExportOperation::Copy;
+    ImageEditingExportController::CopyOptions copyOptions;
+    if (copying) {
+        copyOptions.publication =
+            ScreenshotClipboardService::reservePublication(QApplication::clipboard());
+        copyOptions.requestedAt = QDateTime::currentDateTime();
+        if (storage::ScreenshotSettings().copyImageFileToClipboard())
+            copyOptions.file = ScreenshotCloudUploadService::currentOptions();
+        exporter.cancelCopy();
+        if (!lifetime || closing)
+            return false;
+    }
+    if (!q.preparePendingEdits() ||
+        (copying && !ScreenshotClipboardService::publicationCurrent(copyOptions.publication)))
         return false;
+
     const QPointer<Session> recognition =
         operation != ExportOperation::Pin && session && session->active() ? session : nullptr;
-    QByteArray checkpoint =
-        recognition ? recognitionCheckpoint(recognition) : document.checkpoint();
     const QString contentKey = recognition ? recognition->activeContentKey() : QString{};
     const auto state = document.baseState();
-    const bool recognitionExport = bool(recognition);
-    const auto finish = [this, recognition, contentKey, state, recognitionExport](
-                            const QByteArray& savedCheckpoint, bool success, QString error) {
-        if (closing)
+    const auto finish = [this, lifetime, operation, recognition, contentKey,
+                         state](const QByteArray& checkpoint, bool recognitionContent, bool success,
+                                QString error) {
+        if (!lifetime || closing)
             return;
-        palette->setCloudUploadBusy(false);
-        if (success) {
-            if (recognitionExport) {
+        if (operation == ExportOperation::Upload)
+            palette->setCloudUploadBusy(false);
+        if (success && !checkpoint.isEmpty()) {
+            if (recognitionContent) {
                 const auto entry = sessions.find(state);
-                if (!savedCheckpoint.isEmpty() && recognition && entry != sessions.end() &&
-                    entry->controller == recognition)
-                    entry->saved.insert(contentKey, savedCheckpoint);
-            } else
-                document.markExported(savedCheckpoint);
-            showNotice(Notice::Exported);
-        } else if (!error.isEmpty())
-            message(std::move(error));
-        else if (notice == Notice::Exporting)
-            message({});
-        emit q.exportFinished(success);
+                if (recognition && entry != sessions.end() && entry->controller == recognition)
+                    entry->saved.insert(contentKey, checkpoint);
+            } else {
+                document.markExported(checkpoint);
+            }
+        }
+        if (!lifetime || closing)
+            return;
+        if (!exporter.busy()) {
+            if (success)
+                showNotice(Notice::Exported);
+            else if (!error.isEmpty())
+                message(std::move(error));
+            else if (notice == Notice::Exporting)
+                message({});
+        }
+        if (lifetime && !closing)
+            emit q.exportFinished(success);
     };
-    ImageEditingExportController::Content content;
-    const bool ocrOverlay =
-        recognition && recognition->mode() == Session::Mode::Text && !recognition->editing();
-    if (recognition && recognition->originalImageTranslationActive())
-        checkpoint.clear();
-    if (recognition && operation == ExportOperation::Copy) {
+    const auto completion = [finish](QByteArray checkpoint, bool recognitionContent) {
+        return [finish, checkpoint = std::move(checkpoint), recognitionContent](bool success,
+                                                                                QString error) {
+            finish(checkpoint, recognitionContent, success, std::move(error));
+        };
+    };
+
+    if (copying) {
+        const auto publish = [this, lifetime,
+                              copyOptions](ImageEditingExportController::CopyContent content,
+                                           ImageEditingExportController::Completion done) {
+            if (!lifetime || closing ||
+                !ScreenshotClipboardService::publicationCurrent(copyOptions.publication))
+                return false;
+            if (!exporter.busy())
+                showNotice(Notice::Exporting);
+            if (!lifetime || closing ||
+                !ScreenshotClipboardService::publicationCurrent(copyOptions.publication))
+                return false;
+            exporter.startCopy(std::move(content), copyOptions, surface->window(), std::move(done));
+            return true;
+        };
+        if (!recognition) {
+            QString error;
+            auto source = document.exportSource(&error);
+            if (source.isValid())
+                return publish(std::move(source), completion(document.checkpoint(), false));
+            finish({}, false, false, error);
+            return false;
+        }
+        const auto checkpoint = recognitionCheckpoint(recognition);
 #if SNOW_SHOT_ENABLE_DOCUMENT_RECOGNITION
         if (recognition->mode() == Session::Mode::Document) {
             auto request = recognition->documentCopyRequest();
-            if (!request.document) {
-                finish({}, false,
-                       ImageEditingWindow::tr("No recognition result is available to export"));
-                return false;
-            }
-            content = std::move(request);
-        } else
-#endif
-        {
-            auto mime = recognition->recognitionClipboardMimeData();
-            if (!mime) {
-                finish({}, false,
-                       ImageEditingWindow::tr("No recognition result is available to export"));
-                return false;
-            }
-            if (ocrOverlay && (!mime->hasText() || mime->text() != recognition->textDraft()))
-                checkpoint.clear();
-            content = std::move(mime);
-        }
-    } else if (recognition &&
-               (operation == ExportOperation::Save || operation == ExportOperation::QuickSave)) {
-        if (recognition->mode() == Session::Mode::Text && recognition->hasTextResult()) {
-            content = recognition->textDraft();
-        } else {
-#if SNOW_SHOT_ENABLE_IMAGE_CONVERSION || SNOW_SHOT_ENABLE_LATEX_RECOGNITION ||                     \
-    SNOW_SHOT_ENABLE_QR_RECOGNITION || SNOW_SHOT_ENABLE_TABLE_RECOGNITION
-            if (auto snapshot = recognition->fileExportSnapshot())
-                content = std::move(*snapshot);
-            else
-#endif
-            {
-                finish({}, false,
-                       ImageEditingWindow::tr("No recognition result is available to export"));
-                return false;
-            }
-        }
-    } else if (recognition && recognitionView) {
-        QImage image;
-        if (showsRecognitionImage()) {
-            checkpoint.clear();
-            image = recognition->showOriginalImage()
-                        ? document.image()
-                        : recognitionView->printViewportSnapshot(
-                              document.image(), document.bounds(), canvas->recognitionBackground(),
-                              canvas->recognitionBackgroundRect());
-        } else {
-            image = recognitionView->printViewportSnapshot();
-        }
-        content = ScreenshotExportSource::fromImage(std::move(image));
-    } else {
-        QString error;
-        auto source = document.exportSource(&error);
-        if (!source.isValid()) {
-            finish({}, false, error);
+            if (request.document)
+                return publish(std::move(request), completion(checkpoint, true));
+            finish({}, true, false,
+                   ImageEditingWindow::tr("No recognition result is available to export"));
             return false;
         }
-        content = std::move(source);
+#endif
+        const bool ocrOverlay =
+            recognition->mode() == Session::Mode::Text && !recognition->editing();
+        const auto draft = ocrOverlay ? recognition->textDraft() : QString{};
+        if (recognition->prepareSmartClipboard(
+                nullptr, false,
+                [this, lifetime, recognition, publish, completion, checkpoint, draft](auto mime) {
+                    if (!lifetime || !recognition || recognition != session ||
+                        !recognition->ownsContentAttachment())
+                        return;
+                    const auto saved = mime->text() == draft ? checkpoint : QByteArray{};
+                    publish(std::move(mime), completion(saved, true));
+                }))
+            return true;
+        auto mime = recognition->recognitionClipboardMimeData();
+        if (!lifetime || !recognition || recognition != session)
+            return false;
+        if (!mime) {
+            finish({}, true, false,
+                   ImageEditingWindow::tr("No recognition result is available to export"));
+            return false;
+        }
+        if (mime->hasImage()) {
+            auto image = qvariant_cast<QImage>(mime->imageData());
+            return publish(ScreenshotExportSource::fromImage(std::move(image)),
+                           completion({}, true));
+        }
+        const auto saved =
+            ocrOverlay && (!mime->hasText() || mime->text() != draft) ? QByteArray{} : checkpoint;
+        return publish(std::move(mime), completion(saved, true));
     }
-    const QPointer<ImageEditingWindow> lifetime(&q);
+
+    ImageEditingExportController::Content content;
+    QByteArray checkpoint;
+    bool recognitionContent = false;
+    if (recognition &&
+        (operation == ExportOperation::Save || operation == ExportOperation::QuickSave)) {
+        auto snapshot = recognition->fileExportSnapshot();
+        if (!lifetime || !recognition || recognition != session)
+            return false;
+        if (snapshot) {
+#if SNOW_SHOT_ENABLE_TABLE_RECOGNITION
+            if (snapshot->isMissingTableResult()) {
+                finish({}, true, false, ScreenshotRecognitionFileExport::noResultMessage());
+                return false;
+            }
+#endif
+            checkpoint = recognitionCheckpoint(recognition);
+            content = std::move(*snapshot);
+            recognitionContent = true;
+        }
+    }
+    if (!recognitionContent) {
+        auto snapshot = recognition
+                            ? recognition->imageExportSnapshot(document.image(), document.bounds(),
+                                                               canvas->recognitionBackground(),
+                                                               canvas->recognitionBackgroundRect())
+                            : std::nullopt;
+        if (snapshot) {
+            content = ScreenshotExportSource::fromRecognitionImage(std::move(*snapshot));
+        } else {
+            QString error;
+            auto source = document.exportSource(&error);
+            if (!source.isValid()) {
+                finish({}, false, false, error);
+                return false;
+            }
+            checkpoint = document.checkpoint();
+            content = std::move(source);
+        }
+    }
     showNotice(Notice::Exporting);
     if (!lifetime || closing)
         return false;
     palette->setCloudUploadBusy(operation == ExportOperation::Upload);
     exporter.start(operation, std::move(content), surface->window(), floating,
-                   [finish, checkpoint](bool success, QString error) {
-                       finish(checkpoint, success, std::move(error));
-                   });
+                   completion(std::move(checkpoint), recognitionContent));
     return true;
 }
 
@@ -1795,6 +1879,10 @@ void ImageEditingWindow::present(ImageEditingSource source) {
     d.pruneRecognitionSessions(true);
     d.fileReservation.reset();
     d.initialRecognition = source.recognition;
+    // Loading can restore a session with older creation styles or reset a reused editor.
+    const auto defaults = screenshotCanvasToolStyleDefaults();
+    applyScreenshotCanvasToolStyles(*d.canvas, defaults);
+    d.palette->setCreationStyleDefaults(defaults);
     d.syncAvailability();
     d.stack->setCurrentWidget(d.canvas);
     d.canvas->fit();
@@ -1967,16 +2055,12 @@ void ImageEditingWindow::confirmDiscard(std::function<void(bool)> done) {
         done(false);
         return;
     }
-    auto* dialog = new AdModal(this);
+    auto* dialog = modal_window::createConfirmation(this, d.surface->window());
     d.confirmation = dialog;
-    dialog->setMode(AdModal::Mode::Window);
-    dialog->setOwnerWindow(d.surface->window());
-    dialog->setWindowModality(Qt::WindowModal);
-    dialog->setPreset(AdModal::Preset::Confirm);
+
     d.translateConfirmation();
-    connect(dialog, &AdModal::finished, this, [this, done = std::move(done), dialog](auto code) {
+    connect(dialog, &AdModal::finished, this, [this, done = std::move(done)](auto code) {
         m_impl->confirmation = nullptr;
-        dialog->deleteLater();
         done(code == AdModal::DialogCode::Accepted);
     });
     dialog->setOpen(true);
@@ -2214,6 +2298,16 @@ void ImageEditingWindowCoordinator::presentSelectedFiles(
 void ImageEditingWindowCoordinator::presentHistory(const storage::CaptureHistoryRecord& record) {
     if (auto* window = createWindow())
         window->presentHistory(record);
+}
+bool ImageEditingWindowCoordinator::presentDocument(ImageEditingSource source,
+                                                    std::function<void(bool)> completion) {
+    auto* window = createWindow();
+    if (!window)
+        return false;
+    connect(window, &ImageEditingWindow::loaded, window, std::move(completion),
+            Qt::SingleShotConnection);
+    window->present(std::move(source));
+    return true;
 }
 void ImageEditingWindowCoordinator::presentSource(ScreenshotExportSource source) {
     if (auto* window = createWindow())

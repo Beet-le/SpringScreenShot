@@ -56,6 +56,9 @@ class SnowCanvasWidget : public QWidget {
     using StrokeCommittedHandler = std::function<void(SnowCanvasTool)>;
     void setStrokeCommittedHandler(StrokeCommittedHandler handler);
 
+    // Called after canvas tools decline a mouse event, before QWidget propagates it.
+    void setUnhandledMouseHandler(std::function<bool(QMouseEvent*)> handler);
+
     SnowCanvasTool canvasTool() const;
     bool setCanvasTool(SnowCanvasTool tool);
 

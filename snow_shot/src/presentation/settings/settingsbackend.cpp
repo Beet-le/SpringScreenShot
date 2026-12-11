@@ -1,5 +1,4 @@
 #include "snow_shot/app/distribution.h"
-#include "snow_shot/shortcuts/screenshotshortcutcontext.h"
 #include "snow_shot/presentation/globalmousemanager.h"
 #include "snow_shot/presentation/settings/settingsbackend.h"
 #include "snow_shot/app/edition.h"
@@ -86,11 +85,16 @@ void observeCompletion(QObject* context, std::shared_future<Result> future, Comp
 }
 
 std::shared_future<storage::StorageResult>
-importCompletion(QObject* context, bool accepted,
+importCompletion(QObject* context, storage::StorageResult initialResult,
                  std::shared_future<platform::macos::LoginItemResult> login,
                  std::shared_future<storage::StorageResult> history) {
-    if (!login.valid() && !history.valid())
-        return {};
+    if (!login.valid() && !history.valid()) {
+        if (initialResult.error.isEmpty())
+            return {};
+        std::promise<storage::StorageResult> completion;
+        completion.set_value(std::move(initialResult));
+        return completion.get_future().share();
+    }
     struct State {
         std::promise<storage::StorageResult> promise;
         int remaining = 0;
@@ -99,7 +103,7 @@ importCompletion(QObject* context, bool accepted,
         void complete(const storage::StorageResult& part) {
             if (finished)
                 return;
-            if (!part.success)
+            if (!part.success && result.error.isEmpty())
                 result = part;
             if (--remaining == 0) {
                 finished = true;
@@ -109,8 +113,7 @@ importCompletion(QObject* context, bool accepted,
     };
     auto state = std::make_shared<State>();
     state->remaining = int(login.valid()) + int(history.valid());
-    if (!accepted)
-        state->result = storage::StorageResult::failure({});
+    state->result = std::move(initialResult);
     const auto future = state->promise.get_future().share();
     const auto lifetime = QObject::connect(context, &QObject::destroyed, [state] {
         if (!state->finished) {
@@ -171,13 +174,6 @@ styles::ThemeMode themeModeForValue(const QVariant& value) {
     return styles::ThemeMode::FollowSystem;
 }
 
-shortcuts::ShortcutBindingList shortcutListDefault(const QString& key) {
-    const bool allowModifierOnlyShift = storage::ConfigurationSchema::allowsModifierOnlyShift(key);
-    return shortcuts::shortcutBindingsFromJson(
-        storage::ConfigurationSchema::defaultValue(key), allowModifierOnlyShift, 2, nullptr,
-        nullptr, key == QStringLiteral("screenshot_shortcuts/toggle_guides"));
-}
-
 QMap<QString, QJsonValue> sectionDefaults(SettingsSectionReset reset) {
     QMap<QString, QJsonValue> defaults;
     const auto& registry = builtInSettingsRegistry();
@@ -195,7 +191,8 @@ bool resetAvailableConfigurationValues(QMap<QString, QJsonValue> values) {
         else
             ++it;
     }
-    return storage::ApplicationStorage::instance().configuration().setValues(values);
+    return storage::ApplicationStorage::instance().configuration().setValues(
+        values, storage::ConfigurationWriteOrigin::Reset);
 }
 
 QString localShortcutKey(SettingsLocalShortcutScope scope, const QString& shortcutId) {
@@ -212,6 +209,8 @@ QString localShortcutKey(SettingsLocalShortcutScope scope, const QString& shortc
 
 QString globalMouseKey(SettingsGlobalMouseAction action) {
     switch (action) {
+    case SettingsGlobalMouseAction::Screenshot:
+        return QStringLiteral("global_mouse/screenshot");
     case SettingsGlobalMouseAction::ScreenshotCopy:
         return QStringLiteral("global_mouse/screenshot_copy");
     case SettingsGlobalMouseAction::ScreenshotPinToScreen:
@@ -278,9 +277,6 @@ storage::CaptureHistoryPolicy defaultHistoryPolicy() {
     policy.keepPermanently = storage::ConfigurationSchema::defaultValue(
                                  QStringLiteral("capture_history/keep_permanently"))
                                  .toBool();
-    policy.enabled =
-        storage::ConfigurationSchema::defaultValue(QStringLiteral("capture_history/enabled"))
-            .toBool();
     policy.retentionDays =
         storage::ConfigurationSchema::defaultValue(QStringLiteral("capture_history/retention_days"))
             .toInt();
@@ -293,14 +289,14 @@ storage::CaptureHistoryPolicy defaultHistoryPolicy() {
     return policy;
 }
 
-platform::windows::AdministratorResult
-applyNativeStartupSettings(bool enabled, bool elevated,
-                           platform::macos::LoginItemService* loginItems,
-                           platform::macos::LoginItemService::Completion completion) {
+platform::windows::AdministratorResult applyNativeStartupSettings(
+    bool enabled, bool elevated, platform::macos::LoginItemService* loginItems,
+    platform::macos::LoginItemService::Completion completion, bool restartOnElevation) {
     if (app::distribution::isStoreManaged())
         elevated = false;
 #ifdef Q_OS_MACOS
     Q_UNUSED(elevated);
+    Q_UNUSED(restartOnElevation);
     const auto result = loginItems->setEnabled(enabled, std::move(completion));
     platform::windows::AdministratorResult converted;
     converted.success = result.success;
@@ -310,7 +306,8 @@ applyNativeStartupSettings(bool enabled, bool elevated,
     Q_UNUSED(loginItems);
     Q_UNUSED(completion);
     using namespace platform::windows;
-    auto& configuration = storage::ApplicationStorage::instance().configuration();
+    auto& applicationStorage = storage::ApplicationStorage::instance();
+    auto& configuration = applicationStorage.configuration();
     const bool oldEnabled = storage::SystemSettings().autoStartAtBoot();
     const bool oldElevated = storage::SystemSettings().launchAsAdministrator();
     const auto save = [&](bool start, bool admin) {
@@ -319,10 +316,16 @@ applyNativeStartupSettings(bool enabled, bool elevated,
                     {QStringLiteral("system/launch_as_administrator"), admin}}) &&
                configuration.flushNow().success;
     };
-    const auto result = changeStartupMode(!enabled   ? StartupMode::Off
-                                          : elevated ? StartupMode::ElevatedTask
-                                                     : StartupMode::Registry,
-                                          [&] { return save(enabled, enabled && elevated); });
+    std::function<bool()> flushBeforeRestart;
+    if (restartOnElevation)
+        flushBeforeRestart = [&applicationStorage] {
+            return applicationStorage.flushNow().success;
+        };
+    const auto result = changeStartupMode(
+        !enabled   ? StartupMode::Off
+        : elevated ? StartupMode::ElevatedTask
+                   : StartupMode::Registry,
+        [&] { return save(enabled, enabled && elevated); }, flushBeforeRestart);
     const auto observed = result.success ? std::optional<StartupMode>() : observedStartupMode();
     const bool restoredEnabled = observed ? *observed != StartupMode::Off : oldEnabled;
     const bool restoredElevated = observed ? *observed == StartupMode::ElevatedTask : oldElevated;
@@ -440,7 +443,8 @@ bool BuiltInSettingsBackend::eventFilter(QObject* watched, QEvent* event) {
 }
 
 platform::windows::AdministratorResult
-BuiltInSettingsBackend::applyStartupSettings(bool enabled, bool elevated, bool reportError) {
+BuiltInSettingsBackend::applyStartupSettings(bool enabled, bool elevated, bool reportError,
+                                             bool restartOnElevation) {
     if (app::distribution::isStoreManaged())
         elevated = false;
     platform::macos::LoginItemService::Completion completion;
@@ -452,7 +456,8 @@ BuiltInSettingsBackend::applyStartupSettings(bool enabled, bool elevated, bool r
         };
     return m_startupSettingsApply
                ? m_startupSettingsApply(enabled, elevated)
-               : applyNativeStartupSettings(enabled, elevated, m_loginItems, std::move(completion));
+               : applyNativeStartupSettings(enabled, elevated, m_loginItems, std::move(completion),
+                                            restartOnElevation);
 }
 
 void BuiltInSettingsBackend::connectSkinControllerIfNeeded() {
@@ -522,6 +527,9 @@ QString BuiltInSettingsBackend::selectOptionsError(SettingsSelectBinding binding
 }
 
 bool BuiltInSettingsBackend::selectEnabled(SettingsSelectBinding binding) const {
+    if (binding == SettingsSelectBinding::HistoryCompressionLevel)
+        return storage::ApplicationStorage::instance().captureHistoryPolicy().mode !=
+               storage::CaptureHistoryMode::ResultsOnly;
     if (app::distribution::isStoreManaged() && binding == SettingsSelectBinding::UpdateMode)
         return false;
 #if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
@@ -638,11 +646,6 @@ QVariant BuiltInSettingsBackend::selectValue(SettingsSelectBinding binding) cons
             .configuration()
             .value(QStringLiteral("text_recognition/model_type"))
             .toString();
-    case SettingsSelectBinding::OcrDetectorResizePolicy:
-        return storage::ApplicationStorage::instance()
-            .configuration()
-            .value(QStringLiteral("text_recognition/detector_resize_policy"))
-            .toString();
     case SettingsSelectBinding::OcrTextDetectionProcessing:
         return storage::ApplicationStorage::instance()
                            .configuration()
@@ -654,6 +657,9 @@ QVariant BuiltInSettingsBackend::selectValue(SettingsSelectBinding binding) cons
         return storage::ScreenshotSettings().apiMode();
     case SettingsSelectBinding::ScreenRecordingApiMode:
         return storage::RecordingSettings().apiMode();
+    case SettingsSelectBinding::HistoryRetentionMode:
+        return storage::captureHistoryModeId(
+            storage::ApplicationStorage::instance().captureHistoryPolicy().mode);
     case SettingsSelectBinding::SmartSelection:
         return smartSelectionModeId(storage::ApplicationStorage::instance().smartSelectionMode());
     case SettingsSelectBinding::WindowElementApi:
@@ -778,7 +784,7 @@ bool BuiltInSettingsBackend::applySelectValue(SettingsSelectBinding binding,
 #if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
     {
         if (m_translationService != nullptr) {
-            auto preferences = m_translationService->preferences();
+            translation::TranslationPreferenceChanges preferences;
             if (binding == SettingsSelectBinding::TranslationSourceLanguage)
                 preferences.sourceLanguage = value.toString();
             else if (binding == SettingsSelectBinding::TranslationPrimaryTargetLanguage)
@@ -787,7 +793,7 @@ bool BuiltInSettingsBackend::applySelectValue(SettingsSelectBinding binding,
                 preferences.secondaryTargetLanguage = value.toString();
             else
                 preferences.modelId = value.toString();
-            return m_translationService->savePreferences(preferences);
+            return m_translationService->savePreferenceChanges(preferences);
         }
         const QString key = binding == SettingsSelectBinding::TranslationSourceLanguage
                                 ? QStringLiteral("screenshot_translation/source_language")
@@ -905,9 +911,6 @@ bool BuiltInSettingsBackend::applySelectValue(SettingsSelectBinding binding,
     case SettingsSelectBinding::OcrModelType:
         return storage::ApplicationStorage::instance().configuration().setValue(
             QStringLiteral("text_recognition/model_type"), value.toString());
-    case SettingsSelectBinding::OcrDetectorResizePolicy:
-        return storage::ApplicationStorage::instance().configuration().setValue(
-            QStringLiteral("text_recognition/detector_resize_policy"), value.toString());
     case SettingsSelectBinding::OcrTextDetectionProcessing:
         return storage::ApplicationStorage::instance().configuration().setValue(
             QStringLiteral("text_recognition/text_detection_processing"), value.toString());
@@ -915,6 +918,16 @@ bool BuiltInSettingsBackend::applySelectValue(SettingsSelectBinding binding,
         return storage::ScreenshotSettings().setApiMode(value.toString());
     case SettingsSelectBinding::ScreenRecordingApiMode:
         return storage::RecordingSettings().setApiMode(value.toString());
+    case SettingsSelectBinding::HistoryRetentionMode: {
+        const auto normalized = storage::ConfigurationSchema::normalize(
+            QStringLiteral("capture_history/retention_mode"), QJsonValue::fromVariant(value));
+        if (!normalized.valid)
+            return false;
+        auto& appStorage = storage::ApplicationStorage::instance();
+        auto policy = appStorage.captureHistoryPolicy();
+        policy.mode = storage::captureHistoryModeFromId(normalized.value.toString());
+        return appStorage.requestCaptureHistoryPolicy(policy);
+    }
     case SettingsSelectBinding::SmartSelection: {
         const auto normalized = storage::ConfigurationSchema::normalize(
             QStringLiteral("screenshot_selection/smart_selection"), QJsonValue::fromVariant(value));
@@ -1009,8 +1022,6 @@ bool BuiltInSettingsBackend::switchValue(SettingsSwitchBinding binding) const {
             .configuration()
             .value(QStringLiteral("text_recognition/hardware_acceleration"))
             .toBool();
-    case SettingsSwitchBinding::HistoryEnabled:
-        return storage::ApplicationStorage::instance().captureHistoryPolicy().enabled;
     case SettingsSwitchBinding::PinnedHistoryEnabled:
         return storage::ApplicationStorage::instance().pinnedWindowPolicy().enabled;
     case SettingsSwitchBinding::HistoryKeepPermanently:
@@ -1047,10 +1058,6 @@ bool BuiltInSettingsBackend::switchValue(SettingsSwitchBinding binding) const {
         return storage::ScreenshotSettings().showCursor();
     case SettingsSwitchBinding::ScreenshotCaptureUiInScrollingScreenshot:
         return storage::ScreenshotSettings().captureUiInScrollingScreenshot();
-    case SettingsSwitchBinding::ScreenshotShutterSoundNotification:
-        return storage::ScreenshotSettings().shutterSoundNotification();
-    case SettingsSwitchBinding::ScreenshotSoundNotification:
-        return storage::ScreenshotSettings().screenshotSoundNotification();
     case SettingsSwitchBinding::ScreenshotAutoRecognizeQrCode:
 #if SNOW_SHOT_ENABLE_QR_RECOGNITION
         return storage::ScreenshotSettings().autoRecognizeQrCode();
@@ -1063,8 +1070,6 @@ bool BuiltInSettingsBackend::switchValue(SettingsSwitchBinding binding) const {
         return storage::ScreenshotSettings().restoreOriginalScreenColors();
     case SettingsSwitchBinding::ScreenshotCopyImageFileToClipboard:
         return storage::ScreenshotSettings().copyImageFileToClipboard();
-    case SettingsSwitchBinding::ScreenshotCopyAfterPinningToScreen:
-        return storage::ScreenshotSettings().copyAfterPinningToScreen();
     case SettingsSwitchBinding::ScreenshotKeepAnnotationsEditableAfterPinningToScreen:
         return storage::ScreenshotSettings().keepAnnotationsEditableAfterPinningToScreen();
     case SettingsSwitchBinding::ScreenshotShowSaveResult:
@@ -1358,12 +1363,6 @@ bool BuiltInSettingsBackend::applySwitchValue(SettingsSwitchBinding binding, boo
             emit synchronized();
         return accepted;
     }
-    if (binding == SettingsSwitchBinding::ScreenshotShutterSoundNotification) {
-        return storage::ScreenshotSettings().setShutterSoundNotification(value);
-    }
-    if (binding == SettingsSwitchBinding::ScreenshotSoundNotification) {
-        return storage::ScreenshotSettings().setScreenshotSoundNotification(value);
-    }
     if (binding == SettingsSwitchBinding::ScreenshotAutoRecognizeQrCode) {
 #if SNOW_SHOT_ENABLE_QR_RECOGNITION
         return storage::ScreenshotSettings().setAutoRecognizeQrCode(value);
@@ -1409,9 +1408,6 @@ bool BuiltInSettingsBackend::applySwitchValue(SettingsSwitchBinding binding, boo
     }
     if (binding == SettingsSwitchBinding::ScreenshotCopyImageFileToClipboard) {
         return storage::ScreenshotSettings().setCopyImageFileToClipboard(value);
-    }
-    if (binding == SettingsSwitchBinding::ScreenshotCopyAfterPinningToScreen) {
-        return storage::ScreenshotSettings().setCopyAfterPinningToScreen(value);
     }
     if (binding == SettingsSwitchBinding::ScreenshotKeepAnnotationsEditableAfterPinningToScreen) {
         return storage::ScreenshotSettings().setKeepAnnotationsEditableAfterPinningToScreen(value);
@@ -1547,13 +1543,11 @@ bool BuiltInSettingsBackend::applySwitchValue(SettingsSwitchBinding binding, boo
         if (!switchEnabled(binding))
             return false;
         emit synchronized();
-        const auto result =
-            applyStartupSettings(binding == SettingsSwitchBinding::AutoStartAtBoot
-                                     ? value
-                                     : storage::SystemSettings().autoStartAtBoot(),
-                                 binding == SettingsSwitchBinding::LaunchAsAdministrator
-                                     ? value
-                                     : storage::SystemSettings().launchAsAdministrator());
+        const bool administratorSwitch = binding == SettingsSwitchBinding::LaunchAsAdministrator;
+        const auto result = applyStartupSettings(
+            administratorSwitch ? storage::SystemSettings().autoStartAtBoot() : value,
+            administratorSwitch ? value : storage::SystemSettings().launchAsAdministrator(),
+            /*reportError=*/true, /*restartOnElevation=*/administratorSwitch && value);
         if (!result.success)
             emit operationMessage(result.error, false);
         emit synchronized();
@@ -1562,9 +1556,6 @@ bool BuiltInSettingsBackend::applySwitchValue(SettingsSwitchBinding binding, boo
 
     auto policy = storage::ApplicationStorage::instance().captureHistoryPolicy();
     switch (binding) {
-    case SettingsSwitchBinding::HistoryEnabled:
-        policy.enabled = value;
-        break;
     case SettingsSwitchBinding::PinnedHistoryEnabled: {
         auto pinnedPolicy = storage::ApplicationStorage::instance().pinnedWindowPolicy();
         pinnedPolicy.enabled = value;
@@ -1592,14 +1583,11 @@ bool BuiltInSettingsBackend::applySwitchValue(SettingsSwitchBinding binding, boo
     case SettingsSwitchBinding::ScreenshotQuickSelectionModification:
     case SettingsSwitchBinding::ScreenshotShowCursor:
     case SettingsSwitchBinding::ScreenshotCaptureUiInScrollingScreenshot:
-    case SettingsSwitchBinding::ScreenshotShutterSoundNotification:
-    case SettingsSwitchBinding::ScreenshotSoundNotification:
     case SettingsSwitchBinding::ScreenshotAutoRecognizeQrCode:
     case SettingsSwitchBinding::ScreenshotConfirmBeforeExitingViaShortcut:
     case SettingsSwitchBinding::ScreenshotRestoreOriginalScreenColors:
     case SettingsSwitchBinding::ScreenshotCopyImageFileToClipboard:
     case SettingsSwitchBinding::ScreenshotShowSaveResult:
-    case SettingsSwitchBinding::ScreenshotCopyAfterPinningToScreen:
     case SettingsSwitchBinding::ScreenshotKeepAnnotationsEditableAfterPinningToScreen:
     case SettingsSwitchBinding::SaveRecognitionResultAsImage:
     case SettingsSwitchBinding::ShowOriginalImagePreview:
@@ -1697,9 +1685,8 @@ bool BuiltInSettingsBackend::applyIntegerValue(SettingsIntegerBinding binding, i
     case SettingsIntegerBinding::TranslationLanguageDetectionConfidenceThreshold:
 #if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
         if (m_translationService != nullptr) {
-            auto preferences = m_translationService->preferences();
-            preferences.languageDetectionConfidenceThreshold = value;
-            return m_translationService->savePreferences(preferences);
+            return m_translationService->savePreferenceChanges(
+                {.languageDetectionConfidenceThreshold = value});
         }
         return storage::ApplicationStorage::instance().configuration().setValue(
             QStringLiteral("screenshot_translation/language_detection_confidence_threshold"),
@@ -1762,10 +1749,11 @@ QVariantList BuiltInSettingsBackend::multiSelectValue(SettingsMultiSelectBinding
         for (const QString& value : storage::TraySettings().menuOptions()) {
             values.push_back(value);
         }
-    } else if (binding == SettingsMultiSelectBinding::ScreenshotAutoSaveAfterExecution) {
-        for (const QString& value : storage::ScreenshotSettings().autoSaveAfterExecutionActions()) {
+    } else if (const auto trigger = exportTriggerForBinding(binding)) {
+        for (const auto& value : storage::ScreenshotSettings().selectedExportTaskIds(*trigger))
             values.push_back(value);
-        }
+    } else if (binding == SettingsMultiSelectBinding::ScreenshotShutterSoundNotification) {
+        return QVariant(storage::ScreenshotSettings().shutterSoundTargets()).toList();
     } else if (binding == SettingsMultiSelectBinding::FullscreenDisableScope) {
         for (const QString& value : storage::GlobalShortcutSettings().fullscreenDisableScope()) {
             values.push_back(value);
@@ -1790,8 +1778,10 @@ bool BuiltInSettingsBackend::applyMultiSelectValue(SettingsMultiSelectBinding bi
     if (binding == SettingsMultiSelectBinding::TrayMenuOptions) {
         return storage::TraySettings().setMenuOptions(tools);
     }
-    if (binding == SettingsMultiSelectBinding::ScreenshotAutoSaveAfterExecution) {
-        return storage::ScreenshotSettings().setAutoSaveAfterExecutionActions(tools);
+    if (const auto trigger = exportTriggerForBinding(binding))
+        return storage::ScreenshotSettings().setSelectedExportTaskIds(*trigger, tools);
+    if (binding == SettingsMultiSelectBinding::ScreenshotShutterSoundNotification) {
+        return storage::ScreenshotSettings().setShutterSoundTargets(tools);
     }
     if (binding == SettingsMultiSelectBinding::FullscreenDisableScope) {
         return storage::GlobalShortcutSettings().setFullscreenDisableScope(tools);
@@ -2189,39 +2179,25 @@ BuiltInSettingsBackend::validateLocalShortcut(SettingsLocalShortcutScope scope,
         return {shortcut.portableText, false, GlobalShortcutFailureReason::InvalidShortcut,
                 canonical};
     }
-    if (scope != SettingsLocalShortcutScope::PinToScreen &&
-        scope != SettingsLocalShortcutScope::ScreenRecording &&
-        storage::ScreenshotShortcutSettings::isReservedShortcut(canonical) &&
-        (scope == SettingsLocalShortcutScope::Screenshot
-             ? !storage::ScreenshotShortcutSettings::isReservedShortcutAllowed(shortcutId,
-                                                                               canonical)
-             : !storage::DrawingShortcutSettings::isReservedShortcutAllowed(shortcutId,
-                                                                            canonical))) {
+    const bool reserved =
+        scope == SettingsLocalShortcutScope::Screenshot
+            ? storage::ScreenshotShortcutSettings::isReservedShortcut(canonical, shortcutId) &&
+                  !storage::ScreenshotShortcutSettings::isReservedShortcutAllowed(shortcutId,
+                                                                                  canonical)
+            : scope == SettingsLocalShortcutScope::Drawing &&
+                  storage::DrawingShortcutSettings::isReservedShortcut(canonical) &&
+                  !storage::DrawingShortcutSettings::isReservedShortcutAllowed(shortcutId,
+                                                                               canonical);
+    if (reserved) {
         return {canonical.portableText, false, GlobalShortcutFailureReason::InvalidShortcut,
                 canonical};
     }
-    const auto all = scope == SettingsLocalShortcutScope::Screenshot
-                         ? storage::ScreenshotShortcutSettings().allShortcuts()
-                     : scope == SettingsLocalShortcutScope::Drawing
-                         ? storage::DrawingShortcutSettings().allShortcuts()
-                     : scope == SettingsLocalShortcutScope::ScreenRecording
-                         ? storage::ScreenRecordingShortcutSettings().allShortcuts()
-                         : storage::PinToScreenShortcutSettings().allShortcuts();
-    for (auto it = all.cbegin(); it != all.cend(); ++it) {
-        if (it.key() == shortcutId ||
-            (scope == SettingsLocalShortcutScope::Screenshot &&
-             !shortcuts::screenshotShortcutActionsMayConflict(shortcutId, it.key())) ||
-            (scope == SettingsLocalShortcutScope::PinToScreen &&
-             !storage::PinToScreenShortcutSettings::actionsMayConflict(shortcutId, it.key()))) {
-            continue;
-        }
-        for (const shortcuts::ShortcutBinding& existing : it.value()) {
-            if (shortcuts::bindingsConflict(existing, canonical,
-                                            shortcuts::ShortcutPolicy::Application)) {
-                return {canonical.portableText, false, GlobalShortcutFailureReason::AlreadyInUse,
-                        canonical};
-            }
-        }
+    const auto& configuration = storage::ApplicationStorage::instance().configuration();
+    if (!storage::localShortcutChangesValid(configuration.snapshot(),
+                                            {{key, shortcuts::shortcutBindingsToJson({canonical})}},
+                                            true)) {
+        return {canonical.portableText, false, GlobalShortcutFailureReason::AlreadyInUse,
+                canonical};
     }
     return {canonical.portableText, true, GlobalShortcutFailureReason::None, canonical};
 }
@@ -2526,8 +2502,8 @@ bool BuiltInSettingsBackend::triggerAction(SettingsActionBinding binding, const 
         read.preserveOmittedDirectories(current);
         read.preserveOmittedCredentials(current);
         std::shared_future<storage::StorageResult> completion;
-        const bool accepted =
-            importConfigurationSnapshot(read.values, read.schemaVersion, &completion);
+        const bool accepted = importConfigurationSnapshot(read.values, read.schemaVersion,
+                                                          &completion, &read.explicitlyImported);
         const auto complete = [finish, accepted](const storage::StorageResult& result) {
             if (!accepted || !result.success) {
                 finish(false,
@@ -2575,14 +2551,15 @@ bool BuiltInSettingsBackend::applyCloudUploadSettings(const CloudUploadSettings&
 }
 bool BuiltInSettingsBackend::importConfigurationSnapshot(
     const QMap<QString, QJsonValue>& values, int schemaVersion,
-    std::shared_future<storage::StorageResult>* completion) {
+    std::shared_future<storage::StorageResult>* completion,
+    const QSet<QString>* explicitlyImported) {
     if (completion)
         *completion = {};
     auto& storage = storage::ApplicationStorage::instance();
     auto& configuration = storage.configuration();
-    const auto previous = configuration.snapshot();
     const QString enabledKey = QStringLiteral("system/auto_start_at_boot");
     const QString elevatedKey = QStringLiteral("system/launch_as_administrator");
+    const QString languageKey = QStringLiteral("interface/language");
 #ifdef Q_OS_WIN
     const QString contextMenuKey = QStringLiteral("system/context_menu_mode");
 #endif
@@ -2592,6 +2569,10 @@ bool BuiltInSettingsBackend::importConfigurationSnapshot(
             storage::ConfigurationSchema::normalize(key, values.value(key, fallback));
         return normalized.valid ? normalized.value : fallback;
     };
+    const QString requestedLanguage = importedValue(languageKey).toString();
+    const bool languageAvailable =
+        LanguageManager::instance().isLanguageAvailable(requestedLanguage);
+    const auto previous = configuration.snapshot();
     const auto requestedEnabled = app::distribution::isStoreManaged() ? previous.value(enabledKey)
                                                                       : importedValue(enabledKey);
     const auto requestedElevated =
@@ -2615,39 +2596,29 @@ bool BuiltInSettingsBackend::importConfigurationSnapshot(
     staged.insert(kContextMenuShortcutKey, previous.value(kContextMenuShortcutKey));
     staged.insert(kPowerQoSKey, previous.value(kPowerQoSKey));
 #endif
-    if (!configuration.applySnapshot(staged, schemaVersion))
+    auto suppliedKeys = explicitlyImported ? *explicitlyImported
+                                           : QSet<QString>(values.keyBegin(), values.keyEnd());
+    if (!languageAvailable) {
+        staged.insert(languageKey, previous.value(languageKey));
+        suppliedKeys.remove(languageKey);
+    }
+    if (!configuration.applySnapshot(staged, schemaVersion, &suppliedKeys))
         return false;
-    bool accepted = true;
+    bool accepted = languageAvailable;
     std::shared_future<platform::macos::LoginItemResult> loginCompletion;
     std::shared_future<storage::StorageResult> historyCompletion;
+#ifndef Q_OS_MACOS
     const auto applyRuntimeValue = [&](const QString& key, const auto& apply) {
         const auto current = configuration.value(key);
         if (previous.value(key) == current)
             return;
         if (!apply(current)) {
             // A rejected runtime operation must not leave its stored field claiming success.
-            configuration.setValue(key, previous.value(key));
+            configuration.setValue(key, previous.value(key),
+                                   storage::ConfigurationWriteOrigin::Internal);
             accepted = false;
         }
     };
-    applyRuntimeValue(QStringLiteral("interface/theme_mode"), [&](const QJsonValue& value) {
-        return applySelectValue(SettingsSelectBinding::Theme, value.toVariant());
-    });
-    applyRuntimeValue(QStringLiteral("interface/app_font"), [&](const QJsonValue& value) {
-        return applySelectValue(SettingsSelectBinding::AppFont, value.toVariant());
-    });
-    applyRuntimeValue(QStringLiteral("interface/app_font_size"), [&](const QJsonValue& value) {
-        return applySliderValue(SettingsSliderBinding::AppFontSize, value.toInt());
-    });
-    applyRuntimeValue(QStringLiteral("interface/language"), [&](const QJsonValue& value) {
-        return applySelectValue(SettingsSelectBinding::Language, value.toVariant());
-    });
-    applyRuntimeValue(QStringLiteral("interface/theme_primary_color"),
-                      [&](const QJsonValue& value) {
-                          return applyColorValue(SettingsColorBinding::ThemePrimaryColor,
-                                                 storage::colorFromRgbaString(value.toString()));
-                      });
-#ifndef Q_OS_MACOS
     applyRuntimeValue(QStringLiteral("system/application_priority"), [&](const QJsonValue& value) {
         return applySelectValue(SettingsSelectBinding::ApplicationPriority, value.toVariant());
     });
@@ -2687,9 +2658,15 @@ bool BuiltInSettingsBackend::importConfigurationSnapshot(
                     historyCompletion.get().success) &&
                    accepted;
     }
-    if (completion)
-        *completion = importCompletion(this, accepted, std::move(loginCompletion),
+    if (completion) {
+        const QString error =
+            languageAvailable ? QString()
+                              : QCoreApplication::translate(
+                                    "SettingsBackend", "Language %1 is unavailable on this device")
+                                    .arg(requestedLanguage);
+        *completion = importCompletion(this, {accepted, error}, std::move(loginCompletion),
                                        std::move(historyCompletion));
+    }
     emit synchronized();
     return accepted;
 }
@@ -2714,6 +2691,15 @@ void BuiltInSettingsBackend::refreshStorageStatusIfStale() {
     storage::ApplicationStorage::instance().requestStorageUsageRefreshIfStale();
 }
 
+mouse::Bindings BuiltInSettingsBackend::mouseBindings() const {
+    return storage::ApplicationStorage::instance().configuration().mouseBindings();
+}
+bool BuiltInSettingsBackend::applyMouseOperation(mouse::Action action, mouse::Binding binding) {
+    return action != mouse::Action::Back && mouse::allowed(mouse::definition(action), binding) &&
+           storage::ApplicationStorage::instance().configuration().setValue(
+               mouse::definition(action).key(), mouse::encode(binding));
+}
+
 SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSectionReset reset) {
 #if !SNOW_SHOT_ENABLE_TEXT_TRANSLATION
     if (reset == SettingsSectionReset::Translation)
@@ -2728,11 +2714,38 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
     if (reset == SettingsSectionReset::ExtendedTranslation)
         return false;
 #endif
+    auto& resetConfiguration = storage::ApplicationStorage::instance().configuration();
+    const auto resetValues = [&resetConfiguration](const QMap<QString, QJsonValue>& values) {
+        return resetConfiguration.setValues(values, storage::ConfigurationWriteOrigin::Reset);
+    };
+    const auto resetKeys = [&resetConfiguration,
+                            &resetValues](std::initializer_list<const char*> keys) {
+        QMap<QString, QJsonValue> values;
+        for (const char* name : keys) {
+            const auto key = QString::fromLatin1(name);
+            if (storage::ConfigurationSchema::contains(key))
+                values.insert(key, resetConfiguration.defaultValue(key));
+        }
+        return resetValues(values);
+    };
     switch (reset) {
+    case SettingsSectionReset::ScreenshotMouse:
+        return resetValues(mouse::factoryValues(mouse::Category::Screenshot));
+    case SettingsSectionReset::PinnedMouse:
+        return resetValues(mouse::factoryValues(mouse::Category::Pinned));
     case SettingsSectionReset::WindowsContextMenuShortcuts:
         return applyContextMenuSettings(
             storage::ApplicationStorage::instance().configuration().value(kContextMenuModeKey),
             storage::ConfigurationSchema::defaultValue(kContextMenuShortcutKey));
+    case SettingsSectionReset::ExportTasks: {
+        auto defaults = sectionDefaults(reset);
+        for (const auto& row : storage::exportTaskRows) {
+            const auto scopedKey = storage::exportTaskScopedKey(row.trigger);
+            if (!scopedKey.isEmpty() && defaults.contains(row.key.toString()))
+                defaults.insert(scopedKey, resetConfiguration.defaultValue(scopedKey));
+        }
+        return resetValues(defaults);
+    }
     case SettingsSectionReset::ScreenshotOutput:
     case SettingsSectionReset::Translation:
     case SettingsSectionReset::Tray:
@@ -2749,8 +2762,7 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
     case SettingsSectionReset::ScreenRecordingEncoding:
     case SettingsSectionReset::PinToScreenToolbar:
     case SettingsSectionReset::ScreenshotActionToolbar:
-        return storage::ApplicationStorage::instance().configuration().setValues(
-            sectionDefaults(reset));
+        return resetValues(sectionDefaults(reset));
     case SettingsSectionReset::ScreenRecordingActionToolbar: {
         auto defaults = sectionDefaults(reset);
         for (const auto* key :
@@ -2763,14 +2775,15 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
             defaults.insert(configurationKey,
                             storage::ConfigurationSchema::defaultValue(configurationKey));
         }
-        return storage::ApplicationStorage::instance().configuration().setValues(defaults);
+        return resetValues(defaults);
     }
     case SettingsSectionReset::ScreenshotEditorShortcuts:
     case SettingsSectionReset::ScreenshotOtherShortcuts:
     case SettingsSectionReset::DrawingShortcuts:
     case SettingsSectionReset::ScreenRecordingShortcuts:
     case SettingsSectionReset::PinToScreenShortcuts:
-        return storage::setLocalShortcutValuesAtomic(sectionDefaults(reset));
+        return storage::setLocalShortcutValuesAtomic(sectionDefaults(reset),
+                                                     storage::ConfigurationWriteOrigin::Reset);
     case SettingsSectionReset::Skin: {
         QMap<QString, QJsonValue> defaults;
         for (const auto* key :
@@ -2783,135 +2796,57 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
             defaults.insert(configurationKey,
                             storage::ConfigurationSchema::defaultValue(configurationKey));
         }
-        return storage::ApplicationStorage::instance().configuration().setValues(defaults);
+        return resetValues(defaults);
     }
-    case SettingsSectionReset::ScreenshotShortcuts: {
-        bool accepted = true;
-        const auto resetShortcut = [this, &accepted](GlobalShortcutAction action,
-                                                     const QString& key) {
-            if (storage::ConfigurationSchema::contains(key))
-                accepted = applyShortcuts(action, shortcutListDefault(key)) && accepted;
-        };
-        resetShortcut(GlobalShortcutAction::Screenshot,
-                      QStringLiteral("global_shortcuts/screenshot"));
-        resetShortcut(GlobalShortcutAction::ScreenshotDelay,
-                      QStringLiteral("global_shortcuts/screenshot_delay"));
-        resetShortcut(GlobalShortcutAction::ScreenshotPinToScreen,
-                      QStringLiteral("global_shortcuts/screenshot_fixed"));
-        resetShortcut(GlobalShortcutAction::ScreenshotOcr,
-                      QStringLiteral("global_shortcuts/screenshot_ocr"));
-        resetShortcut(GlobalShortcutAction::ScreenshotOcrCopy,
-                      QStringLiteral("global_shortcuts/screenshot_ocr_copy"));
-        resetShortcut(GlobalShortcutAction::ScreenshotTranslation,
-                      QStringLiteral("global_shortcuts/screenshot_translation"));
-        resetShortcut(GlobalShortcutAction::ScreenshotScrolling,
-                      QStringLiteral("global_shortcuts/screenshot_scrolling"));
-        resetShortcut(GlobalShortcutAction::ScreenshotCopy,
-                      QStringLiteral("global_shortcuts/screenshot_copy"));
-        resetShortcut(GlobalShortcutAction::ScreenshotSave,
-                      QStringLiteral("global_shortcuts/screenshot_save"));
-        resetShortcut(GlobalShortcutAction::ScreenshotQuickSave,
-                      QStringLiteral("global_shortcuts/screenshot_quick_save"));
-        resetShortcut(GlobalShortcutAction::ScreenshotFullScreen,
-                      QStringLiteral("global_shortcuts/screenshot_full_screen"));
-        resetShortcut(GlobalShortcutAction::ScreenshotFocusedWindow,
-                      QStringLiteral("global_shortcuts/screenshot_focused_window"));
-        accepted = applyIntegerValue(SettingsIntegerBinding::ScreenshotDelaySeconds,
-                                     storage::ConfigurationSchema::defaultValue(
-                                         QStringLiteral("screenshot/delay_seconds"))
-                                         .toInt()) &&
-                   accepted;
-        return accepted;
-    }
+    case SettingsSectionReset::ScreenshotShortcuts:
+        return resetKeys(
+            {"global_shortcuts/screenshot", "global_shortcuts/screenshot_delay",
+             "global_shortcuts/screenshot_fixed", "global_shortcuts/screenshot_ocr",
+             "global_shortcuts/screenshot_ocr_copy", "global_shortcuts/screenshot_translation",
+             "global_shortcuts/screenshot_scrolling", "global_shortcuts/screenshot_copy",
+             "global_shortcuts/screenshot_save", "global_shortcuts/screenshot_quick_save",
+             "global_shortcuts/screenshot_pin_window_to_screen",
+             "global_shortcuts/screenshot_full_screen",
+             "global_shortcuts/screenshot_focused_window", "global_shortcuts/open_capture_history",
+             "screenshot/delay_seconds"});
     case SettingsSectionReset::GlobalMouse: {
         QMap<QString, QJsonValue> values;
-        for (const auto action : {SettingsGlobalMouseAction::ScreenshotCopy,
-                                  SettingsGlobalMouseAction::ScreenshotPinToScreen,
-                                  SettingsGlobalMouseAction::ScreenshotOcr,
-                                  SettingsGlobalMouseAction::ScreenshotOcrCopy,
-                                  SettingsGlobalMouseAction::ScreenshotTranslation,
-                                  SettingsGlobalMouseAction::ScreenshotSave,
-                                  SettingsGlobalMouseAction::ScreenshotQuickSave,
-                                  SettingsGlobalMouseAction::ScreenRecording}) {
+        for (const auto action :
+             {SettingsGlobalMouseAction::Screenshot, SettingsGlobalMouseAction::ScreenshotCopy,
+              SettingsGlobalMouseAction::ScreenshotPinToScreen,
+              SettingsGlobalMouseAction::ScreenshotOcr,
+              SettingsGlobalMouseAction::ScreenshotOcrCopy,
+              SettingsGlobalMouseAction::ScreenshotTranslation,
+              SettingsGlobalMouseAction::ScreenshotSave,
+              SettingsGlobalMouseAction::ScreenshotQuickSave,
+              SettingsGlobalMouseAction::ScreenRecording}) {
             const QString key = globalMouseKey(action);
             if (storage::ConfigurationSchema::contains(key))
                 values.insert(key, storage::ConfigurationSchema::defaultValue(key));
         }
-        return storage::ApplicationStorage::instance().configuration().setValues(values);
+        return resetValues(values);
     }
-    case SettingsSectionReset::OtherShortcuts: {
-        bool accepted = true;
-        const auto resetShortcut = [this, &accepted](GlobalShortcutAction action,
-                                                     const QString& key) {
-            if (storage::ConfigurationSchema::contains(key))
-                accepted = applyShortcuts(action, shortcutListDefault(key)) && accepted;
-        };
-        resetShortcut(GlobalShortcutAction::OpenCaptureHistory,
-                      QStringLiteral("global_shortcuts/open_capture_history"));
-        resetShortcut(GlobalShortcutAction::GlobalCanvas,
-                      QStringLiteral("global_shortcuts/global_canvas"));
-        resetShortcut(GlobalShortcutAction::StitchSelectedImages,
-                      QStringLiteral("global_shortcuts/stitch_selected_images"));
-        resetShortcut(GlobalShortcutAction::SplitSelectedImages,
-                      QStringLiteral("global_shortcuts/split_selected_images"));
-        resetShortcut(GlobalShortcutAction::EditSelectedImages,
-                      QStringLiteral("global_shortcuts/edit_selected_images"));
-        resetShortcut(GlobalShortcutAction::TranslateSelectedText,
-                      QStringLiteral("global_shortcuts/translate_selected_text"));
-        resetShortcut(GlobalShortcutAction::ToggleWindowUnderCursorAlwaysOnTop,
-                      QStringLiteral("global_shortcuts/toggle_window_under_cursor_always_on_top"));
-        resetShortcut(GlobalShortcutAction::ToggleGlobalShortcuts,
-                      QStringLiteral("global_shortcuts/toggle_global_hotkeys"));
-        resetShortcut(GlobalShortcutAction::ToggleGlobalMouse,
-                      QStringLiteral("global_shortcuts/toggle_global_mouse"));
-        resetShortcut(
-            GlobalShortcutAction::ToggleDisableOnFocusedFullscreenWindow,
-            QStringLiteral("global_shortcuts/toggle_disable_on_focused_fullscreen_window"));
-        return accepted;
-    }
-    case SettingsSectionReset::GlobalPinToScreenShortcuts: {
-        bool accepted = true;
-        const auto resetShortcut = [this, &accepted](GlobalShortcutAction action,
-                                                     const QString& key) {
-            if (storage::ConfigurationSchema::contains(key))
-                accepted = applyShortcuts(action, shortcutListDefault(key)) && accepted;
-        };
-        resetShortcut(GlobalShortcutAction::PinClipboardContent,
-                      QStringLiteral("global_shortcuts/pin_clipboard_content"));
-        resetShortcut(GlobalShortcutAction::RestoreLastClosedWindows,
-                      QStringLiteral("global_shortcuts/restore_last_closed_windows"));
-        resetShortcut(GlobalShortcutAction::HideShowAllWindows,
-                      QStringLiteral("global_shortcuts/hide_show_all_windows"));
-        resetShortcut(GlobalShortcutAction::PinSelectedFiles,
-                      QStringLiteral("global_shortcuts/pin_selected_files"));
-        resetShortcut(GlobalShortcutAction::SwitchWindowGroup,
-                      QStringLiteral("global_shortcuts/switch_window_group"));
-        resetShortcut(GlobalShortcutAction::OpenPinToScreenManagement,
-                      QStringLiteral("global_shortcuts/open_pin_to_screen_management"));
-        return accepted;
-    }
-    case SettingsSectionReset::GeneralSettings: {
-        const bool themeAccepted = applySelectValue(
-            SettingsSelectBinding::Theme,
-            storage::ConfigurationSchema::defaultValue(QStringLiteral("interface/theme_mode")));
-        const bool primaryColorAccepted = applyColorValue(
-            SettingsColorBinding::ThemePrimaryColor,
-            storage::colorFromRgbaString(storage::ConfigurationSchema::defaultValue(
-                                             QStringLiteral("interface/theme_primary_color"))
-                                             .toString()));
-        const bool fontAccepted = applySelectValue(
-            SettingsSelectBinding::AppFont,
-            storage::ConfigurationSchema::defaultValue(QStringLiteral("interface/app_font")));
-        const bool fontSizeAccepted = applySliderValue(
-            SettingsSliderBinding::AppFontSize,
-            storage::ConfigurationSchema::defaultValue(QStringLiteral("interface/app_font_size"))
-                .toInt());
-        return themeAccepted && primaryColorAccepted && fontAccepted && fontSizeAccepted;
-    }
+    case SettingsSectionReset::OtherShortcuts:
+        return resetKeys(
+            {"global_shortcuts/global_canvas", "global_shortcuts/stitch_selected_images",
+             "global_shortcuts/split_selected_images", "global_shortcuts/edit_selected_images",
+             "global_shortcuts/compress_selected_images",
+             "global_shortcuts/translate_selected_text",
+             "global_shortcuts/toggle_window_under_cursor_always_on_top",
+             "global_shortcuts/toggle_global_hotkeys", "global_shortcuts/toggle_global_mouse",
+             "global_shortcuts/toggle_disable_on_focused_fullscreen_window"});
+    case SettingsSectionReset::GlobalPinToScreenShortcuts:
+        return resetKeys({"global_shortcuts/pin_clipboard_content",
+                          "global_shortcuts/restore_last_closed_windows",
+                          "global_shortcuts/hide_show_all_windows",
+                          "global_shortcuts/pin_selected_files",
+                          "global_shortcuts/switch_window_group",
+                          "global_shortcuts/open_pin_to_screen_management"});
+    case SettingsSectionReset::GeneralSettings:
+        return resetKeys({"interface/theme_mode", "interface/theme_primary_color",
+                          "interface/app_font", "interface/app_font_size"});
     case SettingsSectionReset::Language:
-        return applySelectValue(
-            SettingsSelectBinding::Language,
-            storage::ConfigurationSchema::defaultValue(QStringLiteral("interface/language")));
+        return resetKeys({"interface/language"});
     case SettingsSectionReset::HistoryPolicy:
         return storage::ApplicationStorage::instance().requestCaptureHistoryPolicy(
                    defaultHistoryPolicy()) &&
@@ -2931,20 +2866,15 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
                    smartSelectionModeFromId(
                        storage::ConfigurationSchema::defaultValue(
                            QStringLiteral("screenshot_selection/smart_selection"))
-                           .toString())) &&
+                           .toString()),
+                   storage::ConfigurationWriteOrigin::Reset) &&
                resetAvailableConfigurationValues({
                    {QStringLiteral("screenshot/keep_annotations_editable_after_pinning_to_screen"),
                     storage::ConfigurationSchema::defaultValue(QStringLiteral(
                         "screenshot/keep_annotations_editable_after_pinning_to_screen"))},
-                   {QStringLiteral("screenshot/copy_after_pinning_to_screen"),
-                    storage::ConfigurationSchema::defaultValue(
-                        QStringLiteral("screenshot/copy_after_pinning_to_screen"))},
                    {QStringLiteral("screenshot/shutter_sound_notification"),
                     storage::ConfigurationSchema::defaultValue(
                         QStringLiteral("screenshot/shutter_sound_notification"))},
-                   {QStringLiteral("screenshot/screenshot_sound_notification"),
-                    storage::ConfigurationSchema::defaultValue(
-                        QStringLiteral("screenshot/screenshot_sound_notification"))},
                    {QStringLiteral("screenshot/auto_recognize_qr_code"),
                     storage::ConfigurationSchema::defaultValue(
                         QStringLiteral("screenshot/auto_recognize_qr_code"))},
@@ -2954,12 +2884,6 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
                    {QStringLiteral("screenshot/auto_execute_after_text_recognition"),
                     storage::ConfigurationSchema::defaultValue(
                         QStringLiteral("screenshot/auto_execute_after_text_recognition"))},
-                   {QStringLiteral("screenshot/double_click_action"),
-                    storage::ConfigurationSchema::defaultValue(
-                        QStringLiteral("screenshot/double_click_action"))},
-                   {QStringLiteral("screenshot/middle_mouse_button_action"),
-                    storage::ConfigurationSchema::defaultValue(
-                        QStringLiteral("screenshot/middle_mouse_button_action"))},
                    {QStringLiteral("screenshot/quick_selection_modification"),
                     storage::ConfigurationSchema::defaultValue(
                         QStringLiteral("screenshot/quick_selection_modification"))},
@@ -2971,7 +2895,7 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
                         QStringLiteral("screenshot/selection_resize_mode"))},
                });
     case SettingsSectionReset::ScreenshotInterfaceSettings:
-        return storage::ApplicationStorage::instance().configuration().setValues({
+        return resetValues({
             {QStringLiteral("screenshot_ui/selection_transition_animation"),
              storage::ConfigurationSchema::defaultValue(
                  QStringLiteral("screenshot_ui/selection_transition_animation"))},
@@ -2987,6 +2911,9 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
             {QStringLiteral("screenshot_ui/shortcut_hint_opacity"),
              storage::ConfigurationSchema::defaultValue(
                  QStringLiteral("screenshot_ui/shortcut_hint_opacity"))},
+            {QStringLiteral("screenshot_ui/area_type_hint_enabled"),
+             storage::ConfigurationSchema::defaultValue(
+                 QStringLiteral("screenshot_ui/area_type_hint_enabled"))},
             {QStringLiteral("screenshot_ui/show_guides_by_default"),
              storage::ConfigurationSchema::defaultValue(
                  QStringLiteral("screenshot_ui/show_guides_by_default"))},
@@ -3010,7 +2937,7 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
                  QStringLiteral("screenshot_ui/show_edit_selection_toolbar"))},
         });
     case SettingsSectionReset::TextRecognitionBehavior:
-        return storage::ApplicationStorage::instance().configuration().setValues({
+        return resetValues({
             {QStringLiteral("text_recognition/show_original_image_preview"),
              storage::ConfigurationSchema::defaultValue(
                  QStringLiteral("text_recognition/show_original_image_preview"))},
@@ -3025,7 +2952,7 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
                  QStringLiteral("text_recognition/default_punctuation"))},
         });
     case SettingsSectionReset::TextRecognitionInterfaceSettings:
-        return storage::ApplicationStorage::instance().configuration().setValues({
+        return resetValues({
             {QStringLiteral("text_recognition/fill_style"),
              storage::ConfigurationSchema::defaultValue(
                  QStringLiteral("text_recognition/fill_style"))},
@@ -3034,53 +2961,51 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
                  QStringLiteral("text_recognition/show_text_highlighting"))},
         });
     case SettingsSectionReset::Toolbar:
-        return storage::ApplicationStorage::instance().configuration().setValue(
-            QStringLiteral("screenshot_ui/toolbar_size"),
-            storage::ConfigurationSchema::defaultValue(
-                QStringLiteral("screenshot_ui/toolbar_size")));
+        return resetKeys({"screenshot_ui/toolbar_size"});
     case SettingsSectionReset::DrawingToolbar:
-        return storage::ApplicationStorage::instance().configuration().setValues({
+        return resetValues({
             {QStringLiteral("screenshot_toolbar/layout"),
              storage::ConfigurationSchema::defaultValue(
                  QStringLiteral("screenshot_toolbar/layout"))},
         });
     case SettingsSectionReset::DrawingQuickSelection:
-        return storage::setDrawingStyleValues({
-            {QStringLiteral("drawing/sync_tool_colors"), false},
-            {QStringLiteral("drawing/shared_tool_color"), QString()},
-            {QStringLiteral("screenshot/stroke_color_presets"),
-             storage::ConfigurationSchema::defaultValue(
-                 QStringLiteral("screenshot/stroke_color_presets"))},
-            {QStringLiteral("screenshot/fill_color_presets"),
-             storage::ConfigurationSchema::defaultValue(
-                 QStringLiteral("screenshot/fill_color_presets"))},
-            {QStringLiteral("screenshot/highlight_color_presets"),
-             storage::ConfigurationSchema::defaultValue(
-                 QStringLiteral("screenshot/highlight_color_presets"))},
-            {QStringLiteral("drawing/automatically_select_newly_created_elements"),
-             storage::ConfigurationSchema::defaultValue(
-                 QStringLiteral("drawing/automatically_select_newly_created_elements"))},
-            {QStringLiteral("drawing/automatic_selection_excluded_tools"),
-             storage::ConfigurationSchema::defaultValue(
-                 QStringLiteral("drawing/automatic_selection_excluded_tools"))},
-            {QStringLiteral("drawing/quick_selection_disabled_tools"),
-             storage::ConfigurationSchema::defaultValue(
-                 QStringLiteral("drawing/quick_selection_disabled_tools"))},
-            {QStringLiteral("drawing/delete_text_after_cursor"),
-             storage::ConfigurationSchema::defaultValue(
-                 QStringLiteral("drawing/delete_text_after_cursor"))},
-            {QStringLiteral("drawing/remember_last_used_tool"),
-             storage::ConfigurationSchema::defaultValue(
-                 QStringLiteral("drawing/remember_last_used_tool"))},
-            {QStringLiteral("drawing/always_show_first_toolbar_group_button"),
-             storage::ConfigurationSchema::defaultValue(
-                 QStringLiteral("drawing/always_show_first_toolbar_group_button"))},
-        });
+        return storage::setDrawingStyleValues(
+            {
+                {QStringLiteral("drawing/sync_tool_colors"), false},
+                {QStringLiteral("drawing/shared_tool_color"), QString()},
+                {QStringLiteral("screenshot/stroke_color_presets"),
+                 storage::ConfigurationSchema::defaultValue(
+                     QStringLiteral("screenshot/stroke_color_presets"))},
+                {QStringLiteral("screenshot/fill_color_presets"),
+                 storage::ConfigurationSchema::defaultValue(
+                     QStringLiteral("screenshot/fill_color_presets"))},
+                {QStringLiteral("screenshot/highlight_color_presets"),
+                 storage::ConfigurationSchema::defaultValue(
+                     QStringLiteral("screenshot/highlight_color_presets"))},
+                {QStringLiteral("drawing/automatically_select_newly_created_elements"),
+                 storage::ConfigurationSchema::defaultValue(
+                     QStringLiteral("drawing/automatically_select_newly_created_elements"))},
+                {QStringLiteral("drawing/automatic_selection_excluded_tools"),
+                 storage::ConfigurationSchema::defaultValue(
+                     QStringLiteral("drawing/automatic_selection_excluded_tools"))},
+                {QStringLiteral("drawing/quick_selection_disabled_tools"),
+                 storage::ConfigurationSchema::defaultValue(
+                     QStringLiteral("drawing/quick_selection_disabled_tools"))},
+                {QStringLiteral("drawing/delete_text_after_cursor"),
+                 storage::ConfigurationSchema::defaultValue(
+                     QStringLiteral("drawing/delete_text_after_cursor"))},
+                {QStringLiteral("drawing/remember_last_used_tool"),
+                 storage::ConfigurationSchema::defaultValue(
+                     QStringLiteral("drawing/remember_last_used_tool"))},
+                {QStringLiteral("drawing/always_show_first_toolbar_group_button"),
+                 storage::ConfigurationSchema::defaultValue(
+                     QStringLiteral("drawing/always_show_first_toolbar_group_button"))},
+            },
+            storage::ConfigurationWriteOrigin::Reset);
     case SettingsSectionReset::PinTextStyle:
-        return storage::ApplicationStorage::instance().configuration().setValues(
-            sectionDefaults(reset));
+        return resetValues(sectionDefaults(reset));
     case SettingsSectionReset::PinToScreen:
-        return storage::ApplicationStorage::instance().configuration().setValues({
+        return resetValues({
             {QStringLiteral("pin_to_screen/show_border_by_default"),
              storage::ConfigurationSchema::defaultValue(
                  QStringLiteral("pin_to_screen/show_border_by_default"))},
@@ -3107,7 +3032,7 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
                  QStringLiteral("pin_to_screen/locked_border_color"))},
         });
     case SettingsSectionReset::PinToScreenBehavior:
-        return storage::ApplicationStorage::instance().configuration().setValues({
+        return resetValues({
             {QStringLiteral("pin_to_screen/shake_window_to_hide_others"),
              storage::ConfigurationSchema::defaultValue(
                  QStringLiteral("pin_to_screen/shake_window_to_hide_others"))},
@@ -3132,12 +3057,6 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
             {QStringLiteral("pin_to_screen/duplicate_content_action"),
              storage::ConfigurationSchema::defaultValue(
                  QStringLiteral("pin_to_screen/duplicate_content_action"))},
-            {QStringLiteral("pin_to_screen/middle_mouse_button_action"),
-             storage::ConfigurationSchema::defaultValue(
-                 QStringLiteral("pin_to_screen/middle_mouse_button_action"))},
-            {QStringLiteral("pin_to_screen/double_click_action"),
-             storage::ConfigurationSchema::defaultValue(
-                 QStringLiteral("pin_to_screen/double_click_action"))},
             {QStringLiteral("pin_to_screen/mouse_wheel_zoom_mode"),
              storage::ConfigurationSchema::defaultValue(
                  QStringLiteral("pin_to_screen/mouse_wheel_zoom_mode"))},
@@ -3155,8 +3074,10 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
                  QStringLiteral("pin_to_screen/auto_resize_window"))},
         });
     case SettingsSectionReset::FloatingToolbar:
-        return storage::ApplicationStorage::instance().configuration().setValues({
+        return resetValues({
             {QStringLiteral("floating_toolbar/enabled"), false},
+            {QStringLiteral("floating_toolbar/mode"),
+             resetConfiguration.defaultValue(QStringLiteral("floating_toolbar/mode"))},
             {QStringLiteral("floating_toolbar/drop_behavior"),
              storage::ConfigurationSchema::defaultValue(
                  QStringLiteral("floating_toolbar/drop_behavior"))},
@@ -3169,7 +3090,7 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
                  QStringLiteral("floating_toolbar/opacity"))},
         });
     case SettingsSectionReset::ScreenRecording:
-        return storage::ApplicationStorage::instance().configuration().setValues({
+        return resetValues({
             {QStringLiteral("screen_recording/microphone_gain_db"), 0},
             {QStringLiteral("screen_recording/system_audio_gain_db"), 0},
             {QStringLiteral("screen_recording/post_processing_enabled"),
@@ -3291,7 +3212,7 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
                  QStringLiteral("screen_recording/video_quality"))},
         });
     case SettingsSectionReset::ScreenRecordingCapture:
-        return storage::ApplicationStorage::instance().configuration().setValues({
+        return resetValues({
             {QStringLiteral("screen_recording/api_mode"),
              storage::ConfigurationSchema::defaultValue(
                  QStringLiteral("screen_recording/api_mode"))},
@@ -3307,12 +3228,7 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
 #ifdef Q_OS_WIN
         resetResult.fields.insert(
             QStringLiteral("system.annotation-mode-when-opening-for-editing"),
-            {applySwitchValue(SettingsSwitchBinding::AnnotationModeWhenOpeningForEditing,
-                              configuration
-                                  .defaultValue(QStringLiteral(
-                                      "system/annotation_mode_when_opening_for_editing"))
-                                  .toBool()),
-             {}});
+            {resetKeys({"system/annotation_mode_when_opening_for_editing"}), {}});
 #endif
         if (app::distribution::isStoreManaged()) {
             resetResult.fields.insert(
@@ -3356,7 +3272,7 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
         return resetResult;
     }
     case SettingsSectionReset::ScreenshotCapture:
-        return storage::ApplicationStorage::instance().configuration().setValues({
+        return resetValues({
             {QStringLiteral("screenshot/api_mode"),
              storage::ConfigurationSchema::defaultValue(QStringLiteral("screenshot/api_mode"))},
             {QStringLiteral("screenshot/window_element_api"),
@@ -3373,7 +3289,7 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
                  QStringLiteral("screenshot/capture_ui_in_scrolling_screenshot"))},
         });
     case SettingsSectionReset::Network:
-        return storage::ApplicationStorage::instance().configuration().setValues({
+        return resetValues({
             {QStringLiteral("network/proxy"),
              storage::ConfigurationSchema::defaultValue(QStringLiteral("network/proxy"))},
             {QStringLiteral("network/http_proxy"),
@@ -3381,7 +3297,7 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
         });
     case SettingsSectionReset::SystemSettings: {
 #ifdef Q_OS_MACOS
-        return storage::ApplicationStorage::instance().configuration().setValues({
+        return resetValues({
             {QStringLiteral("system/application_qos"),
              storage::ConfigurationSchema::defaultValue(QStringLiteral("system/application_qos"))},
             {QStringLiteral("system/memory_optimization_policy"),
@@ -3419,7 +3335,7 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
         if (priorityApplied && changePowerQoS)
             runtimeAccepted = platform::windows::applyProcessPowerQoS(defaultPowerQoS.toString());
 #endif
-        const bool accepted = runtimeAccepted && storage.configuration().setValues(defaults);
+        const bool accepted = runtimeAccepted && resetValues(defaults);
         if (accepted) {
             emit synchronized();
         } else {
@@ -3434,8 +3350,7 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
 #endif
     }
     case SettingsSectionReset::TextRecognition: {
-        auto& storage = storage::ApplicationStorage::instance();
-        const bool accepted = storage.configuration().setValues({
+        const bool accepted = resetValues({
             {QStringLiteral("text_recognition/resident_process"),
              storage::ConfigurationSchema::defaultValue(
                  QStringLiteral("text_recognition/resident_process"))},
@@ -3444,9 +3359,6 @@ SettingsResetResult BuiltInSettingsBackend::resetSectionWithResults(SettingsSect
             {QStringLiteral("text_recognition/model_type"),
              storage::ConfigurationSchema::defaultValue(
                  QStringLiteral("text_recognition/model_type"))},
-            {QStringLiteral("text_recognition/detector_resize_policy"),
-             storage::ConfigurationSchema::defaultValue(
-                 QStringLiteral("text_recognition/detector_resize_policy"))},
             {QStringLiteral("text_recognition/text_detection_processing"),
              storage::ConfigurationSchema::defaultValue(
                  QStringLiteral("text_recognition/text_detection_processing"))},

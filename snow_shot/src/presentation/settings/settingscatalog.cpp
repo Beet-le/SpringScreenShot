@@ -7,6 +7,7 @@
 
 #include "antd_icons.h"
 #include "snow_shot/presentation/components/icons/snowshoticons.h"
+#include "snow_shot/shortcuts/annotationoptionshortcut.h"
 #include "snow_shot/storage/configurationschema.h"
 
 #include <QCoreApplication>
@@ -202,6 +203,18 @@ SettingsItemDefinition screenshotQuickSaveItem() {
         []() { return custom_outlined_icons::QuickSave(); });
 }
 
+SettingsItemDefinition screenshotPinWindowToScreenItem() {
+    auto item = quickActionItem(
+        QStringLiteral("quick.screenshot-pin-window-to-screen"),
+        QT_TRANSLATE_NOOP("SettingsCatalog", "Pin window to screen"),
+        QT_TRANSLATE_NOOP("SettingsCatalog", "Pin a live view of the window in the selected area"),
+        {}, GlobalShortcutAction::ScreenshotPinWindowToScreen,
+        QStringLiteral("global_shortcuts/screenshot_pin_window_to_screen"),
+        []() { return custom_outlined_icons::PinWindowToScreen(); });
+    std::get<SettingsShortcutActionDefinition>(item.payload).showInTrayMenu = false;
+    return item;
+}
+
 SettingsItemDefinition screenshotFullScreenItem() {
     return quickActionItem(
         QStringLiteral("quick.screenshot-full-screen"),
@@ -341,6 +354,17 @@ SettingsItemDefinition editSelectedImagesItem() {
         {}, GlobalShortcutAction::EditSelectedImages,
         QStringLiteral("global_shortcuts/edit_selected_images"),
         []() { return custom_outlined_icons::ImageEditing(); });
+}
+SettingsItemDefinition compressSelectedImagesItem() {
+    return quickActionItem(
+        QStringLiteral("quick.compress-selected-images"),
+        QT_TRANSLATE_NOOP("SettingsCatalog", "Compress selected images"),
+        QT_TRANSLATE_NOOP("SettingsCatalog",
+                          "Open image compression for each selected image file, or an empty window "
+                          "if no images are selected"),
+        {}, GlobalShortcutAction::CompressSelectedImages,
+        QStringLiteral("global_shortcuts/compress_selected_images"),
+        []() { return custom_outlined_icons::ImageCompression(); });
 }
 
 SettingsItemDefinition themeItem() {
@@ -1113,15 +1137,9 @@ SettingsItemDefinition memoryOptimizationPolicyItem() {
     return {
         QStringLiteral("system.memory-optimization-policy"),
         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Memory optimization policy")),
-#ifdef Q_OS_MACOS
         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog",
                                        "Smart control releases unused heap memory while the app is "
                                        "idle. Active captures and pinned images are kept")),
-#else
-        settingsText(QT_TRANSLATE_NOOP("SettingsCatalog",
-                                       "Smart control trims resident memory while the app is idle. "
-                                       "The next use may briefly take longer")),
-#endif
         {},
         QStringLiteral("system/memory_optimization_policy"),
         payload,
@@ -1235,15 +1253,24 @@ SettingsItemDefinition windowElementApiItem() {
 
 #endif
 
-SettingsItemDefinition historyEnabledItem() {
+SettingsItemDefinition historyRetentionModeItem() {
     return {
         QStringLiteral("history.enabled"),
-        settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Persistent screenshot history")),
+        settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Retain screenshot history")),
         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog",
-                                       "Keep screenshots available after the application closes")),
+                                       "Choose whether to keep editable screenshot "
+                                       "sessions, only final images, or no new history")),
         {settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Save history"))},
-        QStringLiteral("capture_history/enabled"),
-        SettingsSwitchDefinition{},
+        QStringLiteral("capture_history/retention_mode"),
+        SettingsSelectDefinition{
+            SettingsSelectBinding::HistoryRetentionMode,
+            SettingsSelectSource::Fixed,
+            {{QStringLiteral("full"),
+              settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Keep full history"))},
+             {QStringLiteral("results_only"),
+              settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Keep results only"))},
+             {QStringLiteral("disabled"),
+              settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Disabled"))}}},
     };
 }
 
@@ -1550,33 +1577,76 @@ SettingsItemDefinition screenshotSaveAsFileDialogItem() {
           settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Spring ScreenShot"))}});
 }
 
-SettingsItemDefinition screenshotAutoSaveAfterExecutionItem() {
-    SettingsMultiSelectDefinition payload;
-    payload.binding = SettingsMultiSelectBinding::ScreenshotAutoSaveAfterExecution;
-    payload.placeholder = settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Select scenarios"));
-    payload.options = {
-        {QStringLiteral("copy_screenshot"),
-         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Copy screenshot"))},
-        {QStringLiteral("copy_scrolling_screenshot"),
-         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Copy scrolling screenshot"))},
-        {QStringLiteral("copy_pinned_image"),
-         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Copy pinned window"))},
-        {QStringLiteral("capture_current_monitor"),
-         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Copy current monitor"))},
-        {QStringLiteral("capture_focused_window"),
-         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Copy focused window"))},
-        {QStringLiteral("pin_to_screen"),
-         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Pin screenshot to screen"))},
+QVector<SettingsItemDefinition> exportTaskItems() {
+    using storage::ExportTrigger;
+    const auto item = [](ExportTrigger trigger, TranslatableText title,
+                         TranslatableText description) {
+        const auto& row = storage::exportTaskRow(trigger);
+        SettingsMultiSelectDefinition payload;
+        payload.binding = exportTaskBinding(trigger);
+        payload.placeholder = settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Select tasks"));
+        for (const auto& option : storage::exportTaskOptions(trigger))
+            payload.options.push_back({option.id.toString(), settingsText(option.label)});
+        const QString key = row.key.toString();
+        return SettingsItemDefinition{
+            QString(key).replace(u'/', u'.'), title, description, {}, key, std::move(payload)};
     };
     return {
-        QStringLiteral("screenshot.auto-save-after-execution"),
-        settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Auto-save after execution")),
-        settingsText(QT_TRANSLATE_NOOP("SettingsCatalog",
-                                       "Choose which actions also save an image in the "
-                                       "selected image format and save directory")),
-        {},
-        QStringLiteral("screenshot/auto_save_after_execution_actions"),
-        std::move(payload),
+        item(ExportTrigger::ScreenshotCopy,
+             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Run after copying a screenshot")),
+             settingsText(QT_TRANSLATE_NOOP(
+                 "SettingsCatalog",
+                 "Applies to standard, scrolling, monitor, and focused-window captures"))),
+        item(ExportTrigger::ScreenshotSave,
+             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Run after saving a screenshot")),
+             settingsText(QT_TRANSLATE_NOOP(
+                 "SettingsCatalog", "Runs after each successful Quick save or Save as file"))),
+        item(ExportTrigger::ScreenshotPin,
+             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog",
+                                            "Run after pinning a screenshot to the screen")),
+             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog",
+                                            "Applies to pins created from the screenshot window"))),
+        item(ExportTrigger::ScreenshotPrint,
+             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Run after printing a screenshot")),
+             settingsText(
+                 QT_TRANSLATE_NOOP("SettingsCatalog", "Runs after the print job is submitted"))),
+#ifdef Q_OS_MACOS
+        item(ExportTrigger::ScreenshotAirDrop,
+             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog",
+                                            "Run after sharing a screenshot via AirDrop")),
+             settingsText(
+                 QT_TRANSLATE_NOOP("SettingsCatalog", "Runs when AirDrop confirms sharing"))),
+#endif
+        item(ExportTrigger::ScreenshotUpload,
+             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Run after uploading a screenshot")),
+             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog",
+                                            "Runs after a successful manual cloud upload"))),
+        item(
+            ExportTrigger::PinnedCopy,
+            settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Run after copying a pinned window")),
+            settingsText(QT_TRANSLATE_NOOP("SettingsCatalog",
+                                           "Applies when Copy current view copies an image"))),
+        item(ExportTrigger::PinnedSave,
+             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Run after saving a pinned window")),
+             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog",
+                                            "Runs after each successful individual save"))),
+        item(ExportTrigger::PinnedPrint,
+             settingsText(
+                 QT_TRANSLATE_NOOP("SettingsCatalog", "Run after printing a pinned window")),
+             settingsText(
+                 QT_TRANSLATE_NOOP("SettingsCatalog", "Runs after the print job is submitted"))),
+#ifdef Q_OS_MACOS
+        item(ExportTrigger::PinnedAirDrop,
+             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog",
+                                            "Run after sharing a pinned window via AirDrop")),
+             settingsText(
+                 QT_TRANSLATE_NOOP("SettingsCatalog", "Runs when AirDrop confirms sharing"))),
+#endif
+        item(ExportTrigger::PinnedUpload,
+             settingsText(
+                 QT_TRANSLATE_NOOP("SettingsCatalog", "Run after uploading a pinned window")),
+             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog",
+                                            "Runs after a successful manual cloud upload"))),
     };
 }
 
@@ -1592,7 +1662,6 @@ SettingsItemDefinition screenshotCopyFileItem() {
 
 QVector<SettingsItemDefinition> screenshotOutputItems() {
     return {
-        screenshotAutoSaveAfterExecutionItem(),
         screenshotCopyFileItem(),
         screenshotSaveAsFileDialogItem(),
         switchItem(QStringLiteral("screenshot.show-save-result"),
@@ -1695,48 +1764,6 @@ SettingsItemDefinition screenshotOcrActionItem() {
         });
 }
 
-QVector<SettingsOptionDefinition> screenshotPointerActionOptions() {
-    return {
-        {QStringLiteral("copy"),
-         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Copy to clipboard"))},
-        {QStringLiteral("save"),
-         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Save as file"))},
-        {QStringLiteral("quick_save"),
-         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Quick save"))},
-        {QStringLiteral("pin"),
-         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Pin to screen"))},
-        {QStringLiteral("ocr"),
-         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Text recognition"))},
-        {QStringLiteral("ocr_copy"),
-         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Copy after text recognition"))},
-        {QStringLiteral("cancel"),
-         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Cancel screenshot"))},
-        {QStringLiteral("none"), settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "None"))},
-    };
-}
-
-SettingsItemDefinition screenshotDoubleClickActionItem() {
-    return fixedSelectItem(
-        QStringLiteral("screenshot.double-click-action"),
-        QT_TRANSLATE_NOOP("SettingsCatalog", "Double-click action"),
-        QT_TRANSLATE_NOOP(
-            "SettingsCatalog",
-            "Choose the action for double-clicking while moving or annotating in a screenshot"),
-        QStringLiteral("screenshot/double_click_action"),
-        SettingsSelectBinding::ScreenshotDoubleClickAction, screenshotPointerActionOptions());
-}
-
-SettingsItemDefinition screenshotMiddleClickActionItem() {
-    return fixedSelectItem(
-        QStringLiteral("screenshot.middle-mouse-button-action"),
-        QT_TRANSLATE_NOOP("SettingsCatalog", "Middle mouse button action"),
-        QT_TRANSLATE_NOOP(
-            "SettingsCatalog",
-            "Choose the action for middle-clicking while moving or annotating in a screenshot"),
-        QStringLiteral("screenshot/middle_mouse_button_action"),
-        SettingsSelectBinding::ScreenshotMiddleClickAction, screenshotPointerActionOptions());
-}
-
 SettingsItemDefinition quickSelectionModificationItem() {
     return switchItem(
         QStringLiteral("screenshot.quick-selection-modification"),
@@ -1835,23 +1862,23 @@ SettingsItemDefinition screenshotCaptureUiInScrollingScreenshotItem() {
 }
 
 SettingsItemDefinition screenshotShutterSoundNotificationItem() {
-    return switchItem(
+    SettingsMultiSelectDefinition payload;
+    payload.binding = SettingsMultiSelectBinding::ScreenshotShutterSoundNotification;
+    payload.placeholder = settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Select scenarios"));
+    payload.options = {
+        {QStringLiteral("direct_capture"),
+         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Focused window and current display"))},
+        {QStringLiteral("normal_screenshot"),
+         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Normal screenshot"))},
+    };
+    return {
         QStringLiteral("screenshot.shutter-sound-notification"),
-        QT_TRANSLATE_NOOP("SettingsCatalog", "Shutter sound notification"),
-        QT_TRANSLATE_NOOP(
-            "SettingsCatalog",
-            "Play a shutter sound when capturing the focused window or current display"),
+        settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Shutter sound notification")),
+        settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Choose when to play the shutter sound")),
+        {},
         QStringLiteral("screenshot/shutter_sound_notification"),
-        SettingsSwitchBinding::ScreenshotShutterSoundNotification);
-}
-
-SettingsItemDefinition screenshotSoundNotificationItem() {
-    return switchItem(
-        QStringLiteral("screenshot.screenshot-sound-notification"),
-        QT_TRANSLATE_NOOP("SettingsCatalog", "Screenshot sound notification"),
-        QT_TRANSLATE_NOOP("SettingsCatalog", "Play a shutter sound when screenshot capture starts"),
-        QStringLiteral("screenshot/screenshot_sound_notification"),
-        SettingsSwitchBinding::ScreenshotSoundNotification);
+        std::move(payload),
+    };
 }
 
 #if SNOW_SHOT_ENABLE_QR_RECOGNITION
@@ -2015,62 +2042,12 @@ SettingsItemDefinition pinZoomModeItem() {
         });
 }
 
-SettingsItemDefinition pinDoubleClickActionItem() {
-    return fixedSelectItem(
-        QStringLiteral("pin-to-screen.double-click-action"),
-        QT_TRANSLATE_NOOP("SettingsCatalog", "Double-click action"),
-        QT_TRANSLATE_NOOP(
-            "SettingsCatalog",
-            "Choose the action for double-clicking a draggable area of a pinned screenshot"),
-        QStringLiteral("pin_to_screen/double_click_action"),
-        SettingsSelectBinding::PinDoubleClickAction,
-        {
-            {QStringLiteral("none"), settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "None"))},
-            {QStringLiteral("reset_zoom"),
-             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Reset zoom"))},
-            {QStringLiteral("thumbnail_mode"),
-             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Thumbnail mode"))},
-            {QStringLiteral("hide_to_top"),
-             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Hide at top"))},
-            {QStringLiteral("show_text_recognition_results"),
-             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Show text recognition results"))},
-            {QStringLiteral("close"), settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Close"))},
-            {QStringLiteral("destroy"),
-             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Destroy"))},
-        });
-}
-
-SettingsItemDefinition pinMiddleClickActionItem() {
-    return fixedSelectItem(
-        QStringLiteral("pin-to-screen.middle-mouse-button-action"),
-        QT_TRANSLATE_NOOP("SettingsCatalog", "Middle mouse button action"),
-        QT_TRANSLATE_NOOP(
-            "SettingsCatalog",
-            "Choose the action for middle-clicking a draggable area of a pinned screenshot"),
-        QStringLiteral("pin_to_screen/middle_mouse_button_action"),
-        SettingsSelectBinding::PinMiddleClickAction,
-        {
-            {QStringLiteral("none"), settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "None"))},
-            {QStringLiteral("reset_zoom"),
-             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Reset zoom"))},
-            {QStringLiteral("thumbnail_mode"),
-             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Thumbnail mode"))},
-            {QStringLiteral("hide_to_top"),
-             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Hide at top"))},
-            {QStringLiteral("show_text_recognition_results"),
-             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Show text recognition results"))},
-            {QStringLiteral("close"), settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Close"))},
-            {QStringLiteral("destroy"),
-             settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Destroy"))},
-        });
-}
-
 SettingsItemDefinition saveRecognitionResultAsImageItem() {
     return switchItem(QStringLiteral("text-recognition.save-recognition-result-as-image"),
-                      QT_TRANSLATE_NOOP("SettingsCatalog", "Save recognition result as image"),
+                      QT_TRANSLATE_NOOP("SettingsCatalog", "Export recognition result as image"),
                       QT_TRANSLATE_NOOP("SettingsCatalog",
-                                        "Include the displayed text recognition or original-image "
-                                        "translation result when saving a screenshot selection"),
+                                        "Include recognition results when exporting an image with "
+                                        "the text recognition tool active."),
                       QStringLiteral("text_recognition/save_recognition_result_as_image"),
                       SettingsSwitchBinding::SaveRecognitionResultAsImage);
 }
@@ -2280,6 +2257,12 @@ QVector<SettingsOptionDefinition> trayClickActionOptions() {
          settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Copy to clipboard"))},
         {QStringLiteral("screenshot_fixed"),
          settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Pin to screen"))},
+        {QStringLiteral("pin_clipboard_content"),
+         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Pin clipboard content to screen"))},
+        {QStringLiteral("restore_last_closed_windows"),
+         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Restore last closed window"))},
+        {QStringLiteral("hide_show_all_windows"),
+         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Hide/show all windows"))},
         {QStringLiteral("open_capture_history"),
          settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Open screenshot history"))},
         {QStringLiteral("open_pin_to_screen_management"),
@@ -2728,10 +2711,11 @@ QVector<SettingsItemDefinition> screenshotShortcutItems() {
                           QStringLiteral("move_entire_selection"),
                           QT_TRANSLATE_NOOP("SettingsCatalog", "Move entire selection"),
                           []() { return custom_outlined_icons::ToolMove(); }),
-        localShortcutItem(SettingsLocalShortcutScope::Screenshot,
-                          QStringLiteral("keep_selection_width_and_height_consistent"),
-                          QT_TRANSLATE_NOOP("SettingsCatalog", "Maintain selection aspect ratio"),
-                          []() { return outlined_icons::Control(); }),
+        localShortcutItem(
+            SettingsLocalShortcutScope::Screenshot,
+            QStringLiteral("keep_selection_width_and_height_consistent"),
+            QT_TRANSLATE_NOOP("SettingsCatalog", "Keep selection width and height consistent"),
+            []() { return outlined_icons::Control(); }),
         localShortcutItem(SettingsLocalShortcutScope::Screenshot,
                           QStringLiteral("selection_aspect_ratio_snap"),
                           QT_TRANSLATE_NOOP("SettingsCatalog", "Selection aspect ratio snap"),
@@ -2840,6 +2824,10 @@ QVector<SettingsItemDefinition> screenshotOtherShortcutItems() {
                           QStringLiteral("text_recognition"),
                           QT_TRANSLATE_NOOP("SettingsCatalog", "Text recognition"),
                           []() { return custom_outlined_icons::TextRecognition(); }),
+        localShortcutItem(SettingsLocalShortcutScope::Screenshot,
+                          QStringLiteral("text_recognition_copy"),
+                          QT_TRANSLATE_NOOP("SettingsCatalog", "Copy after text recognition"),
+                          []() { return outlined_icons::Copy(); }),
 #if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
         localShortcutItem(SettingsLocalShortcutScope::Screenshot,
                           QStringLiteral("text_translation"),
@@ -2905,6 +2893,10 @@ QVector<SettingsItemDefinition> drawingShortcutItems() {
         localShortcutItem(SettingsLocalShortcutScope::Drawing, QStringLiteral("watermark"),
                           QT_TRANSLATE_NOOP("SettingsCatalog", "Watermark"),
                           []() { return custom_outlined_icons::ToolWatermark(); }),
+        localShortcutItem(SettingsLocalShortcutScope::Drawing,
+                          shortcuts::kCycleAnnotationToolOptions,
+                          QT_TRANSLATE_NOOP("SettingsCatalog", "Cycle annotation tool options"),
+                          []() { return outlined_icons::Reload(); }),
         localShortcutItem(SettingsLocalShortcutScope::Screenshot, QStringLiteral("undo"),
                           QT_TRANSLATE_NOOP("SettingsCatalog", "Undo"),
                           []() { return outlined_icons::Undo(); }),
@@ -2962,10 +2954,6 @@ QVector<SettingsItemDefinition> pinToScreenShortcutItems() {
         localShortcutItem(SettingsLocalShortcutScope::PinToScreen, QStringLiteral("save_as_file"),
                           QT_TRANSLATE_NOOP("SettingsCatalog", "Save as file"),
                           []() { return custom_outlined_icons::Save(); }),
-        localShortcutItem(SettingsLocalShortcutScope::PinToScreen,
-                          QStringLiteral("show_text_recognition_results"),
-                          QT_TRANSLATE_NOOP("SettingsCatalog", "Show text recognition results"),
-                          []() { return custom_outlined_icons::TextRecognition(); }),
         localShortcutItem(SettingsLocalShortcutScope::PinToScreen, QStringLiteral("drawing_mode"),
                           QT_TRANSLATE_NOOP("SettingsCatalog", "Annotation mode"),
                           []() { return outlined_icons::Edit(); }),
@@ -3087,6 +3075,32 @@ QVector<SettingsItemDefinition> pinToScreenShortcutItems() {
                           QStringLiteral("batch_save_as_file"),
                           QT_TRANSLATE_NOOP("SettingsCatalog", "Batch actions: save as file"),
                           []() { return custom_outlined_icons::Save(); }),
+        localShortcutItem(SettingsLocalShortcutScope::PinToScreen, QStringLiteral("split_image"),
+                          QT_TRANSLATE_NOOP("SettingsCatalog", "Image splitting"),
+                          []() { return custom_outlined_icons::ImageSplitting(); }),
+        localShortcutItem(SettingsLocalShortcutScope::PinToScreen, QStringLiteral("image_editing"),
+                          QT_TRANSLATE_NOOP("SettingsCatalog", "Image editing"),
+                          []() { return custom_outlined_icons::ImageEditing(); }),
+        localShortcutItem(SettingsLocalShortcutScope::PinToScreen,
+                          QStringLiteral("image_compression"),
+                          QT_TRANSLATE_NOOP("SettingsCatalog", "Image compression"),
+                          []() { return custom_outlined_icons::ImageCompression(); }),
+        localShortcutItem(SettingsLocalShortcutScope::PinToScreen,
+                          QStringLiteral("show_all_windows"),
+                          QT_TRANSLATE_NOOP("SettingsCatalog", "Show all windows"),
+                          []() { return outlined_icons::Expand(); }),
+        localShortcutItem(SettingsLocalShortcutScope::PinToScreen,
+                          QStringLiteral("hide_other_windows"),
+                          QT_TRANSLATE_NOOP("SettingsCatalog", "Hide other windows"),
+                          []() { return outlined_icons::EyeInvisible(); }),
+        localShortcutItem(SettingsLocalShortcutScope::PinToScreen,
+                          QStringLiteral("close_other_windows"),
+                          QT_TRANSLATE_NOOP("SettingsCatalog", "Close other windows"),
+                          []() { return outlined_icons::Close(); }),
+        localShortcutItem(SettingsLocalShortcutScope::PinToScreen,
+                          QStringLiteral("close_all_windows"),
+                          QT_TRANSLATE_NOOP("SettingsCatalog", "Close all windows"),
+                          []() { return outlined_icons::CloseCircle(); }),
     };
 }
 
@@ -3146,27 +3160,6 @@ SettingsItemDefinition ocrModelTypeItem() {
             "Choose the OCR model version and size to balance recognition speed and accuracy")),
         {settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "OCR model"))},
         QStringLiteral("text_recognition/model_type"),
-        payload,
-    };
-}
-
-SettingsItemDefinition ocrDetectorResizePolicyItem() {
-    SettingsSelectDefinition payload;
-    payload.options = {
-        {QStringLiteral("max"),
-         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Limit long side (faster)"))},
-        {QStringLiteral("min"),
-         settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Enlarge short side (more detail)"))},
-    };
-    payload.binding = SettingsSelectBinding::OcrDetectorResizePolicy;
-    return {
-        QStringLiteral("text-recognition.detector-resize-policy"),
-        settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Text detection scaling")),
-        settingsText(QT_TRANSLATE_NOOP(
-            "SettingsCatalog", "Choose how text detection resizes images. Limiting the long side "
-                               "is faster; enlarging the short side may find smaller text")),
-        {},
-        QStringLiteral("text_recognition/detector_resize_policy"),
         payload,
     };
 }
@@ -3250,6 +3243,19 @@ SettingsItemDefinition clearPinnedHistoryItem() {
         payload,
     };
 }
+
+#if !SNOW_SHOT_EDITION_MINI
+SettingsItemDefinition cloudSettingsSyncItem() {
+    return {
+        QStringLiteral("storage.cloud-settings-sync"),
+        settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Cloud settings sync")),
+        settingsText(QT_TRANSLATE_NOOP(
+            "SettingsCatalog", "Share preferences across devices signed in to the same account")),
+        {},
+        {},
+        SettingsCustomDefinition{SettingsCustomRenderer::CloudSettingsSync}};
+}
+#endif
 
 SettingsItemDefinition storageStatusItem() {
     return {
@@ -3456,6 +3462,14 @@ adqt::icons::IconRef catalogEditIcon() {
 }
 #endif
 
+constexpr CatalogInlineItem catalogItemGlobalMouseScreenshot{
+    .kind = CatalogItemKind::GlobalMouse,
+    .id = u"global-mouse.screenshot",
+    .title = settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Screenshot")),
+    .key = u"global_mouse/screenshot",
+    .binding = int(SettingsGlobalMouseAction::Screenshot),
+};
+
 constexpr CatalogInlineItem catalogItemGlobalMouseScreenshotCopy{
     .kind = CatalogItemKind::GlobalMouse,
     .id = u"global-mouse.screenshot-copy",
@@ -3536,16 +3550,6 @@ constexpr CatalogInlineItem catalogItemSystemAnnotationModeWhenOpeningForEditing
 };
 
 #endif
-constexpr CatalogInlineItem catalogItemScreenshotCopyAfterPinningToScreen{
-    .kind = CatalogItemKind::Switch,
-    .id = u"screenshot.copy-after-pinning-to-screen",
-    .title = settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Copy after pinning to screen")),
-    .description = settingsText(QT_TRANSLATE_NOOP(
-        "SettingsCatalog", "Also copy the screenshot to the clipboard when pinning it to screen")),
-    .key = u"screenshot/copy_after_pinning_to_screen",
-    .binding = int(SettingsSwitchBinding ::ScreenshotCopyAfterPinningToScreen),
-};
-
 constexpr CatalogInlineItem catalogItemScreenshotKeepAnnotationsEditableAfterPinningToScreen{
     .kind = CatalogItemKind::Switch,
     .id = u"screenshot.keep-annotations-editable-after-pinning-to-screen",
@@ -3961,8 +3965,10 @@ constexpr CatalogItemFactory catalogPageGlobalHotkeysSectionScreenshotItems[] = 
     {screenshotCopyItem},
     {screenshotSaveItem},
     {screenshotQuickSaveItem},
+    {screenshotPinWindowToScreenItem},
     {screenshotFullScreenItem},
     {screenshotFocusedWindowItem},
+    {openCaptureHistoryItem},
 };
 
 constexpr CatalogItemFactory catalogPageGlobalHotkeysSectionPinToScreenItems[] = {
@@ -3977,11 +3983,11 @@ constexpr CatalogItemFactory catalogPageGlobalHotkeysSectionScreenRecordingItems
 };
 
 constexpr CatalogItemFactory catalogPageGlobalHotkeysSectionOtherItems[] = {
-    {openCaptureHistoryItem},
     {globalCanvasItem},
     {stitchSelectedImagesItem},
     {splitSelectedImagesItem},
     {editSelectedImagesItem},
+    {compressSelectedImagesItem},
 #if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
     {translateSelectedTextItem},
 #endif
@@ -4058,6 +4064,7 @@ constexpr CatalogSectionRecord catalogPageGlobalHotkeysSections[] = {
 };
 
 constexpr CatalogItemFactory catalogPageGlobalMouseSectionScreenshotItems[] = {
+    {nullptr, &catalogItemGlobalMouseScreenshot},
     {nullptr, &catalogItemGlobalMouseScreenshotCopy},
     {nullptr, &catalogItemGlobalMouseScreenshotFixed},
     {nullptr, &catalogItemGlobalMouseScreenshotOcr},
@@ -4229,14 +4236,10 @@ constexpr CatalogItemFactory catalogPageScreenshotsSectionScreenshotSettingsItem
     {smartSelectionItem},
     {selectionResizeModeItem},
     {screenshotOcrActionItem},
-    {screenshotDoubleClickActionItem},
-    {screenshotMiddleClickActionItem},
     {quickSelectionModificationItem},
     {hiDpiImageScalingItem},
-    {nullptr, &catalogItemScreenshotCopyAfterPinningToScreen},
     {nullptr, &catalogItemScreenshotKeepAnnotationsEditableAfterPinningToScreen},
     {screenshotShutterSoundNotificationItem},
-    {screenshotSoundNotificationItem},
     {screenshotConfirmBeforeExitingViaShortcutItem},
 #if SNOW_SHOT_ENABLE_QR_RECOGNITION
     {screenshotAutoRecognizeQrCodeItem},
@@ -4395,8 +4398,6 @@ constexpr TranslatableText catalogPageScreenshotsAliases[] = {
 
 constexpr CatalogItemFactory catalogPagePinnedWindowsSectionPinToScreenSettingsItems[] = {
     {pinZoomModeItem},
-    {pinDoubleClickActionItem},
-    {pinMiddleClickActionItem},
     {pinAutomaticOcrItem},
     {pinTextSelectionItem},
     {pinQuickTextAnnotationItem},
@@ -4625,12 +4626,8 @@ constexpr CatalogItemFactory catalogPageTextRecognitionTranslationSectionTransla
 
 #endif
 constexpr CatalogItemFactory catalogPageTextRecognitionTranslationSectionTextRecognitionItems[] = {
-    {ocrModelTypeItem},
-    {ocrDetectorResizePolicyItem},
-    {ocrTextDetectionProcessingItem},
-    {ocrHardwareAccelerationItem},
-    {ocrResidentProcessItem},
-    {ocrModelHotStartItem},
+    {ocrModelTypeItem},       {ocrTextDetectionProcessingItem}, {ocrHardwareAccelerationItem},
+    {ocrResidentProcessItem}, {ocrModelHotStartItem},
 };
 
 constexpr CatalogSectionRecord catalogPageTextRecognitionTranslationSections[] = {
@@ -4720,6 +4717,47 @@ constexpr CatalogItemFactory catalogPageShortcutsMouseSectionWindowsContextMenuS
 };
 
 #endif
+template <mouse::Category category> QVector<SettingsItemDefinition> mouseOperationItems() {
+    QVector<SettingsItemDefinition> items;
+    for (const auto& a : mouse::definitions()) {
+        if (a.category != category)
+            continue;
+        const QString key = a.key();
+        if (key.isEmpty())
+            continue;
+        const QString prefix = category == mouse::Category::Screenshot
+                                   ? QStringLiteral("mouse.screenshot.")
+                                   : QStringLiteral("mouse.pinned.");
+        const TranslatableText title{"MouseOperations", a.title};
+        items.append(SettingsItemDefinition{prefix + QLatin1StringView(a.id),
+                                            title,
+                                            title,
+                                            {},
+                                            key,
+                                            SettingsMouseOperationDefinition{a.action}});
+    }
+    return items;
+}
+constexpr CatalogSectionRecord mouseOperationSections[] = {
+    {.id = u"screenshots",
+     .title = settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Screenshots")),
+     .description = settingsText(QT_TRANSLATE_NOOP(
+         "SettingsCatalog", "Mouse actions for the current selection or smart selection preview")),
+     .reset = SettingsSectionReset::ScreenshotMouse,
+     .items = {},
+     .factory = mouseOperationItems<mouse::Category::Screenshot>,
+     .layout = SettingsSectionItemLayout::TwoColumnGrid,
+     .collapsed = false},
+    {.id = u"pin-to-screen",
+     .title = settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Pin to screen")),
+     .description = settingsText(
+         QT_TRANSLATE_NOOP("SettingsCatalog", "Click, wheel, and drag actions for pinned windows")),
+     .reset = SettingsSectionReset::PinnedMouse,
+     .items = {},
+     .factory = mouseOperationItems<mouse::Category::Pinned>,
+     .layout = SettingsSectionItemLayout::TwoColumnGrid,
+     .collapsed = false}};
+
 constexpr CatalogSectionRecord catalogPageShortcutsMouseSections[] = {
     {
         .id = u"screenshot-shortcuts",
@@ -4792,15 +4830,33 @@ constexpr CatalogSectionRecord catalogPageShortcutsMouseSections[] = {
 #endif
 };
 
+constexpr CatalogRelatedLinkRecord globalShortcutsLink{
+    settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Global shortcuts")),
+    u"global-hotkeys",
+    {},
+    {}};
+constexpr CatalogRelatedLinkRecord globalMouseGesturesLink{
+    settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Global mouse gestures")),
+    u"global-mouse",
+    {},
+    {}};
+
 constexpr CatalogRelatedLinkRecord catalogPageShortcutsMouseLinks[] = {
-    {settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Global shortcuts")),
-     u"global-hotkeys",
+    {settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Mouse operations")),
+     u"mouse-operations",
      {},
      {}},
-    {settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Global mouse gestures")),
-     u"global-mouse",
+    globalShortcutsLink,
+    globalMouseGesturesLink,
+};
+
+constexpr CatalogRelatedLinkRecord catalogPageMouseOperationsLinks[] = {
+    {settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Application shortcuts")),
+     u"shortcuts-mouse",
      {},
      {}},
+    globalShortcutsLink,
+    globalMouseGesturesLink,
 };
 
 constexpr TranslatableText catalogPageShortcutsMouseAliases[] = {
@@ -4882,7 +4938,7 @@ constexpr CatalogRelatedLinkRecord catalogPageDesktopToolsLinks[] = {
 };
 
 constexpr CatalogItemFactory catalogPageFilesHistorySectionHistoryItems[] = {
-    {historyEnabledItem},
+    {historyRetentionModeItem},
     {nullptr, &catalogItemHistoryKeepPermanently},
     {nullptr, &catalogItemHistoryCompressionLevel},
     {nullptr, &catalogItemHistoryRetentionDays},
@@ -4902,6 +4958,9 @@ constexpr CatalogItemFactory catalogPageFilesHistorySectionPinnedHistoryItems[] 
 };
 
 constexpr CatalogItemFactory catalogPageFilesHistorySectionStorageStatusItems[] = {
+#if !SNOW_SHOT_EDITION_MINI
+    {cloudSettingsSyncItem},
+#endif
     {exportConfigurationItem}, {importConfigurationItem}, {storageStatusItem},
     {exportLogsItem},          {clearRecordingTempItem},
 };
@@ -4913,9 +4972,20 @@ constexpr CatalogSectionRecord catalogPageFilesHistorySections[] = {
         .description = settingsText(QT_TRANSLATE_NOOP(
             "SettingsCatalog",
             "Shared image export settings for screenshot and pin-to-screen windows")),
-        .reset = SettingsSectionReset ::ScreenshotOutput,
+        .reset = SettingsSectionReset::ScreenshotOutput,
         .items = {},
         .factory = screenshotOutputItems,
+        .layout = SettingsSectionItemLayout::VerticalList,
+        .collapsed = false,
+    },
+    {
+        .id = u"export-tasks",
+        .title = settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Export tasks")),
+        .description = settingsText(QT_TRANSLATE_NOOP(
+            "SettingsCatalog", "Choose which tasks run after a successful image export")),
+        .reset = SettingsSectionReset::ExportTasks,
+        .items = {},
+        .factory = exportTaskItems,
         .layout = SettingsSectionItemLayout::VerticalList,
         .collapsed = false,
     },
@@ -4924,7 +4994,7 @@ constexpr CatalogSectionRecord catalogPageFilesHistorySections[] = {
         .title = settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Video export")),
         .description = settingsText(QT_TRANSLATE_NOOP(
             "SettingsCatalog", "Recording output location and filename settings")),
-        .reset = SettingsSectionReset ::ScreenRecordingOutput,
+        .reset = SettingsSectionReset::ScreenRecordingOutput,
         .items = {},
         .factory = videoOutputItems,
         .layout = SettingsSectionItemLayout::VerticalList,
@@ -4935,7 +5005,7 @@ constexpr CatalogSectionRecord catalogPageFilesHistorySections[] = {
         .title = settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Screenshot history")),
         .description = settingsText(QT_TRANSLATE_NOOP(
             "SettingsCatalog", "Screenshot history retention and cleanup settings")),
-        .reset = SettingsSectionReset ::HistoryPolicy,
+        .reset = SettingsSectionReset::HistoryPolicy,
         .items = catalogPageFilesHistorySectionHistoryItems,
         .factory = nullptr,
         .layout = SettingsSectionItemLayout::VerticalList,
@@ -4947,7 +5017,7 @@ constexpr CatalogSectionRecord catalogPageFilesHistorySections[] = {
         .description = settingsText(
             QT_TRANSLATE_NOOP("SettingsCatalog", "Retention limits apply only to closed windows; "
                                                  "retained windows are always protected")),
-        .reset = SettingsSectionReset ::PinnedHistoryPolicy,
+        .reset = SettingsSectionReset::PinnedHistoryPolicy,
         .items = catalogPageFilesHistorySectionPinnedHistoryItems,
         .factory = nullptr,
         .layout = SettingsSectionItemLayout::VerticalList,
@@ -4958,7 +5028,7 @@ constexpr CatalogSectionRecord catalogPageFilesHistorySections[] = {
         .title = settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Data storage")),
         .description = settingsText(QT_TRANSLATE_NOOP(
             "SettingsCatalog", "App-wide storage usage, location, mode, errors, and cleanup")),
-        .reset = SettingsSectionReset ::None,
+        .reset = SettingsSectionReset::None,
         .items = catalogPageFilesHistorySectionStorageStatusItems,
         .factory = nullptr,
         .layout = SettingsSectionItemLayout::VerticalList,
@@ -5211,6 +5281,15 @@ constexpr CatalogPageRecord catalogPages[] = {
         .links = catalogPageShortcutsMouseLinks,
         .aliases = catalogPageShortcutsMouseAliases,
     },
+    {.id = u"mouse-operations",
+     .route = u"/settings/mouse-operations",
+     .title = settingsText(QT_TRANSLATE_NOOP("SettingsCatalog", "Mouse operations")),
+     .description = settingsText(
+         QT_TRANSLATE_NOOP("SettingsCatalog", "Mouse gestures for screenshots and pinned windows")),
+     .sections = mouseOperationSections,
+     .kind = SettingsPageKind::GeneratedSettings,
+     .links = catalogPageMouseOperationsLinks,
+     .aliases = {}},
     {
         .id = u"desktop-tools",
         .route = u"/settings/desktop-tools",
@@ -5413,6 +5492,8 @@ QVector<SettingsNavigationNode> builtInNavigation() {
          []() { return custom_outlined_icons::TextRecognition(); }},
         {QStringLiteral("nav.shortcuts-mouse"), QStringLiteral("shortcuts-mouse"),
          []() { return custom_outlined_icons::Keyboard(); }},
+        {QStringLiteral("nav.mouse-operations"), QStringLiteral("mouse-operations"),
+         []() { return custom_outlined_icons::WheelMouse(); }},
         {QStringLiteral("nav.desktop-tools"), QStringLiteral("desktop-tools"),
          []() { return outlined_icons::Control(); }},
         {QStringLiteral("nav.files-history"), QStringLiteral("files-history"),
@@ -5487,6 +5568,8 @@ QString shortcutConfigurationKey(GlobalShortcutAction action) {
         return QStringLiteral("global_shortcuts/screenshot_save");
     case GlobalShortcutAction::ScreenshotQuickSave:
         return QStringLiteral("global_shortcuts/screenshot_quick_save");
+    case GlobalShortcutAction::ScreenshotPinWindowToScreen:
+        return QStringLiteral("global_shortcuts/screenshot_pin_window_to_screen");
     case GlobalShortcutAction::ScreenshotFullScreen:
         return QStringLiteral("global_shortcuts/screenshot_full_screen");
     case GlobalShortcutAction::ScreenshotFocusedWindow:
@@ -5509,6 +5592,8 @@ QString shortcutConfigurationKey(GlobalShortcutAction action) {
         return QStringLiteral("global_shortcuts/split_selected_images");
     case GlobalShortcutAction::EditSelectedImages:
         return QStringLiteral("global_shortcuts/edit_selected_images");
+    case GlobalShortcutAction::CompressSelectedImages:
+        return QStringLiteral("global_shortcuts/compress_selected_images");
     case GlobalShortcutAction::OpenPinToScreenManagement:
         return QStringLiteral("global_shortcuts/open_pin_to_screen_management");
     case GlobalShortcutAction::OpenSettings:
@@ -5537,6 +5622,8 @@ QString shortcutConfigurationKey(GlobalShortcutAction action) {
 
 QString globalMouseConfigurationKey(SettingsGlobalMouseAction action) {
     switch (action) {
+    case SettingsGlobalMouseAction::Screenshot:
+        return QStringLiteral("global_mouse/screenshot");
     case SettingsGlobalMouseAction::ScreenshotCopy:
         return QStringLiteral("global_mouse/screenshot_copy");
     case SettingsGlobalMouseAction::ScreenshotPinToScreen:
@@ -5870,7 +5957,11 @@ TrayCommandManifest buildBuiltInTrayCommandManifest() {
           quick(QStringLiteral("quick.screenshot-focused-window"),
                 QT_TRANSLATE_NOOP("SettingsCatalog", "Focused window"),
                 GlobalShortcutAction::ScreenshotFocusedWindow,
-                []() { return custom_outlined_icons::ScreenshotFocusedWindow(); })}},
+                []() { return custom_outlined_icons::ScreenshotFocusedWindow(); }),
+          quick(QStringLiteral("quick.open-capture-history"),
+                QT_TRANSLATE_NOOP("SettingsCatalog", "Screenshot history"),
+                GlobalShortcutAction::OpenCaptureHistory,
+                []() { return outlined_icons::History(); })}},
         {QStringLiteral("pin-to-screen"),
          {quick(QStringLiteral("quick.pin-clipboard-content"),
                 QT_TRANSLATE_NOOP("SettingsCatalog", "Pin clipboard content to screen"),
@@ -5905,11 +5996,7 @@ TrayCommandManifest buildBuiltInTrayCommandManifest() {
                 GlobalShortcutAction::OpenScreenRecordingFolder,
                 []() { return custom_outlined_icons::RecordingFolder(); })}},
         {QStringLiteral("other"),
-         {quick(QStringLiteral("quick.open-capture-history"),
-                QT_TRANSLATE_NOOP("SettingsCatalog", "Screenshot history"),
-                GlobalShortcutAction::OpenCaptureHistory,
-                []() { return outlined_icons::History(); }),
-          quick(QStringLiteral("quick.global-canvas"),
+         {quick(QStringLiteral("quick.global-canvas"),
                 QT_TRANSLATE_NOOP("SettingsCatalog",
                                   "Full-screen canvas (enable/disable click-through)"),
                 GlobalShortcutAction::GlobalCanvas,
@@ -5926,6 +6013,10 @@ TrayCommandManifest buildBuiltInTrayCommandManifest() {
                 QT_TRANSLATE_NOOP("SettingsCatalog", "Edit selected images"),
                 GlobalShortcutAction::EditSelectedImages,
                 []() { return custom_outlined_icons::ImageEditing(); }),
+          quick(QStringLiteral("quick.compress-selected-images"),
+                QT_TRANSLATE_NOOP("SettingsCatalog", "Compress selected images"),
+                GlobalShortcutAction::CompressSelectedImages,
+                []() { return custom_outlined_icons::ImageCompression(); }),
           quick(QStringLiteral("quick.translate-selected-text"),
                 QT_TRANSLATE_NOOP("SettingsCatalog", "Translate selected text"),
                 GlobalShortcutAction::TranslateSelectedText,
@@ -6183,9 +6274,6 @@ QStringList SettingsCatalog::validationErrors() const {
                     case SettingsSelectBinding::OcrModelType:
                         expectedKey = QStringLiteral("text_recognition/model_type");
                         break;
-                    case SettingsSelectBinding::OcrDetectorResizePolicy:
-                        expectedKey = QStringLiteral("text_recognition/detector_resize_policy");
-                        break;
                     case SettingsSelectBinding::OcrTextDetectionProcessing:
                         expectedKey = QStringLiteral("text_recognition/text_detection_processing");
                         break;
@@ -6276,6 +6364,9 @@ QStringList SettingsCatalog::validationErrors() const {
                     case SettingsSelectBinding::ScreenshotCompressionLevel:
                         expectedKey = QStringLiteral("screenshot/compression_level");
                         break;
+                    case SettingsSelectBinding::HistoryRetentionMode:
+                        expectedKey = QStringLiteral("capture_history/retention_mode");
+                        break;
                     case SettingsSelectBinding::HistoryCompressionLevel:
                         expectedKey = QStringLiteral("capture_history/compression_level");
                         break;
@@ -6358,9 +6449,6 @@ QStringList SettingsCatalog::validationErrors() const {
                         std::get_if<SettingsSwitchDefinition>(&itemDefinition.payload)) {
                     QString expectedKey;
                     switch (switchDefinition->binding) {
-                    case SettingsSwitchBinding::HistoryEnabled:
-                        expectedKey = QStringLiteral("capture_history/enabled");
-                        break;
                     case SettingsSwitchBinding::PinnedHistoryEnabled:
                         expectedKey = QStringLiteral("pinned_history/enabled");
                         break;
@@ -6410,12 +6498,6 @@ QStringList SettingsCatalog::validationErrors() const {
                         expectedKey =
                             QStringLiteral("screenshot/capture_ui_in_scrolling_screenshot");
                         break;
-                    case SettingsSwitchBinding::ScreenshotShutterSoundNotification:
-                        expectedKey = QStringLiteral("screenshot/shutter_sound_notification");
-                        break;
-                    case SettingsSwitchBinding::ScreenshotSoundNotification:
-                        expectedKey = QStringLiteral("screenshot/screenshot_sound_notification");
-                        break;
                     case SettingsSwitchBinding::ScreenshotConfirmBeforeExitingViaShortcut:
                         expectedKey =
                             QStringLiteral("screenshot/confirm_before_exiting_via_shortcut");
@@ -6428,9 +6510,6 @@ QStringList SettingsCatalog::validationErrors() const {
                         break;
                     case SettingsSwitchBinding::ScreenshotCopyImageFileToClipboard:
                         expectedKey = QStringLiteral("screenshot/copy_image_file_to_clipboard");
-                        break;
-                    case SettingsSwitchBinding::ScreenshotCopyAfterPinningToScreen:
-                        expectedKey = QStringLiteral("screenshot/copy_after_pinning_to_screen");
                         break;
                     case SettingsSwitchBinding::
                         ScreenshotKeepAnnotationsEditableAfterPinningToScreen:
@@ -6573,6 +6652,7 @@ QStringList SettingsCatalog::validationErrors() const {
                 }
                 if (const auto* multi =
                         std::get_if<SettingsMultiSelectDefinition>(&itemDefinition.payload)) {
+                    QString scopedKey;
                     QString expectedKey;
                     switch (multi->binding) {
                     case SettingsMultiSelectBinding::DrawingAutomaticSelectionExcludedTools:
@@ -6584,9 +6664,14 @@ QStringList SettingsCatalog::validationErrors() const {
                     case SettingsMultiSelectBinding::TrayMenuOptions:
                         expectedKey = QStringLiteral("tray/menu_options");
                         break;
-                    case SettingsMultiSelectBinding::ScreenshotAutoSaveAfterExecution:
-                        expectedKey =
-                            QStringLiteral("screenshot/auto_save_after_execution_actions");
+                    default:
+                        if (const auto trigger = exportTriggerForBinding(multi->binding)) {
+                            expectedKey = storage::exportTaskRow(*trigger).key.toString();
+                            scopedKey = storage::exportTaskScopedKey(*trigger);
+                        }
+                        break;
+                    case SettingsMultiSelectBinding::ScreenshotShutterSoundNotification:
+                        expectedKey = QStringLiteral("screenshot/shutter_sound_notification");
                         break;
                     case SettingsMultiSelectBinding::FullscreenDisableScope:
                         expectedKey = QStringLiteral("global_shortcuts/fullscreen_disable_scope");
@@ -6605,6 +6690,10 @@ QStringList SettingsCatalog::validationErrors() const {
                     if (schemaEntry != nullptr) {
                         allowed = QSet<QString>(schemaEntry->allowedStringValues.cbegin(),
                                                 schemaEntry->allowedStringValues.cend());
+                    }
+                    if (const auto* scopedEntry = storage::ConfigurationSchema::entry(scopedKey)) {
+                        for (const auto& id : scopedEntry->allowedStringValues)
+                            allowed.insert(id);
                     }
                     if (itemDefinition.configurationKey != expectedKey || schemaEntry == nullptr ||
                         schemaEntry->valueKind != storage::ConfigurationValueKind::StringList ||
@@ -7035,6 +7124,7 @@ QStringList SettingsCatalog::validationErrors() const {
                     case SettingsCustomRenderer::PermissionInputMonitoring:
                     case SettingsCustomRenderer::PermissionMicrophone:
                     case SettingsCustomRenderer::McpStatus:
+                    case SettingsCustomRenderer::CloudSettingsSync:
                     case SettingsCustomRenderer::StorageStatus:
                         rendererSupported = true;
                         break;

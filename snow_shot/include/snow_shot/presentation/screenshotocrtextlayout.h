@@ -21,14 +21,17 @@ class ScreenshotOcrTextLayout final {
         qreal height;
         qreal firstLineIndent;
         qreal lineAdvance;
-        qreal minimumSingleLineScale;
         std::optional<ScreenshotOcrSourceTextMetrics> source;
         bool operator==(const TranslationLayout&) const = default;
     };
 
     struct SmartMergeLayout {
         QSizeF box;
-        qreal inkCap;
+        // Determines spacing and supplies a size estimate when the fitted source font is unknown.
+        qreal sourceInkThickness;
+        std::optional<qreal> sourceFontSize;
+        QVector<qreal> sourceCenters;
+        qreal sourceAdvance;
         Qt::Alignment horizontalAlignment;
         bool operator==(const SmartMergeLayout&) const = default;
     };
@@ -79,6 +82,7 @@ class ScreenshotOcrTextLayout final {
     };
     bool fitSourceRows(qreal aspectRatio);
     void fitSmartMerge(const SmartMergeLayout& geometry);
+    void positionVerticalColumns(const QVector<qreal>& lefts, qreal columnWidth);
     void updateGlyphRasterCacheability();
 
     struct VerticalGlyph {
@@ -129,7 +133,7 @@ configureScreenshotOcrTextLayout(ScreenshotOcrTextLayout& layout, const Screensh
                                  const QColor& textColor, const ScreenshotOcrTextRange& selection,
                                  QTransform* textToOutput, qreal* fittedFontPixelSize = nullptr);
 
-// Capture Original font metrics or prepare a Smart Merge overlay for geometry-based fitting.
+// Capture rendered OCR metrics before replacing the source text with its translation.
 void prepareScreenshotOcrTranslationLayout(QVector<ScreenshotOcrLine>& translation,
                                            const QVector<ScreenshotOcrLine>& source,
                                            const QVector<QVector<int>>& sourceIndices,

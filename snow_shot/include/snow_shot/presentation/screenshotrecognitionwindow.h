@@ -110,6 +110,7 @@ class ScreenshotRecognitionWindow final : public QWidget {
     void setEmbeddedPointerEventHandler(std::function<bool(QObject*, QEvent*)> handler) {
         m_embeddedPointerEventHandler = std::move(handler);
     }
+    [[nodiscard]] bool activeContentOwnsContextMenu(const QObject* watched) const;
     enum class PresentationMode {
         TopLevelWindow,
         EmbeddedChild,
@@ -128,6 +129,7 @@ class ScreenshotRecognitionWindow final : public QWidget {
         PresentationMode presentationMode = PresentationMode::TopLevelWindow;
         qreal formattedTextDevicePixelRatio = 1.0;
         bool takeFocus = true;
+        QWidget* screenshotToolbar = nullptr;
     };
 
     explicit ScreenshotRecognitionWindow(
@@ -296,7 +298,7 @@ class ScreenshotRecognitionWindow final : public QWidget {
     [[nodiscard]] QString latexPreviewStatus() const;
 #endif
     void installSelectionResizeEventFilters(QWidget* widget);
-    [[nodiscard]] bool activeContentOwnsContextMenu(const QObject* watched) const;
+
     void showOcrContextMenu(const QPoint& globalPosition);
     void showQrContextMenu(const QPoint& globalPosition);
     void showTextEditorContextMenu(const QPoint& globalPosition);
@@ -313,6 +315,9 @@ class ScreenshotRecognitionWindow final : public QWidget {
     QPointer<ScreenshotOriginalImagePreviewWindow> m_originalImagePreview;
     QPointer<QWidget> m_originalImagePreviewHost;
     QPointer<QWidget> m_originalImagePreviewTransientOwner;
+#ifdef Q_OS_WIN
+    QPointer<QWidget> m_screenshotToolbar;
+#endif
     QPointer<QWindow> m_originalImagePreviewHostHandle;
     QVector<QMetaObject::Connection> m_originalImagePreviewConnections;
     std::function<std::optional<ScreenshotOriginalImagePreviewState>()>

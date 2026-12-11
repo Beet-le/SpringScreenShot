@@ -98,7 +98,8 @@ class ScreenshotOcrController final : public QObject {
     [[nodiscard]] bool qrModeActive() const;
     [[nodiscard]] bool latexModeActive() const;
     [[nodiscard]] bool copyRecognitionToClipboard(bool endCapture = true,
-                                                  bool copyFullTextResult = false);
+                                                  bool copyFullTextResult = false,
+                                                  std::function<void(QImage)> copyImage = {});
     void scheduleCopyRecognitionAndEndCapture();
     void mergeTableSelection();
     void splitTableSelection();
@@ -184,7 +185,7 @@ class ScreenshotOcrController final : public QObject {
     std::shared_ptr<ScreenshotOcrPresentation> m_backgroundPresentation;
     Mode m_mode = Mode::Text;
     bool m_active = false;
-    bool m_copyAndEndCapture = false;
+    quint64 m_explicitCopyPublication = 0;
     quint64 m_activationId = 0;
 };
 

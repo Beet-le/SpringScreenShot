@@ -39,6 +39,7 @@
 #include <QApplication>
 #include <QCryptographicHash>
 #include <QDataStream>
+#include <QEvent>
 #include <QThreadPool>
 #include <QLocale>
 #include <QMimeData>
@@ -714,6 +715,7 @@ void ScreenshotRecognitionSessionController::seedRecognitionResults(
                                              &paragraphsToRestore, &smartMerge)
                                        : std::nullopt;
         if (sourceIndices) {
+            qApp->installEventFilter(this);
             entry.overlayTranslation.presentation = copyTextPresentation(results.translatedText);
             for (const int index : paragraphsToRestore)
                 entry.overlayTranslation.presentation->lines[index].paragraph = true;
@@ -722,6 +724,7 @@ void ScreenshotRecognitionSessionController::seedRecognitionResults(
                                                   QApplication::font(), smartMerge);
             entry.overlayTranslation.status = TextCacheEntry::TranslationStatus::Completed;
             entry.overlayTranslation.captured = true;
+            entry.overlayTranslation.complete = results.translatedTextComplete;
             entry.translationConfiguration =
                 snow_shot::storage::ScreenshotTranslationSettings().configuration();
             entry.hasTranslationConfiguration = true;
@@ -813,7 +816,10 @@ void ScreenshotRecognitionSessionController::seedRecognitionResults(
         return;
     if (!updateTextState())
         return;
-    notify(&ScreenshotRecognitionSessionController::recognitionResultsChanged);
+    if (!notify(&ScreenshotRecognitionSessionController::recognitionResultsChanged))
+        return;
+    if (textInserted && results.isValidFor(m_target.key))
+        copyPendingSourceText();
 }
 
 std::optional<ScreenshotOcrRecognitionResult>
@@ -827,6 +833,25 @@ ScreenshotRecognitionSessionController::cachedTextRecognitionResult() const {
     auto result = text->recognitionResult;
     result.filteredImage = {};
     return result;
+}
+
+QString ScreenshotRecognitionSessionController::cachedCompletedTranslationText() const {
+#if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+    const auto entry = m_textCache.constFind(m_target.key);
+    if (entry == m_textCache.cend())
+        return {};
+    if (m_translationKey == m_target.key && !m_translationInImage) {
+        return entry->translationStatus == TextCacheEntry::TranslationStatus::Completed &&
+                       entry->hasSuccessfulTranslation
+                   ? entry->successfulTranslation
+                   : QString{};
+    }
+    // A restored pin can have a completed overlay before its translation view is opened.
+    const auto& overlay = entry->overlayTranslation;
+    if (overlay.complete && overlay.presentation)
+        return snow_shot::presentation::originalOcrText(*overlay.presentation);
+#endif
+    return {};
 }
 
 ScreenshotRecognitionResults
@@ -911,6 +936,8 @@ ScreenshotRecognitionSessionController::recognitionResultsSnapshot() const {
     if (const auto entry = m_textCache.constFind(m_target.key); entry != m_textCache.cend()) {
         // Freeze partial translation independently of the source session's live requests.
         results.translatedText = copyTextPresentation(entry->overlayTranslation.presentation);
+        results.translatedTextComplete =
+            results.translatedText && entry->overlayTranslation.complete;
         if (results.translatedText && m_target.key == m_translationKey && entry->jobInImage &&
             entry->translationJob) {
             for (const int index : m_pendingTranslationUnits) {
@@ -1506,10 +1533,87 @@ void ScreenshotRecognitionSessionController::prefetchText() {
         return;
 }
 
-void ScreenshotRecognitionSessionController::activate(Mode mode) {
+bool ScreenshotRecognitionSessionController::copySourceTextToClipboard(
+    ScreenshotClipboardService::PublicationId publication, std::function<void(bool)> finished) {
+    const auto entry = m_textCache.constFind(m_target.key);
+    if (!hasTarget() || entry == m_textCache.cend() || !QApplication::clipboard())
+        return false;
+    if (!publication)
+        publication = ScreenshotClipboardService::reservePublication(QApplication::clipboard());
+    if (!ScreenshotClipboardService::publicationCurrent(publication))
+        return false;
+
+    const auto publish = [this, publication, transition = m_transitionGeneration,
+                          finished = std::move(finished)](const QString& text) {
+        if (transition != m_transitionGeneration)
+            return;
+        if (!ScreenshotClipboardService::publicationCurrent(publication)) {
+            if (finished)
+                finished(false);
+            return;
+        }
+        auto mime = std::make_unique<QMimeData>();
+        mime->setText(text);
+        const QPointer<ScreenshotRecognitionSessionController> guard(this);
+        auto handle = ScreenshotClipboardService::publishMimeData(
+            QApplication::clipboard(), this, std::move(mime), publication,
+            [this, transition, finished](const ScreenshotClipboardCommitResult& result) {
+                if (transition != m_transitionGeneration)
+                    return;
+                if (!result.succeeded() && !result.superseded &&
+                    !showStatus(result.errorString(), true))
+                    return;
+                if (finished && transition == m_transitionGeneration)
+                    finished(result.succeeded() && !result.superseded);
+            });
+        if (guard && transition == m_transitionGeneration &&
+            !ScreenshotClipboardService::publicationSuperseded(publication))
+            m_sourceCopyCommit = std::move(handle);
+        else
+            handle.cancel();
+    };
+    if (entry->formatted) {
+        publish(entry->editingSession->originalText());
+    } else {
+        const snow_shot::storage::TextRecognitionSettings settings;
+        const QString formatting = settings.defaultFormatting();
+        const QString punctuation = settings.defaultPunctuation();
+        if (formatting == QStringLiteral("smart")) {
+            prepareParagraphs(m_target.key, [publish, punctuation](const auto& grouped) {
+                publish(snow_shot::presentation::applyOcrTextTransforms(
+                    *grouped, QStringLiteral("keep"), punctuation));
+            });
+        } else {
+            publish(snow_shot::presentation::applyOcrTextTransforms(
+                entry->editingSession->originalText(), formatting, punctuation));
+        }
+    }
+    return true;
+}
+
+void ScreenshotRecognitionSessionController::copyPendingSourceText() {
+    if (m_pendingSourceCopy && hasTextResult())
+        copySourceTextToClipboard(std::exchange(m_pendingSourceCopy, 0));
+}
+
+void ScreenshotRecognitionSessionController::activate(
+    Mode mode, ScreenshotClipboardService::PublicationId copySourceOnReady) {
     const QPointer<ScreenshotRecognitionSessionController> lifetime(this);
     if (!snow_shot::app::editionRecognitionModeAvailable(static_cast<int>(mode)))
         return;
+    if (copySourceOnReady &&
+        (mode != Mode::Text || !hasTarget() ||
+         (!m_textCache.contains(m_target.key) &&
+          (!m_recognition || !screenshotOcrImageWithinPixelLimit(m_target.image.size())))))
+        return;
+    m_sourceCopyCommit.cancel();
+    m_pendingSourceCopy = copySourceOnReady;
+    if (copySourceOnReady && m_active && m_mode == Mode::Text && !editing() && !translating() &&
+        !showOriginalImage() && ownsContentAttachment() &&
+        (hasTextResult() || m_textRequestToken)) {
+        copyPendingSourceText();
+        return;
+    }
     const auto transition = ++m_transitionGeneration;
     m_uiPublicationEnabled = true;
     if (m_active && m_mode == mode &&
@@ -1582,7 +1686,7 @@ void ScreenshotRecognitionSessionController::activate(Mode mode) {
             return;
         return;
     }
-    if (!m_active || mode != m_mode) {
+    if (!m_active || mode != m_mode || copySourceOnReady) {
         if (!notify(&ScreenshotRecognitionSessionController::setShowOriginalImage, false))
             return;
     }
@@ -1740,11 +1844,14 @@ void ScreenshotRecognitionSessionController::activate(Mode mode) {
         return;
     if (!lifetime || transition != m_transitionGeneration)
         return;
-    if (!updateTextState())
+    if (!updateTextState() || transition != m_transitionGeneration)
         return;
+    copyPendingSourceText();
 }
 
 void ScreenshotRecognitionSessionController::deactivate() {
+    m_pendingSourceCopy = 0;
+    m_sourceCopyCommit.cancel();
     const QPointer<ScreenshotRecognitionSessionController> lifetime(this);
     const auto transition = ++m_transitionGeneration;
     if (content() && m_active && m_mode == Mode::Table)
@@ -2592,10 +2699,9 @@ void ScreenshotRecognitionSessionController::applyTextTargetLanguage(const QStri
     const QPointer<ScreenshotRecognitionSessionController> lifetime(this);
     if (m_translationService == nullptr)
         return;
-    auto preferences = m_translationService->preferences();
-    if (preferences.targetLanguage != language) {
-        preferences.targetLanguage = language;
-        const bool saved = m_translationService->savePreferences(preferences);
+    if (m_translationService->preferences().targetLanguage != language) {
+        const bool saved =
+            m_translationService->savePreferenceChanges({.targetLanguage = language});
         if (!lifetime || !m_translationService)
             return;
         if (!saved)
@@ -2623,10 +2729,8 @@ void ScreenshotRecognitionSessionController::applyTextTranslationService(const Q
     const QPointer<ScreenshotRecognitionSessionController> lifetime(this);
     if (m_translationService == nullptr)
         return;
-    auto preferences = m_translationService->preferences();
-    if (preferences.modelId != service) {
-        preferences.modelId = service;
-        const bool saved = m_translationService->savePreferences(preferences);
+    if (m_translationService->preferences().modelId != service) {
+        const bool saved = m_translationService->savePreferenceChanges({.modelId = service});
         if (!lifetime || !m_translationService)
             return;
         if (!saved)
@@ -2671,7 +2775,8 @@ void ScreenshotRecognitionSessionController::openTranslationSettings() {
                 if (!notify(&ScreenshotRecognitionSessionController::beginTextTranslation))
                     return;
             }
-        });
+        },
+        m_actions.translationSettingsModality);
     connect(m_translationSettingsModal, &adqt::widgets::AdModal::finished, this,
             [this] { m_translationSettingsModal = nullptr; });
 #endif
@@ -2722,8 +2827,10 @@ void ScreenshotRecognitionSessionController::startTranslation() {
     const QString key = m_translationKey;
     const quint64 generation = ++m_translationGeneration;
     const bool inImage = m_translationInImage;
-    if (inImage)
+    if (inImage) {
         it->overlayTranslation.failureReported = false;
+        it->overlayTranslation.complete = false;
+    }
     if (it->translationJob != nullptr && it->jobInImage != inImage) {
         it->translationJob->cancel();
         it->translationJob->deleteLater();
@@ -2791,8 +2898,14 @@ void ScreenshotRecognitionSessionController::startTranslation() {
         if (generation != m_translationGeneration)
             return;
         if (inImage) {
-            if (!notify(&ScreenshotRecognitionSessionController::reportOverlayTranslationFailure))
-                return;
+            const auto entry = m_textCache.find(key);
+            if (entry != m_textCache.end() &&
+                entry->overlayTranslation.status == TextCacheEntry::TranslationStatus::Completed) {
+                entry->overlayTranslation.complete = true;
+                notify(&ScreenshotRecognitionSessionController::translationCompleted);
+            } else {
+                notify(&ScreenshotRecognitionSessionController::reportOverlayTranslationFailure);
+            }
         } else if (!notify(&ScreenshotRecognitionSessionController::handleTranslationFinished,
                            generation, key, job->result()))
             return;
@@ -2801,6 +2914,34 @@ void ScreenshotRecognitionSessionController::startTranslation() {
 #endif
 }
 
+#if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+bool ScreenshotRecognitionSessionController::eventFilter(QObject* watched, QEvent* event) {
+    if (event->type() == QEvent::ApplicationFontChange && watched == qApp) {
+        // Update before Qt delivers the font change to the canvas and pinned text layers.
+        // The existing presentation retains its translation job, selection and captured text.
+        const QFont font = QApplication::font();
+        bool displayedLayoutChanged = false;
+        for (auto& entry : m_textCache) {
+            entry.overlayLayouts.clear();
+            entry.overlayLayoutFont = font;
+            const auto& overlay = entry.overlayTranslation.presentation;
+            if (!overlay || !entry.presentation)
+                continue;
+            bool smartMerge = false;
+            if (const auto indices = snow_shot::presentation::ocrTranslationSourceIndices(
+                    *overlay, *entry.presentation, nullptr, &smartMerge)) {
+                prepareScreenshotOcrTranslationLayout(overlay->lines, entry.presentation->lines,
+                                                      *indices, font, smartMerge);
+                displayedLayoutChanged |= overlay == m_presentation;
+            }
+        }
+        if (displayedLayoutChanged && !m_destroying && canPublishUi())
+            emit translationTypographyChanged();
+    }
+    return false;
+}
+#endif
+
 bool ScreenshotRecognitionSessionController::showOverlayTranslation() {
 #if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
     const auto generation = m_translationGeneration;
@@ -2808,6 +2949,7 @@ bool ScreenshotRecognitionSessionController::showOverlayTranslation() {
     auto entry = m_textCache.find(key);
     if (entry == m_textCache.end() || !entry->presentation)
         return true;
+    qApp->installEventFilter(this);
     const auto configuration = snow_shot::storage::ScreenshotTranslationSettings().configuration();
     const QFont font = QApplication::font();
     if (entry->overlayLayoutFont != font) {
@@ -3089,6 +3231,8 @@ void ScreenshotRecognitionSessionController::handleTranslationFinished(
     }
     if (!updateTextState())
         return;
+    if (result.succeeded())
+        notify(&ScreenshotRecognitionSessionController::translationCompleted);
 #else
     Q_UNUSED(generation)
     Q_UNUSED(key)
@@ -3242,6 +3386,22 @@ bool ScreenshotRecognitionSessionController::originalImageVisible() const {
     return m_active && m_mode == Mode::Text && !editing() && !m_showOriginalImage;
 }
 
+std::optional<ScreenshotRecognitionImageSnapshot>
+ScreenshotRecognitionSessionController::imageExportSnapshot(
+    QImage image, const QRectF& canvasRect, QImage filteredImage, const QRectF& filteredCanvasRect,
+    const ScreenshotResultStyle& style) const {
+    const auto* view = content();
+    if (!view || !originalImageVisible() ||
+        !snow_shot::storage::TextRecognitionSettings().saveRecognitionResultAsImage())
+        return std::nullopt;
+
+    auto snapshot = view->imageSnapshot(std::move(image), canvasRect, std::move(filteredImage),
+                                        filteredCanvasRect, style);
+    if (snapshot)
+        snapshot->displayedBackgroundOnly = true;
+    return snapshot;
+}
+
 bool ScreenshotRecognitionSessionController::hasTextResult() const {
     const QString key = m_textCacheKey.isEmpty() ? m_target.key : m_textCacheKey;
     return !key.isEmpty() && m_textCache.contains(key);
@@ -3305,6 +3465,8 @@ ScreenshotRecognitionSessionController::fileExportSnapshot() {
     switch (m_mode) {
 #if SNOW_SHOT_ENABLE_DOCUMENT_RECOGNITION
     case Mode::Document: {
+        if (m_documentRequestToken != 0 || m_documentParsing)
+            return std::nullopt;
         ScreenshotRecognitionFileSnapshot snapshot;
         snapshot.kind = ScreenshotRecognitionFileKind::DocumentWord;
         snapshot.document = cachedDocument(m_target.key);
@@ -3610,6 +3772,7 @@ void ScreenshotRecognitionSessionController::startTextRecognition(
     if (!updateBusyState())
         return;
     if (m_textRequestToken == 0 && !*callbackCompleted) {
+        m_pendingSourceCopy = 0;
         if (m_active || m_textModelDownloadShown) {
             if (!showStatus(tr("Text recognition request could not be prepared"), true))
                 return;
@@ -4376,6 +4539,7 @@ void ScreenshotRecognitionSessionController::handleTextOutput(
         return;
     m_textModelDownloadInProgress = false;
     if (!output.error.isEmpty() || output.presentation == nullptr) {
+        m_pendingSourceCopy = 0;
         if ((m_active && m_mode == Mode::Text) || modelDownloadWasShown) {
             if (!showStatus(output.error.isEmpty() ? tr("Text recognition failed") : output.error,
                             true))
@@ -4421,7 +4585,10 @@ void ScreenshotRecognitionSessionController::handleTextOutput(
         return;
     if (!updateTextState())
         return;
-    notify(&ScreenshotRecognitionSessionController::recognitionResultsChanged);
+    if (!notify(&ScreenshotRecognitionSessionController::recognitionResultsChanged))
+        return;
+    if (key == m_target.key)
+        copyPendingSourceText();
 }
 
 void ScreenshotRecognitionSessionController::handleTableOutput(
@@ -4716,6 +4883,8 @@ bool ScreenshotRecognitionSessionController::canPublishUi() const {
 }
 
 void ScreenshotRecognitionSessionController::retireContentAttachment() {
+    m_pendingSourceCopy = 0;
+    m_sourceCopyCommit.cancel();
     ++m_transitionGeneration;
     m_uiPublicationEnabled = false;
     QObject::disconnect(m_recognitionRetryConnection);
@@ -5280,6 +5449,8 @@ bool ScreenshotRecognitionSessionController::showStatus(QString message, bool er
 }
 
 void ScreenshotRecognitionSessionController::cancelOutstandingRequests() {
+    m_pendingSourceCopy = 0;
+    m_sourceCopyCommit.cancel();
     cancelParagraphPreparations();
     if (!cancelTranslationRequests())
         return;
@@ -5351,6 +5522,7 @@ void ScreenshotRecognitionSessionController::handleRecognitionProviderDestroyed(
     case Mode::Html:
         return;
     case Mode::Text:
+        m_pendingSourceCopy = 0;
         requestWasPending = m_textRequestToken != 0;
         m_textRequestToken = 0;
         m_textRenderRequestToken = 0;
