@@ -413,8 +413,7 @@ void projectLinksAreExplicitAccessibleAndRecoverable() {
     require(scroll->viewport()->rect().contains(
                 QRect(error->mapTo(scroll->viewport(), QPoint()), error->size())),
             "link failures are scrolled into view after the narrow layout has settled");
-    for (const QString& locale :
-         {QStringLiteral("en_US"), QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+    for (const QString& locale : {QStringLiteral("zh_CN")}) {
         QTranslator translator;
         require(translator.load(QStringLiteral(SNOW_SHOT_TEST_TRANSLATIONS_DIR) +
                                 QStringLiteral("/snow_shot_%1.qm").arg(locale)),
@@ -452,8 +451,6 @@ void websiteLinksFollowApplicationLanguage() {
     const std::pair<const char*, bool> locales[] = {
         {"en_US", false},
         {"zh_CN", true},
-        {"zh_TW", true},
-        {"ru", false},
     };
     for (const auto& [locale, chinese] : locales) {
         require(languages.setLanguage(QString::fromLatin1(locale)), "select the About language");
@@ -646,8 +643,7 @@ void updateStatesFitTheVersionPanel() {
     for (const auto appearance : {styles::ThemeAppearance::Light, styles::ThemeAppearance::Dark}) {
         styles::ThemeManager::instance().setThemeAppearance(appearance);
         const auto colors = styles::ThemeManager::instance().themeColorScheme().map;
-        for (const QString& locale :
-             {QStringLiteral("en_US"), QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+        for (const QString& locale : {QStringLiteral("zh_CN")}) {
             QTranslator translator;
             require(translator.load(QStringLiteral(SNOW_SHOT_TEST_TRANSLATIONS_DIR) +
                                     QStringLiteral("/snow_shot_%1.qm").arg(locale)),

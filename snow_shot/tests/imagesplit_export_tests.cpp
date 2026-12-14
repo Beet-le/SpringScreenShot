@@ -497,7 +497,7 @@ void failuresRetranslate() {
     indexed.errorSource = QStringLiteral("Image %1 could not be saved: %2");
     indexed.errorArguments = {QStringLiteral("7"), QStringLiteral("native detail")};
     indexed.error = indexed.errorMessage();
-    for (const auto* catalog : {":/i18n/snow_shot_zh_CN.qm", ":/i18n/snow_shot_zh_TW.qm"}) {
+    for (const auto* catalog : {":/i18n/snow_shot_zh_CN.qm"}) {
         QTranslator translator;
         require(translator.load(QString::fromLatin1(catalog)),
                 "export failures require complete Chinese translation catalogs");

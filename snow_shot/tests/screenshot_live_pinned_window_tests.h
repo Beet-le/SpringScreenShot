@@ -1035,7 +1035,7 @@ void statusFitsConstrainedContent() {
     QCoreApplication::removeTranslator(&expanded);
     QCoreApplication::sendEvent(&window, &languageChange);
 
-    for (const auto* locale : {"zh_CN", "zh_TW"}) {
+    for (const auto* locale : {"zh_CN"}) {
         QTranslator translator;
         require(
             translator.load(QStringLiteral(":/i18n/snow_shot_%1.qm").arg(QLatin1String(locale))),

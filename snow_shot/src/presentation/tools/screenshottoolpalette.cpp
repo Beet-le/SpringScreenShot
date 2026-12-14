@@ -5939,7 +5939,11 @@ void ScreenshotToolPalette::ensureDrawingToolGroupPopover(adqt::widgets::AdButto
                                    QStringLiteral("distance"), QStringLiteral("angle")} ||
             items == QSet<QString>{QStringLiteral("arrow"), QStringLiteral("line"),
                                    QStringLiteral("distance"), QStringLiteral("angle"),
-                                   QStringLiteral("bracket")}) {
+                                   QStringLiteral("bracket")} ||
+            items ==
+                QSet<QString>{QStringLiteral("arrow"), QStringLiteral("line"),
+                              QStringLiteral("distance"), QStringLiteral("angle"),
+                              QStringLiteral("bracket"), QStringLiteral("speech-bubble")}) {
             config.contentObjectName = QStringLiteral("screenshotArrowLinePopoverContent");
         } else if (items ==
                    QSet<QString>{QStringLiteral("highlighter"), QStringLiteral("spotlight")}) {
@@ -6642,7 +6646,11 @@ void ScreenshotToolPalette::applyMainToolbarLayout(bool notify) {
                                             QStringLiteral("distance"), QStringLiteral("angle")} ||
                 groupItems == QSet<QString>{QStringLiteral("arrow"), QStringLiteral("line"),
                                             QStringLiteral("distance"), QStringLiteral("angle"),
-                                            QStringLiteral("bracket")};
+                                            QStringLiteral("bracket")} ||
+                groupItems ==
+                    QSet<QString>{QStringLiteral("arrow"), QStringLiteral("line"),
+                                  QStringLiteral("distance"), QStringLiteral("angle"),
+                                  QStringLiteral("bracket"), QStringLiteral("speech-bubble")};
             const bool highlightGroup = groupItems == highlightItems;
             group.trigger->setObjectName(
                 arrowLineGroup   ? QStringLiteral("screenshotArrowLineButton")

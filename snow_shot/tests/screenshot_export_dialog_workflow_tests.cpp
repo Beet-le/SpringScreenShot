@@ -2412,7 +2412,7 @@ void sizeUnits(QWidget& owner, const QTemporaryDir& temp) {
     captureExportTestWindow(modal, QStringLiteral("export-percentage"));
     const auto translationDir = qEnvironmentVariable("SNOW_EXPORT_TEST_TRANSLATION_DIR");
     if (!translationDir.isEmpty()) {
-        for (const auto& language : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+        for (const auto& language : {QStringLiteral("zh_CN")}) {
             QTranslator catalog;
             require(
                 catalog.load(

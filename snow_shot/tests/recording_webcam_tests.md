@@ -105,7 +105,7 @@ Interrupted startup and automation-to-manual transitions preserve the same rules
 
 From `snow_shot/rust/snow-shot-mcp`, run `cargo test recording_` for both-edition
 manifest consistency and webcam option validation. New UI text is translated
-in the annotation and recording catalogs for en_US, zh_CN, and zh_TW.
+in the annotation and recording catalogs (zh_CN).
 The two `MacOSBundleMetadata` product-metadata tests in
 `scripts/test-macos-build-support.py` verify the camera usage key and all six
 localized permission resources without requiring macOS.

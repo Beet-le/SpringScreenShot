@@ -647,7 +647,7 @@ void runImageCompressionTests() {
                                                    ? QStringLiteral("compression-dark")
                                                    : QStringLiteral("compression-light"));
             }
-            for (const auto& locale : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+            for (const auto& locale : {QStringLiteral("zh_CN")}) {
                 QTranslator translator;
                 require(translator.load(QStringLiteral(":/i18n/snow_shot_%1.qm").arg(locale)) &&
                             QApplication::installTranslator(&translator),

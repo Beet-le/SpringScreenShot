@@ -423,7 +423,7 @@ void emptySelectionsAndFailuresKeepWindowOpen() {
                 "selection query failures show an in-window message and keep stitching open");
         if (error == platform::SelectedFileError::QueryFailed) {
             auto& languages = LanguageManager::instance();
-            for (const auto* locale : {"zh_CN", "zh_TW"}) {
+            for (const auto* locale : {"zh_CN"}) {
                 require(languages.setLanguage(QString::fromLatin1(locale)),
                         "switch the selected-file error language");
                 flushEvents();
@@ -1084,7 +1084,7 @@ void outputDescriptionsInFooter() {
     checkLayout();
     controlThemes.clearScopeOverride(window.editor());
     auto& languages = LanguageManager::instance();
-    for (const auto* locale : {"zh_CN", "zh_TW"}) {
+    for (const auto* locale : {"zh_CN"}) {
         require(languages.setLanguage(QString::fromLatin1(locale)),
                 "switch collage footer language");
         flushEvents();
@@ -1784,7 +1784,7 @@ void localizedFileDialogsListAllSupportedImages() {
         require(file.open(QIODevice::WriteOnly) && file.write("filter fixture") > 0,
                 "write file-dialog listing fixtures");
     }
-    for (const auto* locale : {"en_US", "zh_CN", "zh_TW"}) {
+    for (const auto* locale : {"zh_CN"}) {
         QTranslator translator;
         require(translator.load(
                     QStringLiteral(":/i18n/snow_shot_%1.qm").arg(QString::fromLatin1(locale))),
@@ -2018,7 +2018,7 @@ void rememberedSettingsMergeWithoutChangingOpenWindows(const QString& configurat
 }
 
 void localizedLayoutControlsUpdateAndRememberSettings() {
-    for (const auto* locale : {"en_US", "zh_CN", "zh_TW"}) {
+    for (const auto* locale : {"zh_CN"}) {
         resetSettings();
         QTranslator translator;
         require(translator.load(

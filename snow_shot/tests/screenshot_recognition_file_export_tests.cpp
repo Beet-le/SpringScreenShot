@@ -595,8 +595,7 @@ void overwriteButtonsFollowSelectedLanguage() {
         const char* sheetName;
     };
     for (const Case& test : {Case{"en_US", "Replace", "Cancel", "Excel workbook (*.xlsx)", "Table"},
-                             Case{"zh_CN", "替换", "取消", "Excel 工作簿 (*.xlsx)", "表格"},
-                             Case{"zh_TW", "取代", "取消", "Excel 活頁簿 (*.xlsx)", "表格"}}) {
+                             Case{"zh_CN", "替换", "取消", "Excel 工作簿 (*.xlsx)", "表格"}}) {
         QTranslator translator;
         require(translator.load(
                     QStringLiteral(":/i18n/snow_shot_%1.qm").arg(QString::fromLatin1(test.locale))),

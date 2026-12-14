@@ -69,8 +69,8 @@ void distanceToolsParticipateInConfiguration() {
     using namespace snow_shot;
     const auto positions = presentation::toolbar_layout::defaultPositions();
     require(positions.contains({QStringLiteral("bracket"), QStringLiteral("angle"),
-                                QStringLiteral("distance"), QStringLiteral("line"),
-                                QStringLiteral("arrow")}),
+                                QStringLiteral("speech-bubble"), QStringLiteral("distance"),
+                                QStringLiteral("line"), QStringLiteral("arrow")}),
             "distance joins the arrow and line stack without changing its arrow trigger");
     const auto defaults = storage::DrawingShortcutSettings().allShortcuts();
     require(defaults.contains(QStringLiteral("distance")) &&
@@ -108,7 +108,8 @@ void distanceToolsParticipateInConfiguration() {
                 QJsonObject{{QStringLiteral("positions"), defaultsWithHiddenTool},
                             {QStringLiteral("hidden"), QJsonArray{QStringLiteral("eraser")}}}) &&
                 toolbar.layout(kind).positions.contains(
-                    {QStringLiteral("bracket"), QStringLiteral("angle"), QStringLiteral("distance"),
+                    {QStringLiteral("bracket"), QStringLiteral("angle"),
+                     QStringLiteral("speech-bubble"), QStringLiteral("distance"),
                      QStringLiteral("line"), QStringLiteral("arrow")}) &&
                 toolbar.layout(kind).hidden == QStringList{QStringLiteral("eraser")},
             "a previous default layout upgrades its stack while preserving another hidden tool");

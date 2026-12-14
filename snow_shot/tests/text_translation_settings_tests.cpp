@@ -189,8 +189,8 @@ void contracts(QApplication& app) {
         require(add->text() != QStringLiteral("Add configuration") &&
                     modal->windowTitle() != QStringLiteral("Add configuration"),
                 "open editor and page retranslate");
-        require(presentation::LanguageManager::instance().setLanguage(QStringLiteral("zh_TW")),
-                "Traditional Chinese");
+        require(presentation::LanguageManager::instance().setLanguage(QStringLiteral("en_US")),
+                "source language");
         settle();
         AdButton currentFocus(&page);
         currentFocus.show();
@@ -273,7 +273,7 @@ void contracts(QApplication& app) {
                     "DeepLX explains optional Bearer authentication");
             deepLXSecret->setText(QStringLiteral("access-token"));
             for (const auto& language :
-                 {QStringLiteral("zh_CN"), QStringLiteral("zh_TW"), QStringLiteral("en_US")}) {
+                 {QStringLiteral("zh_CN"), QStringLiteral("en_US")}) {
                 require(presentation::LanguageManager::instance().setLanguage(language),
                         "switch DeepLX editor language");
                 settle();

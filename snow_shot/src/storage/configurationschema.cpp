@@ -310,14 +310,13 @@ QJsonArray jsonArray(const QVector<QStringList>& values) {
 constexpr SchemaString defaultDrawingToolbarPositionsGroup0[] = {u"select"};
 constexpr SchemaString defaultDrawingToolbarPositionsGroup1[] = {u"select-separator"};
 constexpr SchemaString defaultDrawingToolbarPositionsGroup2[] = {u"shape"};
-constexpr SchemaString defaultDrawingToolbarPositionsGroup3[] = {u"bracket", u"angle", u"distance",
-                                                                 u"line", u"arrow"};
+constexpr SchemaString defaultDrawingToolbarPositionsGroup3[] = {
+    u"bracket", u"angle", u"speech-bubble", u"distance", u"line", u"arrow"};
 constexpr SchemaString defaultDrawingToolbarPositionsGroup4[] = {u"free-draw"};
 constexpr SchemaString defaultDrawingToolbarPositionsGroup5[] = {u"magnifier", u"spotlight",
                                                                  u"highlighter"};
 constexpr SchemaString defaultDrawingToolbarPositionsGroup6[] = {u"text"};
-constexpr SchemaString defaultDrawingToolbarPositionsGroup7[] = {u"speech-bubble",
-                                                                 u"serial-number"};
+constexpr SchemaString defaultDrawingToolbarPositionsGroup7[] = {u"serial-number"};
 constexpr SchemaString defaultDrawingToolbarPositionsGroup8[] = {u"filter"};
 constexpr SchemaString defaultDrawingToolbarPositionsGroup9[] = {u"eraser"};
 constexpr SchemaString defaultDrawingToolbarPositionsGroup10[] = {u"watermark"};
@@ -2565,6 +2564,21 @@ normalizeToolbarLayout(const QJsonValue& value, const QStringList& itemIds,
         positions = visibleDefaults(defaultPositions);
         for (const QString& id : missingAnnotations)
             positioned.insert(id);
+    }
+    // Speech Bubble used to share the Serial Number stack; upgrade unchanged defaults.
+    if (known.contains(QStringLiteral("speech-bubble")) &&
+        known.contains(QStringLiteral("serial-number"))) {
+        auto previousBubbleDefaults = defaultPositions;
+        for (auto& position : previousBubbleDefaults) {
+            position.removeAll(QStringLiteral("speech-bubble"));
+            if (position.contains(QStringLiteral("serial-number"))) {
+                position.prepend(QStringLiteral("speech-bubble"));
+            }
+        }
+        if (positions == visibleDefaults(previousBubbleDefaults)) {
+            positions = visibleDefaults(defaultPositions);
+            positioned.insert(QStringLiteral("speech-bubble"));
+        }
     }
     if (legacyDefaults && app::edition::isMini &&
         known.contains(QStringLiteral("text-recognition")) &&

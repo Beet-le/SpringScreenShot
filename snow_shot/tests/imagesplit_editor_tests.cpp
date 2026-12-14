@@ -208,7 +208,7 @@ void emptyImageShowsUploadSurface() {
         }
     }
     themes.setConfig(original);
-    for (const auto* locale : {"en_US", "zh_CN", "zh_TW"}) {
+    for (const auto* locale : {"zh_CN"}) {
         QTranslator translator;
         require(translator.load(
                     QStringLiteral(":/i18n/snow_shot_%1.qm").arg(QString::fromLatin1(locale))),
@@ -327,7 +327,7 @@ void overlayDamageMatchesFreshRendering() {
         pump();
         CanvasPaintObserver observer;
         canvas.installEventFilter(&observer);
-        for (const auto* locale : {"en_US", "zh_CN", "zh_TW"}) {
+        for (const auto* locale : {"zh_CN"}) {
             QTranslator translator;
             require(translator.load(
                         QStringLiteral(":/i18n/snow_shot_%1.qm").arg(QString::fromLatin1(locale))),
@@ -442,7 +442,7 @@ void defaultsConditionalControlsAndActions() {
                 form->field(QStringLiteral("size"))->itemHidden(),
             "Smart splitting must show the same count controls as Equal splitting");
     const auto smartState = document.state();
-    for (const auto* locale : {"en_US", "zh_CN", "zh_TW"}) {
+    for (const auto* locale : {"zh_CN"}) {
         QTranslator translator;
         require(translator.load(
                     QStringLiteral(":/i18n/snow_shot_%1.qm").arg(QString::fromLatin1(locale))),
@@ -686,7 +686,7 @@ void overlapControlValidationAndHistory() {
     require(!overlap->isEnabled(), "exporting disables overlap editing");
     editor.setExportBusy(false);
     require(overlap->isEnabled(), "overlap editing resumes after busy operations");
-    for (const auto* locale : {"en_US", "zh_CN", "zh_TW"}) {
+    for (const auto* locale : {"zh_CN"}) {
         QTranslator translator;
         require(translator.load(
                     QStringLiteral(":/i18n/snow_shot_%1.qm").arg(QString::fromLatin1(locale))),
@@ -1158,7 +1158,7 @@ void dragFeedbackUsesUploadSurface() {
         }
     }
     themes.setConfig(originalTheme);
-    for (const auto* language : {"en_US", "zh_CN", "zh_TW"}) {
+    for (const auto* language : {"zh_CN"}) {
         QTranslator translator;
         require(translator.load(
                     QStringLiteral(":/i18n/snow_shot_%1.qm").arg(QString::fromLatin1(language))),
@@ -1587,7 +1587,7 @@ void fittedPreviewReservesOnlyRulerWidth() {
     for (const QSize size : {QSize(1200, 300), QSize(1200, 900)}) {
         document.setImage(image(size));
         const auto state = document.state();
-        for (const auto* locale : {"en_US", "zh_CN", "zh_TW"}) {
+        for (const auto* locale : {"zh_CN"}) {
             QTranslator translator;
             require(translator.load(
                         QStringLiteral(":/i18n/snow_shot_%1.qm").arg(QString::fromLatin1(locale))),
@@ -1789,7 +1789,7 @@ void splitPositionBadgesFollowRulers() {
                             "both axes must show full-width horizontal coordinate hints");
                 }
             };
-            for (const auto* locale : {"en_US", "zh_CN", "zh_TW"}) {
+            for (const auto* locale : {"zh_CN"}) {
                 QTranslator translator;
                 require(
                     translator.load(

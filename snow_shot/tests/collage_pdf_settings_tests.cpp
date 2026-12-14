@@ -263,9 +263,8 @@ void imageSizeSelection() {
                 document.pdfSettings() == settings && !custom->isVisible() &&
                 !orientation->isVisible() && !margin->isVisible(),
             "image size is selectable and hides inactive paper controls without changing values");
-    const std::array<const char*, 3> locales{"en_US", "zh_CN", "zh_TW"};
-    const std::array expected{QStringLiteral("Image size"), QStringLiteral("图像大小"),
-                              QStringLiteral("影像大小")};
+    const std::array<const char*, 2> locales{"en_US", "zh_CN"};
+    const std::array expected{QStringLiteral("Image size"), QStringLiteral("图像大小")};
     for (std::size_t index = 0; index < locales.size(); ++index) {
         QTranslator translator;
         require(
@@ -629,7 +628,7 @@ void fieldEditsMergeAndRetranslate() {
     auto* quality = control<AdSlider>(firstEditor, "collagePdfImageQuality");
     margin->setText(QStringLiteral("-2.25"));
     const auto persisted = store.readPdf();
-    for (const auto* locale : {"en_US", "zh_CN", "zh_TW"}) {
+    for (const auto* locale : {"en_US", "zh_CN"}) {
         QTranslator translator;
         require(translator.load(
                     QStringLiteral(":/i18n/snow_shot_%1.qm").arg(QString::fromLatin1(locale))),

@@ -222,8 +222,8 @@ void scrollingInterfacePromptChoices(const QString& devicePath) {
         const QString snapshotDirectory =
             qEnvironmentVariable("SNOW_SHOT_SCROLLING_SETTINGS_SNAPSHOT_DIR");
         auto& language = snow_shot::presentation::LanguageManager::instance();
-        for (const auto& locale : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW"),
-                                   QStringLiteral("ru"), QStringLiteral("en_US")}) {
+        for (const auto& locale :
+             {QStringLiteral("zh_CN"), QStringLiteral("en_US")}) {
             require(language.setLanguage(locale), "load the confirmation language");
             QCoreApplication::processEvents();
             require(dialog->windowTitle() == QCoreApplication::translate(

@@ -1533,17 +1533,14 @@ void builtInCatalogIsCompleteAndValid() {
     const auto* importConfiguration =
         catalog.item({QStringLiteral("files-history"), QStringLiteral("storage-status"),
                       QStringLiteral("configuration.import")});
-    require(configurationSection != nullptr &&
-                configurationSection->items.constFirst().id == u"storage.cloud-settings-sync",
-            "cloud settings sync is the first data storage row in the full edition");
     require(configurationSection != nullptr && exportConfiguration != nullptr &&
                 importConfiguration != nullptr &&
-                configurationSection->items.at(1).id == exportConfiguration->id &&
-                configurationSection->items.at(2).id == importConfiguration->id &&
-                configurationSection->items.at(3).id == QStringLiteral("storage.status") &&
+                configurationSection->items.constFirst().id == exportConfiguration->id &&
+                configurationSection->items.at(1).id == importConfiguration->id &&
+                configurationSection->items.at(2).id == QStringLiteral("storage.status") &&
                 exportConfiguration->configurationKey.isEmpty() &&
                 importConfiguration->configurationKey.isEmpty(),
-            "export and import precede the storage-directory widget");
+            "account-disabled builds start storage actions with export and import");
     require(catalog.item({QStringLiteral("files-history"), QStringLiteral("storage-status"),
                           QStringLiteral("storage.clear-thumbnails")}) == nullptr,
             "retired thumbnail cache cleanup must not appear in settings");
@@ -4410,18 +4407,20 @@ int main(int argc, char** argv) {
         const auto& catalog = settings::builtInSettingsRegistry().catalog();
         const auto* section =
             catalog.section(QStringLiteral("files-history"), QStringLiteral("storage-status"));
-        require(section && section->items.size() == 6 &&
-                    section->items.at(0).id == u"storage.cloud-settings-sync" &&
-                    section->items.at(1).id == u"configuration.export" &&
-                    section->items.at(2).id == u"configuration.import" &&
-                    section->items.at(3).id == u"storage.status" &&
-                    section->items.at(4).id == u"storage.export-logs" &&
-                    section->items.at(5).id == u"storage.clear-recording-temp",
-                "cloud settings sync leads the data storage category");
+        require(section && section->items.size() == 5 &&
+                    section->items.at(0).id == u"configuration.export" &&
+                    section->items.at(1).id == u"configuration.import" &&
+                    section->items.at(2).id == u"storage.status" &&
+                    section->items.at(3).id == u"storage.export-logs" &&
+                    section->items.at(4).id == u"storage.clear-recording-temp",
+                "account-disabled builds omit cloud settings sync from data storage");
+        require(!catalog.item({QStringLiteral("files-history"), QStringLiteral("storage-status"),
+                               QStringLiteral("storage.cloud-settings-sync")}),
+                "cloud settings sync stays absent without account support");
         require(!catalog.item({QStringLiteral("files-history"), QStringLiteral("storage-status"),
                                QStringLiteral("storage.clear-thumbnails")}),
                 "retired thumbnail cache cleanup stays absent from the catalog");
-        const auto& exportItem = section->items.at(4);
+        const auto& exportItem = section->items.at(3);
         const auto* exportAction =
             std::get_if<settings::SettingsActionDefinition>(&exportItem.payload);
         require(exportItem.title.translated() == u"Export logs" && exportAction &&
@@ -4435,7 +4434,7 @@ int main(int argc, char** argv) {
                 "log export is discoverable by its title");
 #ifdef Q_OS_WIN
         require(section->title.translated() == u"Data storage" &&
-                    section->items.at(3).title.translated() == u"Data storage",
+                    section->items.at(2).title.translated() == u"Data storage",
                 "storage cleanup retains the Windows data-directory control");
 #else
         require(section->title.translated() == u"Data storage", "storage cleanup is discoverable");

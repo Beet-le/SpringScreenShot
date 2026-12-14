@@ -418,12 +418,12 @@ editorDescriptors(storage::ScreenshotToolbarLayoutKind kind) {
         {QStringLiteral("select")},
         {QStringLiteral("select-separator")},
         {QStringLiteral("shape")},
-        {QStringLiteral("bracket"), QStringLiteral("angle"), QStringLiteral("distance"),
-         QStringLiteral("line"), QStringLiteral("arrow")},
+        {QStringLiteral("bracket"), QStringLiteral("angle"), QStringLiteral("speech-bubble"),
+         QStringLiteral("distance"), QStringLiteral("line"), QStringLiteral("arrow")},
         {QStringLiteral("free-draw")},
         {QStringLiteral("magnifier"), QStringLiteral("spotlight"), QStringLiteral("highlighter")},
         {QStringLiteral("text")},
-        {QStringLiteral("speech-bubble"), QStringLiteral("serial-number")},
+        {QStringLiteral("serial-number")},
         {QStringLiteral("filter")},
         {QStringLiteral("eraser")},
         {QStringLiteral("watermark")},
@@ -797,6 +797,36 @@ normalizedLayout(const storage::ScreenshotToolbarLayout& input, const QStringLis
         result.positions.removeIf([](const QStringList& position) { return position.isEmpty(); });
         for (const QString& id : missingAnnotations)
             positioned.insert(id);
+    }
+    // Speech Bubble used to share the Serial Number stack; upgrade unchanged defaults.
+    if (known.contains(QStringLiteral("speech-bubble")) &&
+        known.contains(QStringLiteral("serial-number"))) {
+        auto previousBubbleDefaults = defaultLayout;
+        for (auto& position : previousBubbleDefaults) {
+            position.removeAll(QStringLiteral("speech-bubble"));
+            if (position.contains(QStringLiteral("serial-number"))) {
+                position.prepend(QStringLiteral("speech-bubble"));
+            }
+        }
+        for (auto& position : previousBubbleDefaults) {
+            for (const QString& id : result.hidden)
+                position.removeAll(id);
+        }
+        previousBubbleDefaults.removeIf(
+            [](const QStringList& position) { return position.isEmpty(); });
+        if (result.positions == previousBubbleDefaults) {
+            result.positions = defaultLayout;
+            for (auto& position : result.positions) {
+                for (const QString& id : result.hidden)
+                    position.removeAll(id);
+            }
+            result.positions.removeIf(
+                [](const QStringList& position) { return position.isEmpty(); });
+            for (const QStringList& position : result.positions) {
+                for (const QString& id : position)
+                    positioned.insert(id);
+            }
+        }
     }
     // These controls used to be fixed ahead of the configurable drawing positions.
     for (const QString& itemId : {QStringLiteral("select-separator"), QStringLiteral("select")}) {

@@ -265,7 +265,7 @@ void emptyAndChooser(const QString& first, const QString& second) {
             "empty editor rejects remote URLs and unsupported file types");
     auto& languages = LanguageManager::instance();
     languages.initialize();
-    for (const auto* locale : {"zh_CN", "zh_TW", "en_US"}) {
+    for (const auto* locale : {"zh_CN", "en_US"}) {
         require(languages.setLanguage(QString::fromLatin1(locale)), "switch empty editor language");
         QApplication::processEvents();
         require(add->text() == ImageEditingWindow::tr("Add images") &&

@@ -1,9 +1,9 @@
 # Snow Shot translations
 
 Edit the Qt Linguist `.ts` catalogs in the feature directories. Each feature has
-`en_US`, `zh_CN`, `zh_TW`, and `ru` catalogs. English is the source language and its
-translations are identity strings, except for the native language name and
-language-specific plural forms.
+a single `zh_CN` catalog. English is the source language: untranslated or
+English-source messages fall back to their source text without occupying a
+catalog, so no `en_US` catalog is shipped.
 
 Use sentence case for all English UI text: capitalize the first word of each
 sentence and lowercase other ordinary words. Preserve acronyms, proper names,
@@ -20,29 +20,29 @@ action and its implementation before changing a translation; for example, system
 audio capture does not enable or disable a speaker device. Use these names across
 menus, settings, tooltips, accessibility text, and status messages:
 
-| 简体中文 | English | 繁體中文 |
-| --- | --- | --- |
-| 图像 | Image | 影像 |
-| 截图 | Screenshot | 截圖 |
-| 滚动截图 | Scrolling screenshot | 捲動截圖 |
-| 固定到屏幕 | Pin to screen | 固定到螢幕 |
-| 固定到屏幕管理 | Pin to screen management | 固定到螢幕管理 |
-| 图像编辑 | Image editing | 影像編輯 |
-| 图像拼接 | Image stitching | 影像拼接 |
-| 图像分割 | Image splitting | 影像分割 |
-| 文本识别 | Text recognition | 文字辨識 |
-| 默认在原图上显示翻译结果 | Show translation on the original image by default | 預設在原圖上顯示翻譯結果 |
-| 屏幕录制 | Screen recording | 螢幕錄製 |
-| 系统音频 | System audio | 系統音訊 |
-| 全局快捷键 | Global shortcuts | 全域快速鍵 |
-| 悬浮工具栏 | Floating toolbar | 浮動工具列 |
-| 序号 | Sequence number | 序號 |
-| 画笔 | Brush | 畫筆 |
-| 保存为文件 | Save as file | 儲存為檔案 |
-| 历史记录 | History | 歷史記錄 |
-| 选区 | Selection | 選取範圍 |
-| 字体大小 | Font size | 字型大小 |
-| 渲染 | Rendering | 算繪 |
+| 简体中文 | English |
+| --- | --- |
+| 图像 | Image |
+| 截图 | Screenshot |
+| 滚动截图 | Scrolling screenshot |
+| 固定到屏幕 | Pin to screen |
+| 固定到屏幕管理 | Pin to screen management |
+| 图像编辑 | Image editing |
+| 图像拼接 | Image stitching |
+| 图像分割 | Image splitting |
+| 文本识别 | Text recognition |
+| 默认在原图上显示翻译结果 | Show translation on the original image by default |
+| 屏幕录制 | Screen recording |
+| 系统音频 | System audio |
+| 全局快捷键 | Global shortcuts |
+| 悬浮工具栏 | Floating toolbar |
+| 序号 | Sequence number |
+| 画笔 | Brush |
+| 保存为文件 | Save as file |
+| 历史记录 | History |
+| 选区 | Selection |
+| 字体大小 | Font size |
+| 渲染 | Rendering |
 
 Use `Stitch images` for the stitching action and `Image stitching` for the feature
 or window title. Keep official operating-system setting names and keyboard key
@@ -53,7 +53,7 @@ values are independent of UI wording and must not be renamed with these labels.
 the same context and source text when moving messages between files: catalog
 paths are not part of Qt's translation lookup key. New contexts must be assigned
 explicitly; an unassigned context fails extraction before any source catalog is
-written. Empty feature catalogs are retained so every feature has all languages.
+written. Empty feature catalogs are retained so every feature keeps its catalog.
 
 ## Updating translations
 
@@ -69,7 +69,7 @@ result back to the feature catalogs. Qt retains responsibility for extraction,
 translation reuse, plural handling, and obsolete-message removal. If extraction
 reports an unassigned context, add it to `modules.json` and rerun the target.
 
-Fill all unfinished translations in all four languages, preserving `%1`, `%n`,
+Fill all unfinished translations in the catalog, preserving `%1`, `%n`,
 and other Qt placeholders. Qt Linguist can open each feature catalog directly.
 Then validate and compile:
 
@@ -113,9 +113,9 @@ that would copy the whole application's messages into every feature file.
 To reassign an existing context, first run `translation_catalogs.py merge` with
 `--output-dir` pointing to a temporary build directory, change its assignment in
 `modules.json`, then run `translation_catalogs.py split` with `--input-dir`
-pointing to that directory. Review all languages together. The script checks for
-missing files, incorrect ownership, duplicate keys, and language coverage; the
-`check` command also verifies completeness, placeholders, and canonical format.
+pointing to that directory. The script checks for missing files, incorrect
+ownership, duplicate keys, and language coverage; the `check` command also
+verifies completeness, placeholders, and canonical format.
 
 Ant Design Qt maintains its smaller catalogs independently under
 `ant_design_qt/packages/ant_design_qt/i18n/`.

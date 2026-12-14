@@ -2329,9 +2329,11 @@ void liveWindowPinToolbarGroupAndLayoutMigration() {
     }
 }
 
-void speechBubbleSharesSequenceNumberToolbarGroup() {
+void speechBubbleStacksAboveArrowToolbarGroup() {
     namespace layout = snow_shot::presentation::toolbar_layout;
-    const QStringList group{QStringLiteral("speech-bubble"), QStringLiteral("serial-number")};
+    const QStringList group{QStringLiteral("bracket"), QStringLiteral("angle"),
+                            QStringLiteral("speech-bubble"), QStringLiteral("distance"),
+                            QStringLiteral("arrow")};
     for (bool configured : {false, true}) {
         auto options = screenshotOptions();
         options.showSequenceNumberTool = true;
@@ -2344,45 +2346,42 @@ void speechBubbleSharesSequenceNumberToolbarGroup() {
         flushEvents();
         adqt::widgets::AdButton* trigger = nullptr;
         int triggerCount = 0;
+        adqt::widgets::AdButton* serialButton = nullptr;
         for (auto* button : palette.findChildren<adqt::widgets::AdButton*>()) {
-            if (button->property("screenshotToolbarPositionItems").toStringList() == group) {
+            const QStringList items =
+                button->property("screenshotToolbarPositionItems").toStringList();
+            if (items == group) {
                 trigger = button;
                 ++triggerCount;
+            } else if (items == QStringList{QStringLiteral("serial-number")}) {
+                serialButton = button;
             }
         }
         require(triggerCount == 1 && trigger != nullptr &&
-                    trigger->property("screenshotToolbarItemId") == QStringLiteral("serial-number"),
-                "default and configured toolbars show one group with Serial Number initially");
-        auto* source = palette.findChild<adqt::widgets::AdButton*>(
-            QStringLiteral("screenshotSpeechBubbleButton"));
-        require(source != nullptr && source->isHidden(),
-                "grouped Speech Bubble does not occupy a standalone toolbar position");
+                    trigger->property("screenshotToolbarItemId") == QStringLiteral("arrow"),
+                "default and configured toolbars stack the annotations above Arrow");
+        require(serialButton != nullptr && !serialButton->isHidden(),
+                "Serial Number keeps its standalone toolbar position");
         int serialRequests = 0;
         int bubbleRequests = 0;
         QObject::connect(&palette, &ScreenshotToolPalette::sequenceNumberRequested,
                          [&] { ++serialRequests; });
         QObject::connect(&palette, &ScreenshotToolPalette::speechBubbleRequested,
                          [&] { ++bubbleRequests; });
-        trigger->click();
+        serialButton->click();
         require(serialRequests == 1 && bubbleRequests == 0 &&
                     palette.activeTool() == ScreenshotToolPalette::Tool::SequenceNumber,
-                "clicking the initial group button activates Serial Number once");
+                "the standalone button activates Serial Number once");
         auto* popover = trigger->findChild<adqt::widgets::AdPopover*>();
-        require(popover != nullptr, "the shared group exposes a tool popup");
+        require(popover != nullptr, "the annotation stack exposes a tool popup");
         popover->show();
         flushEvents();
         auto* content = popover->contentWidget();
-        auto* serial = content == nullptr
-                           ? nullptr
-                           : content->findChild<adqt::widgets::AdButton*>(
-                                 QStringLiteral("screenshotDrawingToolGroupOption-serial-number"));
         auto* bubble = content == nullptr
                            ? nullptr
                            : content->findChild<adqt::widgets::AdButton*>(
                                  QStringLiteral("screenshotDrawingToolGroupOption-speech-bubble"));
-        require(serial != nullptr && bubble != nullptr &&
-                    content->layout()->indexOf(serial) < content->layout()->indexOf(bubble),
-                "Serial Number is the first popup option followed by Speech Bubble");
+        require(bubble != nullptr, "Speech Bubble appears as an annotation stack option");
         bubble->click();
         require(bubbleRequests == 1 && serialRequests == 1 &&
                     palette.activeTool() == ScreenshotToolPalette::Tool::SpeechBubble,
@@ -2392,11 +2391,15 @@ void speechBubbleSharesSequenceNumberToolbarGroup() {
     options.showSequenceNumberTool = false;
     ScreenshotToolPalette palette(options);
     prepare(palette);
-    auto* bubble =
-        palette.findChild<adqt::widgets::AdButton*>(QStringLiteral("screenshotSpeechBubbleButton"));
-    require(bubble != nullptr && !bubble->isHidden() &&
-                bubble->property("screenshotToolbarItemId") == QStringLiteral("speech-bubble"),
-            "Speech Bubble is the available group entry when Serial Number is unavailable");
+    adqt::widgets::AdButton* serialButton = nullptr;
+    for (auto* button : palette.findChildren<adqt::widgets::AdButton*>()) {
+        if (button->property("screenshotToolbarPositionItems").toStringList() ==
+            QStringList{QStringLiteral("serial-number")}) {
+            serialButton = button;
+        }
+    }
+    require(serialButton == nullptr || serialButton->isHidden(),
+            "Serial Number stays unavailable when its toolbar option is disabled");
 }
 
 void speechBubbleReusesShapeControlsWithIndependentStyles() {
@@ -2598,7 +2601,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (application.arguments().contains(QStringLiteral("--speech-bubble-only"))) {
-        speechBubbleSharesSequenceNumberToolbarGroup();
+        speechBubbleStacksAboveArrowToolbarGroup();
         speechBubbleReusesShapeControlsWithIndependentStyles();
         return 0;
     }

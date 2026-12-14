@@ -227,7 +227,7 @@ int runMcpApplicationLifecycleTests(int argc, char** argv) try {
             initiallyUnavailable, &ScreenshotMcpServer::runningChanged, &controller,
             [&](bool running) { failedRuntimeStarts += running ? 1 : 0; });
         for (const auto& locale :
-             {QStringLiteral("zh_CN"), QStringLiteral("zh_TW"), QStringLiteral("en_US")}) {
+             {QStringLiteral("zh_CN"), QStringLiteral("en_US")}) {
             require(presentation::LanguageManager::instance().setLanguage(locale),
                     "change language while the failed runtime stays enabled");
             QCoreApplication::sendPostedEvents(&controller, QEvent::MetaCall);
@@ -235,9 +235,8 @@ int runMcpApplicationLifecycleTests(int argc, char** argv) try {
                 application.property("snowShotMcpStartError").value<McpStartupError>();
             const QString message = mcpStartupErrorText(error);
             const QString expected =
-                locale == u"zh_CN" ? QStringLiteral("另一个 SpringScreenShot 实例正在使用 MCP 端点")
-                : locale == u"zh_TW"
-                    ? QStringLiteral("另一個 SpringScreenShot 執行個體正在使用 MCP 端點")
+                locale == u"zh_CN"
+                    ? QStringLiteral("另一个 SpringScreenShot 实例正在使用 MCP 端点")
                     : QStringLiteral("Another SpringScreenShot instance owns the MCP endpoint");
             require(error == McpStartupError::EndpointOwned && message == expected &&
                         !initiallyUnavailable->isRunning() && failedRuntimeStarts == 0,

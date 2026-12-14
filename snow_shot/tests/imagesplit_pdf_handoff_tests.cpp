@@ -187,7 +187,7 @@ void footerDraftsAndTranslations() {
             "rejected handoff preserves edits and reports feedback");
     auto& languages = LanguageManager::instance();
     for (const auto& locale :
-         {QStringLiteral("zh_CN"), QStringLiteral("zh_TW"), QStringLiteral("en_US")}) {
+         {QStringLiteral("zh_CN"), QStringLiteral("en_US")}) {
         require(languages.setLanguage(locale), "switch handoff language");
         const auto translated = QCoreApplication::translate("ImageSplitWindow", "Stitch to PDF");
         require(

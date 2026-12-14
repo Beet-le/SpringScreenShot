@@ -3723,12 +3723,6 @@ if(SNOW_SHOT_BUILD_TESTS)
         COMMAND snow-shot-settings-page-loading-tests --shutter-sound-only)
     add_test(NAME snow-shot-settings-select-tests
         COMMAND snow-shot-settings-page-loading-tests --selects-only)
-    add_test(NAME snow-shot-cloud-settings-sync-ui-tests
-        COMMAND snow-shot-settings-page-loading-tests --cloud-settings-sync-only)
-    set_tests_properties(snow-shot-cloud-settings-sync-ui-tests PROPERTIES
-        LABELS "unit" TIMEOUT 60
-        ENVIRONMENT "${_SNOW_SHOT_OFFSCREEN_QPA_ENVIRONMENT}"
-        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
     add_test(NAME snow-shot-pinned-text-color-settings-tests
         COMMAND snow-shot-settings-page-loading-tests --pinned-text-colors-only)
     add_test(NAME snow-shot-silent-execution-settings-tests
@@ -12293,17 +12287,13 @@ if(WIN32 AND NOT SNOW_SHOT_QT_STATIC)
     install(SCRIPT "${SNOW_SHOT_QT_DEPLOY_SCRIPT}")
 
     # Qt's deployment helper copies every Qt base translation catalog. Snow
-    # Shot ships only en_US, zh_CN, zh_TW, and ru application catalogs, so retain
-    # only the corresponding Qt catalogs in the final install tree.
+    # Shot ships a single zh_CN application catalog, so retain only the
+    # corresponding Qt catalog in the final install tree.
     install(CODE [=[
         set(_snow_shot_qt_translation_dir
             "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/translations")
         set(_snow_shot_allowed_qt_translations
-            qt_en.qm
             qt_zh_CN.qm
-            qt_zh_TW.qm
-            qt_ru.qm
-            qt_ru_RU.qm
         )
         if(IS_DIRECTORY "${_snow_shot_qt_translation_dir}")
             file(GLOB _snow_shot_qt_translation_catalogs

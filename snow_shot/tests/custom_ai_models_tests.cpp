@@ -429,8 +429,8 @@ void widgetContracts(QApplication& application) {
                     url->placeholderText() == QStringLiteral("https://api.z.ai/api/paas/v4") &&
                     reasoning->isEnabled() && reasoning->isChecked(),
                 "GLM changes the URL hint and preserves the typed URL and switch");
-        for (const auto& locale : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW"),
-                                   QStringLiteral("ru"), QStringLiteral("en_US")}) {
+        for (const auto& locale :
+             {QStringLiteral("zh_CN"), QStringLiteral("en_US")}) {
             require(presentation::LanguageManager::instance().setLanguage(locale),
                     "switch language with the model editor open");
             flush();
@@ -835,7 +835,7 @@ void widgetContracts(QApplication& application) {
             QDir output(args[previewIndex + 1]);
             output.mkpath(QStringLiteral("."));
             for (const auto& locale :
-                 {QStringLiteral("en_US"), QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+                 {QStringLiteral("en_US"), QStringLiteral("zh_CN")}) {
                 static_cast<void>(presentation::LanguageManager::instance().setLanguage(locale));
                 for (const auto mode : {presentation::styles::ThemeMode::Light,
                                         presentation::styles::ThemeMode::Dark}) {

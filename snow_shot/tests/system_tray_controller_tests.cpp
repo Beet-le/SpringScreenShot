@@ -2163,63 +2163,14 @@ int main(int argc, char* argv[]) {
                 translatedModal->windowTitle() ==
                     QStringLiteral("\u6e05\u7a7a\u9ed8\u8ba4\u5206\u7ec4"),
             "the Default deletion modal should open in Simplified Chinese");
-    require(languageManager.setLanguage(QStringLiteral("zh_TW")),
-            "the Traditional Chinese translation should load");
-    require(translatedModal->windowTitle() ==
-                QStringLiteral("\u6e05\u7a7a\u9810\u8a2d\u7fa4\u7d44"),
-            "an open group deletion modal should retranslate to Traditional Chinese");
     translatedModal->reject();
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     controller.showUpdateMessage(QStringLiteral("An update is ready."));
-    requireBalloon(
-        trayIcon, QStringLiteral("\u66f4\u65b0"), QStringLiteral("An update is ready."),
-        QSystemTrayIcon::Information,
-        "an update-ready balloon should keep an informational icon in Traditional Chinese");
-    requireActionText(screenshotMenuAction,
-                      QStringLiteral("\u622a\u5716\t") + screenshotShortcutHint,
-                      "Screenshot should translate to Traditional Chinese");
-    requireActionText(
-        delayedScreenshotMenuAction,
-        snow_shot::presentation::settings::builtInSettingsRegistry().catalog().shortcutActionTitle(
-            snow_shot::presentation::GlobalShortcutAction::ScreenshotDelay, 3),
-        "Traditional Chinese tray text should equal the canonical shortcut title");
-    requireActionText(
-        recordingToggleMenuAction,
-        snow_shot::presentation::settings::builtInSettingsRegistry().catalog().shortcutActionTitle(
-            snow_shot::presentation::GlobalShortcutAction::ScreenRecordCopy),
-        "Traditional Chinese recording text should equal the canonical shortcut title");
-    requireActionText(showMainWindowMenuAction, QStringLiteral("\u986f\u793a\u4e3b\u4ecb\u9762"),
-                      "Show main interface should translate to Traditional Chinese");
-    requireActionText(shortcutToggleMenuAction,
-                      QStringLiteral("\u505c\u7528\u5168\u57df\u5feb\u901f\u9375"),
-                      "Disable global shortcuts should translate to Traditional Chinese");
-    requireActionText(exitMenuAction, QStringLiteral("\u7d50\u675f"),
-                      "Exit should translate to Traditional Chinese");
-    requireActionText(windowGroupMenuAction,
-                      QStringLiteral("\u8996\u7a97\u7fa4\u7d44\uff1a\u9810\u8a2d"),
-                      "the window group submenu title should translate to Traditional Chinese");
-    requireGroupAction(windowGroupMenu,
-                       groupActionNamed(QStringLiteral("systemTrayGroupAction-default")),
-                       QStringLiteral("\u9810\u8a2d"), QStringLiteral("0/0"),
-                       "the default group entry should translate to Traditional Chinese");
-    requireActionText(groupActionNamed(QStringLiteral("systemTrayNewGroupAction")),
-                      QStringLiteral("\u65b0\u589e\u7fa4\u7d44"),
-                      "tray New Group should translate to Traditional Chinese");
-    requireActionText(groupActionNamed(QStringLiteral("systemTrayDeleteEmptyGroupsAction")),
-                      QStringLiteral("\u522a\u9664\u7a7a\u7fa4\u7d44"),
-                      "tray Delete Empty Groups should translate to Traditional Chinese");
-    requireActionText(windowGroupMenu->findChild<QAction*>(
-                          QStringLiteral("systemTrayDeleteSpecifiedGroupAction")),
-                      QStringLiteral("\u522a\u9664\u6307\u5b9a\u7fa4\u7d44"),
-                      "tray Delete Specified Group should translate to Traditional Chinese");
-    auto* traditionalDefaultDeletion =
-        deleteSpecifiedActionNamed(QStringLiteral("systemTrayDeleteSpecifiedGroupAction-default"));
-    requireGroupAction(
-        trayDeleteSpecifiedMenu, traditionalDefaultDeletion, QStringLiteral("\u9810\u8a2d"),
-        QStringLiteral("0/0"),
-        "tray specified deletion should translate its Default entry to Traditional Chinese");
+    requireBalloon(trayIcon, QStringLiteral("\u66f4\u65b0"), QStringLiteral("An update is ready."),
+                   QSystemTrayIcon::Information,
+                   "an update-ready balloon should keep an informational icon");
     controller.setGlobalShortcuts(snow_shot::presentation::GlobalShortcutAction::Screenshot, {});
-    requireActionText(screenshotMenuAction, QStringLiteral("\u622a\u5716"),
+    requireActionText(screenshotMenuAction, QStringLiteral("\u622a\u56fe"),
                       "clearing a global shortcut should remove its tray menu hint");
     menu->dismissPopup();
     drainMenus();

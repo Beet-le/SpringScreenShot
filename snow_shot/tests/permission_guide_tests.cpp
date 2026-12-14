@@ -365,7 +365,7 @@ void translationsAndAppearance(const PermissionGuideApplication& app) {
     widget.show();
     const auto* label = widget.findChild<QLabel*>(QStringLiteral("permissionGuideInstruction"));
     const QString english = label->text();
-    for (const auto& locale : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+    for (const auto& locale : {QStringLiteral("zh_CN")}) {
         QTranslator translator;
         require(translator.load(QStringLiteral(":/i18n/snow_shot_%1.qm").arg(locale)),
                 "load complete guide catalog");
@@ -396,7 +396,7 @@ void render(const PermissionGuideApplication& app) {
         const QString appearance =
             scheme == Qt::ColorScheme::Dark ? QStringLiteral("dark") : QStringLiteral("light");
         for (const auto& locale :
-             {QStringLiteral("en_US"), QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+             {QStringLiteral("en_US"), QStringLiteral("zh_CN")}) {
             QTranslator translator;
             if (locale != QStringLiteral("en_US")) {
                 require(translator.load(QStringLiteral(":/i18n/snow_shot_%1.qm").arg(locale)),

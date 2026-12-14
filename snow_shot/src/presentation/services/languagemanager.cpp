@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <utility>
 
 namespace {
 constexpr auto SYSTEM_LANGUAGE_PREFERENCE = "system";
@@ -130,6 +131,7 @@ bool LanguageManager::isLanguageAvailable(const QString& languagePreference) {
 
 bool LanguageManager::supportsPreference(const QString& preference) const {
     return preference == QString::fromLatin1(SYSTEM_LANGUAGE_PREFERENCE) ||
+           preference == QString::fromLatin1(SOURCE_LANGUAGE_LOCALE) ||
            m_catalogResources.contains(preference);
 }
 
@@ -266,6 +268,22 @@ bool LanguageManager::applyPreference(const QString& preference, bool persist) {
 
     const QString resource = m_catalogResources.value(effectiveLocaleName);
     const QLocale effectiveLocale = m_catalogLocales.value(effectiveLocaleName);
+    if (effectiveLocaleName == QString::fromLatin1(SOURCE_LANGUAGE_LOCALE)) {
+        // The source language needs no catalog: Qt widgets already use English
+        // source text, so switching to it only retires the active translator.
+        m_languagePreference = preference;
+        m_currentLocale = QLocale(QString::fromLatin1(SOURCE_LANGUAGE_LOCALE));
+        QTranslator* const previousTranslator = std::exchange(m_translator, nullptr);
+        if (previousTranslator != nullptr) {
+            QCoreApplication::removeTranslator(previousTranslator);
+        }
+        adqt::locale::LocaleManager::instance().setLocale(m_currentLocale);
+        if (persist) {
+            snow_shot::storage::InterfaceSettings().setLanguage(preference);
+        }
+        emit languageChanged(m_languagePreference, m_currentLocale);
+        return true;
+    }
     if (resource.isEmpty() || effectiveLocale.language() == QLocale::AnyLanguage) {
         qWarning() << "Unable to resolve Snow Shot translation preference" << preference;
         emit languageChangeFailed(preference);

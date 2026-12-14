@@ -820,7 +820,7 @@ void verifyOptionalActions() {
     verifyButtons();
 #ifdef SNOW_FLOATING_TEST_TRANSLATIONS_DIR
     for (const auto& language :
-         {QStringLiteral("zh_CN"), QStringLiteral("zh_TW"), QStringLiteral("en_US")}) {
+         {QStringLiteral("zh_CN"), QStringLiteral("en_US")}) {
         QTranslator catalog;
         require(catalog.load(QDir(QStringLiteral(SNOW_FLOATING_TEST_TRANSLATIONS_DIR))
                                  .filePath(QStringLiteral("snow_shot_%1.qm").arg(language))),
@@ -1706,7 +1706,7 @@ void verifyWindows(const QString& visualDirectory) {
         toolbar->grab().save(visualDirectory + QStringLiteral("/toolbar-small.png"));
 #ifdef SNOW_FLOATING_TEST_TRANSLATIONS_DIR
         for (const auto& language :
-             {QStringLiteral("en_US"), QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+             {QStringLiteral("en_US"), QStringLiteral("zh_CN")}) {
             QTranslator catalog;
             require(catalog.load(QDir(QStringLiteral(SNOW_FLOATING_TEST_TRANSLATIONS_DIR))
                                      .filePath(QStringLiteral("snow_shot_%1.qm").arg(language))),

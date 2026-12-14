@@ -32,12 +32,13 @@ void integration() {
     require(restored.bracket == style && restored.angle == defaults.angle &&
                 restored.arrow == defaults.arrow,
             "other tool defaults are unchanged");
-    const QStringList stack{"bracket", "angle", "distance", "line", "arrow"};
+    const QStringList stack{"bracket", "angle", "speech-bubble", "distance", "line", "arrow"};
     const auto positions = toolbar_layout::defaultPositions();
     require(positions.contains(stack), "bracket shares the arrow stack");
     const auto shown =
         toolbar_layout::stackPresentation(stack, [](const QString&) { return true; });
-    require(shown.popoverItemIds == QStringList{"arrow", "line", "distance", "angle", "bracket"},
+    require(shown.popoverItemIds ==
+                QStringList{"arrow", "line", "distance", "speech-bubble", "angle", "bracket"},
             "bracket is immediately right of angle");
     storage::ScreenshotToolbarLayout previous{positions, {}};
     for (auto& position : previous.positions)

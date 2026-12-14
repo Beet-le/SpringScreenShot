@@ -253,12 +253,6 @@ class SkinBackdrop final : public QWidget {
 };
 
 void selectionPanelSticksWhileScrolling() {
-    QTranslator englishTranslator;
-    require(englishTranslator.load(QStringLiteral(":/i18n/snow_shot_en_US.qm")),
-            "load the English application translations");
-    QCoreApplication::installTranslator(&englishTranslator);
-    const auto removeTranslator =
-        qScopeGuard([&] { QCoreApplication::removeTranslator(&englishTranslator); });
     Fixture fixture;
     for (int index = 0; index < 55; ++index) {
         storage::PinnedWindowSummary item;
@@ -1199,7 +1193,7 @@ void batchFileActionsExportSelection() {
     require(pin && !pin->isEnabled() && copy && copy->isEnabled() && save && save->isEnabled(),
             "mixed pin groups support both export actions");
     QTranslator translator;
-    require(translator.load(QStringLiteral(":/i18n/snow_shot_zh_TW.qm")),
+    require(translator.load(QStringLiteral(":/i18n/snow_shot_zh_CN.qm")),
             "load the translated pin export actions");
     QCoreApplication::installTranslator(&translator);
     QEvent languageChange(QEvent::LanguageChange);
@@ -1245,7 +1239,7 @@ void batchPinRequiresSingleGroup() {
     require(pin->isEnabled(), "a single remaining group enables the open menu pin action");
     boxes.first()->setChecked(true);
     require(!pin->isEnabled(), "adding another group disables the open menu pin action");
-    for (const QString& locale : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+    for (const QString& locale : {QStringLiteral("zh_CN")}) {
         QTranslator translator;
         require(translator.load(QStringLiteral(":/i18n/snow_shot_%1.qm").arg(locale)),
                 "load group restriction translations");
@@ -1308,7 +1302,7 @@ void batchPinUsesExistingShowForEveryState() {
                 pin->text() == QStringLiteral("Pin to screen") && pin->isEnabled() &&
                 !stitch->icon().isNull() && !pin->icon().isNull(),
             "pinned batch menu offers themed Stitch Image then Pin to screen");
-    for (const QString& locale : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+    for (const QString& locale : {QStringLiteral("zh_CN")}) {
         QTranslator translator;
         require(translator.load(QStringLiteral(":/i18n/snow_shot_%1.qm").arg(locale)),
                 "load pinned batch translations");
@@ -1532,7 +1526,7 @@ void pinnedEntryMoreActionsUseOnlyTheirRecord() {
         rows.front()->findChild<adqt::widgets::AdContextMenu*>(
             QStringLiteral("pinnedManagementEntryMoreMenu"));
     require(menu && menu->isPopupVisible(), "translation fixture keeps a menu open");
-    for (const QString& locale : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+    for (const QString& locale : {QStringLiteral("zh_CN")}) {
         QTranslator translator;
         require(translator.load(QStringLiteral(":/i18n/snow_shot_%1.qm").arg(locale)),
                 "load translations for the pinned More menu");

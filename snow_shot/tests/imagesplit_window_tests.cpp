@@ -432,7 +432,7 @@ void emptyAndFailedSelectionsRemainUsable() {
                 "empty selection opens a clean window and query failures report an error");
         if (error == Error::QueryFailed) {
             const auto english = window->lastError();
-            for (const auto* locale : {"zh_CN", "zh_TW"}) {
+            for (const auto* locale : {"zh_CN"}) {
                 require(languages.setLanguage(QString::fromLatin1(locale)),
                         "switch selected-file error language");
                 flush();
@@ -935,10 +935,6 @@ void exportAndRuntimeLanguage(const QString& directory) {
                 window.modal()->windowTitle() == QString::fromUtf8("图像分割") &&
                 window.lastError() == QString::fromUtf8("无法创建输出文件夹"),
             "open split window retranslates at runtime");
-    require(languages.setLanguage(QStringLiteral("zh_TW")), "switch to traditional Chinese");
-    flush();
-    require(window.modal()->windowTitle() == QString::fromUtf8("影像分割"),
-            "traditional Chinese uses the image splitting feature name");
     require(languages.setLanguage(QStringLiteral("en_US")), "restore English");
     flush();
     require(saveButton(window)->text() == QStringLiteral("Save all") &&

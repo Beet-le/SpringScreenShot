@@ -440,7 +440,7 @@ void renderFixtures(const QString& directory) {
         }
         f.groups.registerPendingPin(QStringLiteral("render"), f.alpha);
         for (const QString& language :
-             {QStringLiteral("en_US"), QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+             {QStringLiteral("en_US"), QStringLiteral("zh_CN")}) {
             require(LanguageManager::instance().setLanguage(language), "set render language");
             for (bool dark : {false, true}) {
                 styles::ThemeStyleConfig config;

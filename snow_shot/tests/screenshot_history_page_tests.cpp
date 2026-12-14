@@ -1237,7 +1237,7 @@ void batchPinUsesEligibleSelectionAtActivation() {
     boxes[0]->setChecked(false);
     require(!pin->isEnabled(), "removing the last eligible record disables the open pin action");
     boxes[0]->setChecked(true);
-    for (const QString& locale : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+    for (const QString& locale : {QStringLiteral("zh_CN")}) {
         QTranslator translator;
         require(translator.load(QStringLiteral(":/i18n/snow_shot_%1.qm").arg(locale)),
                 "load batch action translations");
@@ -1871,7 +1871,7 @@ void moreMenuOffersPinStitchAndDelete() {
     flushEvents();
     menu = visibleMenu(pinnableEntry);
     require(menu, "reopen the menu for reveal translation");
-    for (const QString& locale : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+    for (const QString& locale : {QStringLiteral("zh_CN")}) {
         QTranslator translator;
         require(translator.load(QStringLiteral(":/i18n/snow_shot_%1.qm").arg(locale)),
                 "load reveal action translations");
@@ -2773,9 +2773,6 @@ int main(int argc, char** argv) {
     require(cacheEnvironment.isValid(), "history tests require isolated thumbnail caches");
     recordFiltersPreserveLocalDateBoundaries();
     QTranslator englishTranslator;
-    require(englishTranslator.load(QStringLiteral(":/i18n/snow_shot_en_US.qm")),
-            "load the English application translations");
-    QCoreApplication::installTranslator(&englishTranslator);
     QTemporaryDir temporary;
     require(temporary.isValid(), "temporary storage directory must be available");
     require(storage::ApplicationStorage::instance()

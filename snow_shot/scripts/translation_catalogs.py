@@ -10,7 +10,7 @@ import re
 import xml.etree.ElementTree as ET
 
 
-LOCALES = ("en_US", "zh_CN", "zh_TW", "ru")
+LOCALES = ("zh_CN",)
 DEFAULT_CATALOG_DIR = Path(__file__).resolve().parents[1] / "i18n"
 
 
@@ -133,7 +133,7 @@ def validate_parity(catalogs):
         if reference is None:
             reference = keys
         elif keys != reference:
-            raise ValueError(f"{locale}: message keys differ from en_US")
+            raise ValueError(f"{locale}: message keys differ from the first catalog")
 
 
 def merged_catalogs(directory):
@@ -227,13 +227,6 @@ def check(directory):
                             r"%L?(?:[1-9][0-9]?|n)", text)) != placeholders:
                         raise ValueError(f"{locale}: empty translation or changed placeholders "
                                          f"for {message.findtext('source')}")
-                language_name = message_key(context.findtext("name"), message) == (
-                    "LanguageCatalog", "Language name", "")
-                if locale == "en_US" and message.get("numerus") != "yes" and not language_name:
-                    source = message.find("source")
-                    if (source.text, [ET.tostring(c) for c in source]) != (
-                            translation.text, [ET.tostring(c) for c in translation]):
-                        raise ValueError(f"en_US must be identity: {message.findtext('source')}")
     for path in directory.rglob("*.ts"):
         if path.read_bytes() != canonical_bytes(ET.parse(path).getroot()):
             raise ValueError(f"{path}: noncanonical catalog; run snow_shot_update_translations")

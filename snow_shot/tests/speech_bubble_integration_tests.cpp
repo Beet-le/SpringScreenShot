@@ -68,13 +68,18 @@ void toolParticipatesInConfiguration() {
     const auto defaults = presentation::toolbar_layout::defaultPositions();
     const auto bubble = QStringLiteral("speech-bubble");
     const auto serial = QStringLiteral("serial-number");
-    const QStringList group{bubble, serial};
+    const QStringList group{QStringLiteral("bracket"), QStringLiteral("angle"), bubble,
+                            QStringLiteral("distance"), QStringLiteral("line"),
+                            QStringLiteral("arrow")};
     const auto stack =
         presentation::toolbar_layout::stackPresentation(group, [](const QString&) { return true; });
-    require(defaults.contains(group) && !defaults.contains({bubble}) &&
-                stack.entryItemId() == serial &&
-                stack.popoverItemIds == QStringList{serial, bubble},
-            "Speech Bubble shares the default Serial Number group with Serial Number first");
+    require(defaults.contains(group) && defaults.contains({serial}) &&
+                !defaults.contains({bubble}) && stack.entryItemId() == QStringLiteral("arrow") &&
+                stack.popoverItemIds == QStringList{QStringLiteral("arrow"), QStringLiteral("line"),
+                                                    QStringLiteral("distance"), bubble,
+                                                    QStringLiteral("angle"),
+                                                    QStringLiteral("bracket")},
+            "Speech Bubble stacks above Arrow beside the other annotations with Arrow as trigger");
     const auto shortcuts = storage::DrawingShortcutSettings().allShortcuts();
     require(shortcuts.contains(QStringLiteral("speech_bubble")) &&
                 shortcuts.value(QStringLiteral("speech_bubble")).isEmpty(),
@@ -121,8 +126,8 @@ void toolParticipatesInConfiguration() {
     const auto normalized = settings.layout(kind);
     require(normalized.positions.contains(custom.first()) &&
                 normalized.positions.contains(custom.at(1)) &&
-                normalized.positions.contains({bubble}),
-            "generic completion preserves custom stacks without inserting Speech Bubble into them");
+                normalized.positions.contains(group),
+            "generic completion preserves custom stacks and appends the annotation group");
     require(presentation::toolbar_layout::normalizedLayout({custom, {}}) == normalized &&
                 presentation::toolbar_layout::normalizedLayout(normalized) == normalized,
             "storage and presentation agree on idempotent toolbar normalization");

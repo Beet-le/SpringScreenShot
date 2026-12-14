@@ -99,7 +99,7 @@ int main(int argc, char** argv) {
     require(language.setLanguage(QStringLiteral("en_US")), "English language");
     login_item_test::idle(service);
     const QString englishHint = backend.switchHint(binding);
-    for (const QString& locale : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+    for (const QString& locale : {QStringLiteral("zh_CN")}) {
         require(language.setLanguage(locale), "switch translated language");
         login_item_test::idle(service);
         require(backend.switchHint(binding) != englishHint &&

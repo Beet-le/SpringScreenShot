@@ -5001,7 +5001,7 @@ void exportTaskErrorsSurviveCaptureTeardown() {
     QWidget modal(&source, Qt::Dialog);
     modal.setWindowModality(Qt::WindowModal);
     modal.show();
-    for (const auto& locale : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+    for (const auto& locale : {QStringLiteral("zh_CN")}) {
         require(language.setLanguage(locale), "load the follow-up error locale");
         const auto detail = QCoreApplication::translate("ScreenshotImageFileService", detailText);
         const auto summary = QCoreApplication::translate("ScreenshotExportArtifact", summaryText);

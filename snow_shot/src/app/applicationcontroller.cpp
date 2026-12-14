@@ -695,7 +695,7 @@ class ApplicationController::Impl {
                     applyOcrConfiguration();
                 }
             });
-#if !SNOW_SHOT_EDITION_MINI
+#if !SNOW_SHOT_EDITION_MINI && SNOW_SHOT_ENABLE_ACCOUNT
         CloudSettingsSyncService::Options syncOptions;
 #ifdef Q_OS_WIN
         syncOptions.commitMenuSettings = [](const auto& values, const auto& commit) {
@@ -1884,7 +1884,7 @@ class ApplicationController::Impl {
         if (runtimeSession == nullptr) {
             runtimeSession = std::make_unique<presentation::settings::SettingsRuntimeSession>(
                 *settingsRegistry, *settingsBackend);
-#if !SNOW_SHOT_EDITION_MINI
+#if !SNOW_SHOT_EDITION_MINI && SNOW_SHOT_ENABLE_ACCOUNT
             using Session = presentation::settings::SettingsRuntimeSession;
             auto publishSyncState = [this] {
                 runtimeSession->setCloudSettingsSyncState(
@@ -2466,7 +2466,7 @@ class ApplicationController::Impl {
 #if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
     translation::TranslationService* translationService = nullptr;
 #endif
-#if !SNOW_SHOT_EDITION_MINI
+#if !SNOW_SHOT_EDITION_MINI && SNOW_SHOT_ENABLE_ACCOUNT
     std::unique_ptr<CloudSettingsSyncService> cloudSettingsSync;
 #endif
     std::unique_ptr<ScreenshotOcrRecognitionService> ocrRecognition;

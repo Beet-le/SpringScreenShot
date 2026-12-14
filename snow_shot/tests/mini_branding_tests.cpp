@@ -176,9 +176,7 @@ void brandingRetranslatesWithoutChangingIdentifiers() {
         const char* logo;
     };
     const Case cases[] = {
-        {"en_US", "About %1", "%1 logo"},
         {"zh_CN", "关于 %1", "%1 标志"},
-        {"zh_TW", "關於 %1", "%1 標誌"},
     };
     const QString product =
         edition::isMini ? QStringLiteral("Snow Shot Mini") : QStringLiteral("Snow Shot");

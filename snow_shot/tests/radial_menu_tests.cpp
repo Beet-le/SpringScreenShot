@@ -618,13 +618,14 @@ void appearance() {
         }
         wheel.hide();
     }
-    for (const auto& lang : {QStringLiteral("en_US"), QStringLiteral("zh_CN"),
-                             QStringLiteral("zh_TW"), QStringLiteral("ru")}) {
+    for (const auto& lang : {QStringLiteral("en_US"), QStringLiteral("zh_CN")}) {
         QTranslator translator;
-        require(translator.load(QStringLiteral(":/i18n/snow_shot_%1.qm").arg(lang)),
-                "load supported catalog");
-        QApplication::installTranslator(&translator);
-        QApplication::processEvents();
+        if (lang != QStringLiteral("en_US")) {
+            require(translator.load(QStringLiteral(":/i18n/snow_shot_%1.qm").arg(lang)),
+                    "load supported catalog");
+            QApplication::installTranslator(&translator);
+            QApplication::processEvents();
+        }
         wheel.openAt(pos, *screen, storage::defaultRadialMenuLayout(), 7, false);
         static_cast<void>(wheel.grab());
         const radial::Layout layout{wheel.width() * 0.5 - 1};

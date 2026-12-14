@@ -924,7 +924,7 @@ void paymentActionsStayInOneRowAndDetailsAreCentered() {
         page.resize(width, 640);
         verifyLayout();
     }
-    for (const auto* locale : {"zh_CN", "zh_TW"}) {
+    for (const auto* locale : {"zh_CN"}) {
         QTranslator translator;
         require(translator.load(
                     QStringLiteral(":/i18n/snow_shot_%1.qm").arg(QString::fromLatin1(locale))),
@@ -1218,7 +1218,7 @@ void registrationRequiresExplicitAgreement() {
                 text->textInteractionFlags().testFlag(Qt::LinksAccessibleByKeyboard) &&
                 text->textInteractionFlags().testFlag(Qt::LinksAccessibleByMouse),
             "both agreement documents can be opened with the mouse or keyboard");
-    for (const auto* locale : {"en_US", "zh_CN", "zh_TW", "ru"}) {
+    for (const auto* locale : {"zh_CN"}) {
         QTranslator translator;
         require(translator.load(
                     QStringLiteral(":/i18n/snow_shot_%1.qm").arg(QString::fromLatin1(locale))),
@@ -1686,19 +1686,13 @@ void accountUiAndCredits() {
             "missing and invalid credit values display zero");
 
     QTranslator russian;
-    require(russian.load(QStringLiteral(":/i18n/snow_shot_ru.qm")) &&
+    require(russian.load(QStringLiteral(":/i18n/snow_shot_zh_CN.qm")) &&
                 QCoreApplication::installTranslator(&russian),
-            "the embedded Russian catalog is available for formatting credits");
-    require(
-        AccountSessionService::formatCredits(QStringLiteral("19999999")) == u"1 кредит" &&
-            AccountSessionService::formatCredits(QStringLiteral("-20000000")) == u"−2 кредита" &&
-            AccountSessionService::formatCredits(QStringLiteral("110000000")) == u"11 кредитов" &&
-            AccountSessionService::formatCredits(QStringLiteral("210000000")) == u"21 кредит" &&
-            AccountSessionService::formatCredits(QStringLiteral("21474836510000000")) ==
-                u"2147483651 кредит" &&
-            AccountSessionService::formatCredits(QStringLiteral("-9223372036854775808")) ==
-                u"−922337203685 кредитов",
-        "Russian selects the correct plural form without changing the displayed amount");
+            "the embedded Simplified Chinese catalog is available for formatting credits");
+    require(AccountSessionService::formatCredits(QStringLiteral("19999999")) == u"1 积分" &&
+                AccountSessionService::formatCredits(QStringLiteral("9223372036854775807")) ==
+                    u"922337203685 积分",
+            "credit units follow the active catalog without changing the displayed amount");
     QCoreApplication::removeTranslator(&russian);
     Api api;
     api.debt = QStringLiteral("1000000000");
@@ -1747,12 +1741,8 @@ void accountUiAndCredits() {
         const char16_t* refund;
     };
     for (const auto& expected : {
-             LocalizedCredits{"en_US", u"0 credits", u"Total top-ups: 18800 credits",
-                              u"Outstanding balance: 100 credits", u"−990 credits"},
              LocalizedCredits{"zh_CN", u"0 积分", u"累计充值：18800 积分", u"待偿还欠款：100 积分",
                               u"−990 积分"},
-             LocalizedCredits{"zh_TW", u"0 積分", u"累計儲值：18800 積分", u"待償還欠款：100 積分",
-                              u"−990 積分"},
          }) {
         QTranslator translator;
         require(
@@ -1888,7 +1878,7 @@ void accountTransactionsRemainReadableWhenResized() {
         page.resize(width, 640);
         verify();
     }
-    for (const auto* locale : {"zh_CN", "zh_TW"}) {
+    for (const auto* locale : {"zh_CN"}) {
         QTranslator translator;
         require(translator.load(
                     QStringLiteral(":/i18n/snow_shot_%1.qm").arg(QString::fromLatin1(locale))),
@@ -1984,7 +1974,7 @@ void emptyAccountTransactionsMatchScreenshotHistory() {
             verify();
         }
     }
-    for (const auto* locale : {"zh_CN", "zh_TW"}) {
+    for (const auto* locale : {"zh_CN"}) {
         QTranslator translator;
         require(translator.load(
                     QStringLiteral(":/i18n/snow_shot_%1.qm").arg(QString::fromLatin1(locale))),
@@ -2050,8 +2040,6 @@ void accountWebsiteLinksFollowUiLanguage() {
     const LocalizedLink variants[] = {
         {"en_US", u"View account benefits", u""},
         {"zh_CN", u"查看账号权益", u"/zh"},
-        {"zh_TW", u"查看帳號權益", u"/zh"},
-        {"ru", u"Посмотреть преимущества аккаунта", u""},
     };
     const QUrl privacyUrl(snow_shot::app::distribution::privacyPolicyUrl());
     const QUrl termsUrl(snow_shot::app::distribution::userAgreementUrl());
@@ -2523,7 +2511,7 @@ void screenshots(const QString& directory) {
             scroll->setValue(scroll->maximum());
             capture(state + QStringLiteral("-%1-bottom").arg(width));
         }
-        for (const auto* locale : {"zh_CN", "zh_TW"}) {
+        for (const auto* locale : {"zh_CN"}) {
             QTranslator translator;
             require(translator.load(
                         QStringLiteral(":/i18n/snow_shot_%1.qm").arg(QString::fromLatin1(locale))),

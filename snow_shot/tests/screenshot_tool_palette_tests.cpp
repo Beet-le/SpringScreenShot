@@ -1168,8 +1168,7 @@ void recordingPostProcessingOptionsBindState() {
     requireRecordingButtonLabels();
     require(palette.setPhysicalScale(1.0), "restore the recording toolbar scale");
     auto& language = snow_shot::presentation::LanguageManager::instance();
-    const QStringList locales{QStringLiteral("en_US"), QStringLiteral("zh_CN"),
-                              QStringLiteral("zh_TW")};
+    const QStringList locales{QStringLiteral("en_US"), QStringLiteral("zh_CN")};
     for (const auto& locale : locales) {
         require(language.setLanguage(locale), "post-processing translation catalog must load");
         QCoreApplication::processEvents();
@@ -1543,8 +1542,7 @@ void recordingEffectSettingsModal() {
                 configuration,
             "progress bar color must not write recording configuration");
     auto& language = snow_shot::presentation::LanguageManager::instance();
-    for (const auto& locale :
-         {QStringLiteral("zh_CN"), QStringLiteral("zh_TW"), QStringLiteral("en_US")}) {
+    for (const auto& locale : {QStringLiteral("zh_CN"), QStringLiteral("en_US")}) {
         require(language.setLanguage(locale), "progress bar color translation catalog must load");
         QCoreApplication::processEvents();
         const auto label =
@@ -1701,7 +1699,6 @@ void recordingEffectSettingsModal() {
 void recordingExportFormatFitsTranslatedTextAtEachScale() {
     using namespace snow_shot::presentation;
     QTranslator chinese;
-    QTranslator russian;
     require(chinese.load(QStringLiteral(":/i18n/snow_shot_zh_CN.qm")) &&
                 QCoreApplication::installTranslator(&chinese),
             "load Simplified Chinese");
@@ -1752,12 +1749,8 @@ void recordingExportFormatFitsTranslatedTextAtEachScale() {
     require(palette.setPhysicalScale(1.25), "switch to a fractional toolbar scale");
     verifySelectedLabelFits();
 
-    require(russian.load(QStringLiteral(":/i18n/snow_shot_ru.qm")) &&
-                QCoreApplication::installTranslator(&russian),
-            "change the format label to Russian");
-    verifySelectedLabelFits();
     require(palette.setPhysicalScale(2.0),
-            "increase toolbar scale while the long label is selected");
+            "increase toolbar scale while the translated label is selected");
     verifySelectedLabelFits();
 
     const int labelWidth = input->fontMetrics().horizontalAdvance(input->text());
@@ -2497,16 +2490,6 @@ void dynamicToolbarLabelsUseEveryTranslationCatalog() {
          QStringLiteral("马赛克"),
          QStringLiteral("马赛克类型"),
          QStringLiteral("马赛克强度")},
-        {QStringLiteral("zh_TW"),
-         {QStringLiteral("拖曳工具列"), QStringLiteral("移至最下層"), QStringLiteral("下移一層"),
-          QStringLiteral("上移一層"), QStringLiteral("移至最上層"),
-          QStringLiteral("複製選取的元素"), QStringLiteral("刪除選取的元素"),
-          QStringLiteral("直線箭頭"), QStringLiteral("曲線箭頭"), QStringLiteral("折線箭頭")},
-         QStringLiteral("在錄製中顯示按鍵"),
-         QStringLiteral("浮雕"),
-         QStringLiteral("馬賽克"),
-         QStringLiteral("馬賽克類型"),
-         QStringLiteral("馬賽克強度")},
     };
     for (const TranslationExpectation& expectation : expectations) {
         require(language.setLanguage(expectation.language),
@@ -4040,6 +4023,8 @@ void groupedDrawingOptionsShowShortcutTooltips() {
         {QStringLiteral("arrow"), QStringLiteral("Arrow (2)")},
         {QStringLiteral("distance"), distanceTooltip},
         {QStringLiteral("angle"), angleTooltip},
+        {QStringLiteral("bracket"), QStringLiteral("Symbol annotation")},
+        {QStringLiteral("speech-bubble"), QStringLiteral("Speech bubble")},
         {QStringLiteral("line"), QStringLiteral("Line (%1)")
                                      .arg(snow_shot::shortcuts::formatShortcutListDisplayText(
                                          settings.shortcuts(QStringLiteral("line"))))},
@@ -4061,7 +4046,7 @@ void groupedDrawingOptionsShowShortcutTooltips() {
 
         const auto buttons = popover->contentWidget()->findChildren<adqt::widgets::AdButton*>();
         const qsizetype expectedCount =
-            QString::fromLatin1(triggerName) == QStringLiteral("screenshotArrowLineButton") ? 4 : 2;
+            QString::fromLatin1(triggerName) == QStringLiteral("screenshotArrowLineButton") ? 6 : 2;
         require(buttons.size() == expectedCount,
                 "default drawing group should expose all configured tools");
         for (auto* button : buttons) {
@@ -4350,7 +4335,6 @@ void moveToolPresentationUsesTheOwningShortcutScope() {
 
     const std::pair<QString, QString> translations[] = {
         {QStringLiteral("zh_CN"), QStringLiteral("调整窗口大小")},
-        {QStringLiteral("zh_TW"), QStringLiteral("調整視窗大小")},
     };
     for (const auto& [locale, translation] : translations) {
         require(language.setLanguage(locale), "Resize window language setup failed");
@@ -6999,8 +6983,7 @@ void quickSaveStacksAndLayoutMigration() {
         require(quickOption != nullptr && saveOption != nullptr,
                 "reopening the save stack should recreate both save options");
         auto& language = snow_shot::presentation::LanguageManager::instance();
-        for (const auto& entry : {std::pair{QStringLiteral("zh_CN"), QStringLiteral("快速保存")},
-                                  std::pair{QStringLiteral("zh_TW"), QStringLiteral("快速儲存")}}) {
+        for (const auto& entry : {std::pair{QStringLiteral("zh_CN"), QStringLiteral("快速保存")}}) {
             require(language.setLanguage(entry.first), "quick-save language setup failed");
             QCoreApplication::processEvents();
             require(trigger->accessibleName() == entry.second &&
@@ -7475,7 +7458,7 @@ void scrollingSelectionButtonsDragAndLockAxis() {
     auto& languages = snow_shot::presentation::LanguageManager::instance();
     require(languages.setLanguage(QStringLiteral("en_US")), "load English movement labels");
     const QString english = vertical->toolTip();
-    for (const auto& language : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+    for (const auto& language : {QStringLiteral("zh_CN")}) {
         require(languages.setLanguage(language), "load translated movement labels");
         QCoreApplication::processEvents();
         require(vertical->toolTip() != english && vertical->accessibleName() == vertical->toolTip(),
@@ -7608,8 +7591,8 @@ void scrollingCaptureInterfaceCheckboxFollowsToolbarLayout() {
 
     const QString snapshotDirectory =
         qEnvironmentVariable("SNOW_SHOT_SCROLLING_SETTINGS_SNAPSHOT_DIR");
-    for (const auto& locale : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW"),
-                               QStringLiteral("ru"), QStringLiteral("en_US")}) {
+    for (const auto& locale :
+         {QStringLiteral("zh_CN"), QStringLiteral("en_US")}) {
         require(language.setLanguage(locale), "load checkbox language");
         QCoreApplication::processEvents();
         const QString label =
@@ -7911,29 +7894,25 @@ void scrollingScreenshotExposesAxisRecognitionModes() {
     editingButton->click();
     require(editingRequests == 2, "recreated Image Editing dispatches exactly once");
     const QString englishIntervalLabel = interval->accessibleName();
-    for (const auto& locale : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
-        require(languages.setLanguage(locale), "load interval translations");
-        QCoreApplication::processEvents();
-        const QString splitLabel =
-            QString::fromUtf8(locale == QStringLiteral("zh_CN") ? "图像分割" : "影像分割");
-        require(splitButton->toolTip() == splitLabel &&
-                    splitButton->accessibleName() == splitButton->toolTip(),
-                "Image Splitting must retranslate its tooltip and accessible name");
-        const QString editingLabel =
-            QString::fromUtf8(locale == QStringLiteral("zh_CN") ? "图像编辑" : "影像編輯");
-        require(editingButton->toolTip() == editingLabel &&
-                    editingButton->accessibleName() == editingLabel,
-                "Image Editing must retranslate its tooltip and accessible name");
-        require(interval->toolTip().isEmpty() &&
-                    interval->accessibleName() != englishIntervalLabel &&
-                    interval->valueText() == QStringLiteral("350ms"),
-                "interval label must translate while retaining the ms unit");
-        static_cast<void>(palette.setPhysicalScale(locale == QStringLiteral("zh_CN") ? 1.0 : 1.5));
-        require(interval->width() >=
-                    interval->iconSize().width() +
-                        interval->fontMetrics().horizontalAdvance(QStringLiteral("1000ms")) + 8,
-                "the editor must fit the maximum value and icon at each scale");
-    }
+    require(languages.setLanguage(QStringLiteral("zh_CN")), "load interval translations");
+    QCoreApplication::processEvents();
+    const QString splitLabel = QString::fromUtf8("图像分割");
+    require(splitButton->toolTip() == splitLabel &&
+                splitButton->accessibleName() == splitButton->toolTip(),
+            "Image Splitting must retranslate its tooltip and accessible name");
+    const QString editingLabel = QString::fromUtf8("图像编辑");
+    require(editingButton->toolTip() == editingLabel &&
+                editingButton->accessibleName() == editingLabel,
+            "Image Editing must retranslate its tooltip and accessible name");
+    require(interval->toolTip().isEmpty() &&
+                interval->accessibleName() != englishIntervalLabel &&
+                interval->valueText() == QStringLiteral("350ms"),
+            "interval label must translate while retaining the ms unit");
+    static_cast<void>(palette.setPhysicalScale(1.0));
+    require(interval->width() >=
+                interval->iconSize().width() +
+                    interval->fontMetrics().horizontalAdvance(QStringLiteral("1000ms")) + 8,
+            "the editor must fit the maximum value and icon");
     require(languages.setLanguage(QStringLiteral("en_US")), "restore English interval labels");
     QCoreApplication::processEvents();
     require(interval->toolTip().isEmpty() && interval->accessibleName() == englishIntervalLabel,
@@ -8634,17 +8613,6 @@ void imageConversionToolsExposeRecognitionActions() {
                 html->accessibleName() == QStringLiteral("转换为 HTML") &&
                 group->accessibleName() == QStringLiteral("转换为 HTML"),
             "conversion buttons retranslate to Simplified Chinese");
-    require(language.setLanguage(QStringLiteral("zh_TW")),
-            "load Traditional Chinese toolbar labels");
-    QCoreApplication::processEvents();
-    require(palette.findChild<adqt::widgets::AdButton*>(
-                       QStringLiteral("screenshotShowOriginalImageButton"))
-                    ->accessibleName() == QStringLiteral("顯示原圖"),
-            "original-image button retranslates to Traditional Chinese");
-    require(markdown->accessibleName() == QStringLiteral("轉換為 Markdown") &&
-                html->accessibleName() == QStringLiteral("轉換為 HTML") &&
-                group->accessibleName() == QStringLiteral("轉換為 HTML"),
-            "conversion buttons retranslate to Traditional Chinese");
     require(language.setLanguage(QStringLiteral("en_US")), "restore English toolbar labels");
     QCoreApplication::processEvents();
     palette.setImageConversionBusy(false, false);
@@ -8854,8 +8822,7 @@ void ocrToolReplacesSelectionActionToolbarContents() {
                 "OCR toolbar uses shared values, order and localized labels");
         }
     };
-    for (const QString& locale : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW"),
-                                  QStringLiteral("ru"), QStringLiteral("en_US")}) {
+    for (const QString& locale : {QStringLiteral("zh_CN"), QStringLiteral("en_US")}) {
         require(language.setLanguage(locale), "switch OCR formatting language");
         QCoreApplication::processEvents();
         checkSharedOptions(formattingSelect, snow_shot::ocrFormattingOptions());
@@ -10152,8 +10119,7 @@ void pressureBrushToolbarPreservesStylesAndMixedSelection() {
         const char* regular;
         const char* pressure;
     } translations[] = {{"en_US", "Regular brush", "Pressure-sensitive brush"},
-                        {"zh_CN", "普通画笔", "压感画笔"},
-                        {"zh_TW", "一般畫筆", "壓感畫筆"}};
+                        {"zh_CN", "普通画笔", "压感画笔"}};
     for (const auto& translation : translations) {
         require(language.setLanguage(QString::fromLatin1(translation.locale)),
                 "brush translation catalog must load");
@@ -12426,14 +12392,6 @@ void watermarkTemplateLibraryAndEditorApplySnapshotsDeterministically() {
                 deleteModal->acceptAccentRole() == adqt::widgets::AdButton::AccentRole::Danger,
             "template deletion should use the specified danger confirmation");
 
-    require(languageManager.setLanguage(QStringLiteral("zh_TW")),
-            "Traditional Chinese Delete template language setup should succeed");
-    QCoreApplication::processEvents();
-    require(deleteModal->windowTitle() == QStringLiteral("刪除範本") &&
-                deleteModal->text() == QStringLiteral("刪除範本「Duplicate」？此操作無法復原") &&
-                deleteModal->acceptButton()->text() == QStringLiteral("刪除") &&
-                deleteModal->rejectButton()->text() == QStringLiteral("取消"),
-            "the open Delete template confirmation should retranslate in place");
     require(languageManager.setLanguage(QStringLiteral("en_US")),
             "English Delete template language restoration should succeed");
     QCoreApplication::processEvents();
@@ -12636,12 +12594,6 @@ void drawTemplateSelectSavesFiltersInsertsAndDeletes() {
     require(name != nullptr, "Add Template should expose a name input");
     require(name->text() == QStringLiteral("Template 1"),
             "Add Template should generate Template 1");
-    require(language.setLanguage(QStringLiteral("zh_TW")),
-            "Draw Template modal should load Traditional Chinese");
-    QCoreApplication::processEvents();
-    require(modal->windowTitle() == QStringLiteral("新增範本") &&
-                select->placeholder() == QStringLiteral("標註範本"),
-            "an open Add Template modal should retranslate without closing");
     require(language.setLanguage(QStringLiteral("en_US")),
             "Draw Template test should restore English");
     QCoreApplication::processEvents();
@@ -14380,7 +14332,7 @@ void magnifierControlsRetranslateAndRenderPreviews() {
                                        SnowCanvasMagnifierStylePropertySharpMagnification;
     palette.setStyleToolbarState(mixedOutline);
     for (const auto& locale :
-         {QStringLiteral("en_US"), QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+         {QStringLiteral("en_US"), QStringLiteral("zh_CN")}) {
         require(language.setLanguage(locale), "magnifier translations must load");
         QCoreApplication::processEvents();
         auto* factor =
@@ -14714,7 +14666,7 @@ void bracketSettingsAndIcons() {
         require(sheet.save(path), "save actual toolbar icons in both themes and four states");
     auto& language = LanguageManager::instance();
     for (const auto& locale :
-         {QStringLiteral("en_US"), QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+         {QStringLiteral("en_US"), QStringLiteral("zh_CN")}) {
         require(language.setLanguage(locale), "load bracket translations");
         QCoreApplication::processEvents();
         require(bracket->accessibleName() ==
@@ -14945,7 +14897,7 @@ void angleSettingsAndWheelPreserveIndependentProperties() {
     const int beforeLanguage = edits;
     const auto beforeLanguageDefaults = palette.creationStyleDefaults().angle;
     for (const QString& locale :
-         {QStringLiteral("en_US"), QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+         {QStringLiteral("en_US"), QStringLiteral("zh_CN")}) {
         require(mutableLanguage.setLanguage(locale), "angle controls should support every locale");
         QCoreApplication::processEvents();
         require(
@@ -15226,7 +15178,7 @@ void distanceSettingsExposeIndependentPropertiesAndHoverWheel() {
         QStringLiteral("screenshotDistanceDecimalsSelect"));
     const int beforeLanguageChange = edits;
     for (const QString& locale :
-         {QStringLiteral("en_US"), QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+         {QStringLiteral("en_US"), QStringLiteral("zh_CN")}) {
         require(language.setLanguage(locale), "distance controls should load every catalog");
         QCoreApplication::processEvents();
         const QString factorLabel =
@@ -15463,7 +15415,7 @@ void distanceMoreUnitsFollowAuthoritativeSelection() {
     const auto restoreLanguage =
         qScopeGuard([&] { static_cast<void>(language.setLanguage(previousLanguage)); });
     for (const auto& locale :
-         {QStringLiteral("en_US"), QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+         {QStringLiteral("en_US"), QStringLiteral("zh_CN")}) {
         require(language.setLanguage(locale), "load distance unit translations");
         QCoreApplication::processEvents();
         more = moreButton();
@@ -15721,11 +15673,6 @@ void arrowOutlineEditorMatchesTextStroke() {
     QCoreApplication::processEvents();
     require(widthPreset->toolTip() == QStringLiteral("箭头描边宽度 4 像素"),
             "open outline popup retranslates");
-    require(language.setLanguage(QStringLiteral("zh_TW")),
-            "outline translates to Traditional Chinese");
-    QCoreApplication::processEvents();
-    require(widthPreset->toolTip() == QStringLiteral("箭頭描邊寬度 4 像素"),
-            "outline uses Traditional Chinese");
     require(language.setLanguage(QStringLiteral("en_US")), "restore English for mixed values");
     picker->setPopupVisible(false);
     SnowCanvasStyleToolbarState selected;
@@ -15908,21 +15855,6 @@ void arrowheadOptionsRetranslateInPlace() {
             "shaft editor must retranslate to Simplified Chinese");
     require(indentedOption->toolTip() == QStringLiteral("起始箭头 内凹三角形"),
             "indented triangle should retranslate to Simplified Chinese");
-
-    require(languageManager.setLanguage(QStringLiteral("zh_TW")),
-            "Traditional Chinese should load for arrowhead retranslation");
-    QCoreApplication::processEvents();
-    require(startTrigger->accessibleName() == QStringLiteral("\u8d77\u59cb\u7bad\u982d"),
-            "arrowhead trigger should retranslate to Traditional Chinese");
-    require(noneOption->toolTip() == QStringLiteral("\u8d77\u59cb\u7bad\u982d \u7121"),
-            "open arrowhead option should retranslate to Traditional Chinese");
-    require(ratioTrigger->accessibleName() == QStringLiteral("箭頭端點比例（捲動調整）"),
-            "ratio editor retranslates to Traditional Chinese");
-    require(shaftTrigger->accessibleName() == QStringLiteral("箭桿類型") &&
-                taperedOption->toolTip() == QStringLiteral("漸寬箭桿"),
-            "shaft editor must retranslate to Traditional Chinese");
-    require(indentedOption->toolTip() == QStringLiteral("起始箭頭 內凹三角形"),
-            "indented triangle should retranslate to Traditional Chinese");
 
     require(languageManager.setLanguage(QStringLiteral("en_US")),
             "English should be restorable after arrowhead retranslation");
@@ -16160,7 +16092,7 @@ void textEmphasisButtonsToggleMixedStylesAndSurviveReuse() {
             "mixed emphasis is unchecked and described accessibly");
     auto& language = snow_shot::presentation::LanguageManager::instance();
     for (const auto& locale :
-         {QStringLiteral("zh_CN"), QStringLiteral("zh_TW"), QStringLiteral("en_US")}) {
+         {QStringLiteral("zh_CN"), QStringLiteral("en_US")}) {
         require(language.setLanguage(locale), "load emphasis translations");
         QCoreApplication::processEvents();
         const auto translated = [&](const char* source) {
@@ -16925,7 +16857,7 @@ void sequenceNumberNumericTypeEditorPreservesValuesAndRetranslates() {
     require(group->checkedId() == 4, "format survives editor recreation and DPI changes");
     auto& language = snow_shot::presentation::LanguageManager::instance();
     for (const auto& locale :
-         {QStringLiteral("zh_CN"), QStringLiteral("zh_TW"), QStringLiteral("en_US")}) {
+         {QStringLiteral("zh_CN"), QStringLiteral("en_US")}) {
         require(language.setLanguage(locale), "numeric format translation catalog loads");
         QCoreApplication::processEvents();
         require(group == findGroup() && group->checkedId() == 4,
@@ -21079,21 +21011,15 @@ void strokeRenderingPopupKeepsDpiAndRetranslates() {
             "toolbar counter-scaling should not resize stroke rendering popup controls");
     requireStrokeRenderingBesidePatterns(row);
     snapshot(150);
-    for (const auto& locale : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
-        require(language.setLanguage(locale), "load translated stroke rendering labels");
-        QApplication::processEvents();
-        const QStringList expected =
-            locale == QStringLiteral("zh_CN")
-                ? QStringList{QStringLiteral("建筑师"), QStringLiteral("艺术家"),
-                              QStringLiteral("漫画家")}
-                : QStringList{QStringLiteral("建築師"), QStringLiteral("藝術家"),
-                              QStringLiteral("漫畫家")};
-        for (int index = 0; index < buttons.size(); ++index) {
-            require(
-                buttons.at(index)->toolTip() == expected.at(index) &&
+    require(language.setLanguage(QStringLiteral("zh_CN")),
+            "load translated stroke rendering labels");
+    QApplication::processEvents();
+    const QStringList expected{QStringLiteral("建筑师"), QStringLiteral("艺术家"),
+                               QStringLiteral("漫画家")};
+    for (int index = 0; index < buttons.size(); ++index) {
+        require(buttons.at(index)->toolTip() == expected.at(index) &&
                     buttons.at(index)->accessibleName() == expected.at(index),
                 "open rendering style controls should retranslate tooltips and accessible names");
-        }
     }
 }
 
@@ -22093,7 +22019,7 @@ void autoFilterControlsShareStylesAndKeepCategoryUnselected() {
     QCoreApplication::processEvents();
     auto& languageManager = snow_shot::presentation::LanguageManager::instance();
     for (const auto& language :
-         {QStringLiteral("zh_CN"), QStringLiteral("zh_TW"), QStringLiteral("en_US")}) {
+         {QStringLiteral("zh_CN"), QStringLiteral("en_US")}) {
         require(languageManager.setLanguage(language), "Auto Filter translation catalog loads");
         QCoreApplication::processEvents();
         require(category->placeholder() ==
@@ -22268,7 +22194,7 @@ void moveToolExposesCaptureCursorAndRecaptureOptions() {
     require(unitCommands == 2, "unit clicks dispatch exactly once each");
     auto& language = snow_shot::presentation::LanguageManager::instance();
     for (const QString& locale :
-         {QStringLiteral("zh_CN"), QStringLiteral("zh_TW"), QStringLiteral("en_US")}) {
+         {QStringLiteral("zh_CN"), QStringLiteral("en_US")}) {
         require(language.setLanguage(locale), "unit tooltip catalogs must load");
         QCoreApplication::processEvents();
         const auto tooltip =
@@ -22630,7 +22556,7 @@ void regionSwitcherRetranslatesAndRenders() {
         adqt::theme::ThemeManager::instance().applyTo(*qApp);
         const auto scheme = snow_shot::presentation::styles::generateThemeColorScheme();
         for (const auto& locale :
-             {QStringLiteral("en_US"), QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+             {QStringLiteral("en_US"), QStringLiteral("zh_CN")}) {
             require(language.setLanguage(locale), "region catalog loads");
             setScreenshotRegionPreference(ScreenshotRegionType::Curve);
             palette.setScreenshotRegionType(ScreenshotRegionType::Curve);
@@ -22936,7 +22862,7 @@ void layoutCompactionToolbar() {
     require(palette.setPhysicalScale(1.0), "restore compaction DPI scale");
     auto& language = snow_shot::presentation::LanguageManager::instance();
     for (const auto& locale :
-         {QStringLiteral("zh_CN"), QStringLiteral("zh_TW"), QStringLiteral("en_US")}) {
+         {QStringLiteral("zh_CN"), QStringLiteral("en_US")}) {
         require(language.setLanguage(locale), "compaction locale must load");
         QCoreApplication::processEvents();
         require(opacity->accessibleName() ==

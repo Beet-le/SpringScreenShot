@@ -4023,6 +4023,7 @@
           [
             "bracket",
             "angle",
+            "speech-bubble",
             "distance",
             "line",
             "arrow"
@@ -4039,7 +4040,6 @@
             "text"
           ],
           [
-            "speech-bubble",
             "serial-number"
           ],
           [

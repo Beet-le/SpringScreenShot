@@ -325,7 +325,7 @@ void verifyLocalizedLayout(QWidget& page, const QString& prefix, Require require
     auto& themes = snow_shot::presentation::styles::ThemeManager::instance();
     const auto originalMode = themes.themeMode();
     QTranslator translator;
-    require(translator.load(QStringLiteral(":/i18n/snow_shot_ru.qm")),
+    require(translator.load(QStringLiteral(":/i18n/snow_shot_zh_CN.qm")),
             "load a translated layout for the view switch");
     QCoreApplication::installTranslator(&translator);
     const auto restore = qScopeGuard([&] {

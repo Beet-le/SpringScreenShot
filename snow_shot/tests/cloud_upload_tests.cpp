@@ -672,24 +672,20 @@ void widgetContracts(QApplication& app) {
                          destination->mapTo(&widget, destination->rect().center()).y()) <= 1 &&
                 destination->width() == 230,
             "default destination aligns its title and fixed-width control horizontally");
-    for (const auto& language : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
-        require(presentation::LanguageManager::instance().setLanguage(language),
-                "translate cloud settings subtitle");
-        flushEvents();
-        require(defaultDescription->text() == QCoreApplication::translate(
-                                                  "CloudUploadSettingsWidget", descriptionSource) &&
-                    defaultDescription->isVisible(),
-                "default upload description retranslates in place");
-        require(title->text() == (language == QStringLiteral("zh_CN")
-                                      ? QString::fromUtf8("上传配置")
-                                      : QString::fromUtf8("上傳設定")),
-                "cloud settings subtitle translates on language change");
-        require(widget.findChild<QLabel*>(QStringLiteral("cloudUploadConfigurationsEmpty"))
-                        ->font()
-                        .pixelSize() == scheme.metricAlias.fontSize,
-                "retranslated cloud empty state preserves the shared font size");
-    }
-    savePreview(QStringLiteral("empty-zh-TW.png"));
+    require(presentation::LanguageManager::instance().setLanguage(QStringLiteral("zh_CN")),
+            "translate cloud settings subtitle");
+    flushEvents();
+    require(defaultDescription->text() == QCoreApplication::translate(
+                                              "CloudUploadSettingsWidget", descriptionSource) &&
+                defaultDescription->isVisible(),
+            "default upload description retranslates in place");
+    require(title->text() == QString::fromUtf8("上传配置"),
+            "cloud settings subtitle translates on language change");
+    require(widget.findChild<QLabel*>(QStringLiteral("cloudUploadConfigurationsEmpty"))
+                    ->font()
+                    .pixelSize() == scheme.metricAlias.fontSize,
+            "retranslated cloud empty state preserves the shared font size");
+    savePreview(QStringLiteral("empty-zh-CN.png"));
     require(presentation::LanguageManager::instance().setLanguage(QStringLiteral("en_US")),
             "restore cloud settings language");
     flushEvents();

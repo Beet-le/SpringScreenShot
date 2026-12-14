@@ -43,7 +43,7 @@ class TranslationCatalogTests(unittest.TestCase):
     def save_input(self, locale, root):
         ET.ElementTree(root).write(self.inputs / f"snow_shot_{locale}.ts", encoding="utf-8")
 
-    def fragment(self, locale="en_US", module="core"):
+    def fragment(self, locale="zh_CN", module="core"):
         return self.directory / module / f"snow_shot_{module}_{locale}.ts"
 
     def snapshot(self):
@@ -135,15 +135,6 @@ class TranslationCatalogTests(unittest.TestCase):
             catalogs.split(self.directory, self.inputs)
         self.assertEqual(before, self.snapshot())
 
-    def test_parity_failure_does_not_partially_write_any_locale(self):
-        before = self.snapshot()
-        root = ET.parse(self.inputs / "snow_shot_zh_TW.ts").getroot()
-        root.find("context/message/source").text = "Only one language has this key"
-        self.save_input("zh_TW", root)
-        with self.assertRaisesRegex(ValueError, "message keys differ"):
-            catalogs.split(self.directory, self.inputs)
-        self.assertEqual(before, self.snapshot())
-
     def test_metadata_plural_disambiguation_and_mixed_text_survive(self):
         for locale in catalogs.LOCALES:
             root = catalogs.empty_catalog(locale)
@@ -228,9 +219,9 @@ class TranslationCatalogTests(unittest.TestCase):
     def test_wrong_locale_is_rejected(self):
         path = self.fragment()
         root = ET.parse(path).getroot()
-        root.set("language", "zh_CN")
+        root.set("language", "en_US")
         ET.ElementTree(root).write(path, encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "expected a TS catalog for en_US"):
+        with self.assertRaisesRegex(ValueError, "expected a TS catalog for zh_CN"):
             catalogs.merge(self.directory, self.inputs)
 
     def test_unfinished_can_be_updated_but_fails_check(self):
@@ -249,14 +240,6 @@ class TranslationCatalogTests(unittest.TestCase):
         root.find("context/message/translation").text = "Unexpected %2"
         path.write_bytes(catalogs.canonical_bytes(root))
         with self.assertRaisesRegex(ValueError, "changed placeholders"):
-            catalogs.check(self.directory)
-
-    def test_nonidentity_english_is_rejected(self):
-        path = self.fragment()
-        root = ET.parse(path).getroot()
-        root.find("context/message/translation").text = "Different English"
-        path.write_bytes(catalogs.canonical_bytes(root))
-        with self.assertRaisesRegex(ValueError, "en_US must be identity"):
             catalogs.check(self.directory)
 
 

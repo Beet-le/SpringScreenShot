@@ -127,8 +127,7 @@ void additionalLanguageSelectors() {
          {QStringLiteral("Thai"), QStringLiteral("泰语"), QStringLiteral("泰語")}},
         {QStringLiteral("vi"),
          {QStringLiteral("Vietnamese"), QStringLiteral("越南语"), QStringLiteral("越南語")}}};
-    const QStringList locales{QStringLiteral("en_US"), QStringLiteral("zh_CN"),
-                              QStringLiteral("zh_TW")};
+    const QStringList locales{QStringLiteral("en_US"), QStringLiteral("zh_CN")};
     for (const auto& language : languages) {
         auto preferences = service.preferences();
         preferences.sourceLanguage = language.code;
@@ -137,10 +136,12 @@ void additionalLanguageSelectors() {
         require(service.savePreferences(preferences), "select additional languages in shared UI");
         for (int index = 0; index < locales.size(); ++index) {
             QTranslator translator;
-            require(translator.load(QStringLiteral("snow_shot_%1.qm").arg(locales[index]),
-                                    QStringLiteral(SNOW_SHOT_TEST_TRANSLATIONS_DIR)),
-                    "load localized additional language names");
-            QCoreApplication::installTranslator(&translator);
+            if (locales[index] != QStringLiteral("en_US")) {
+                require(translator.load(QStringLiteral("snow_shot_%1.qm").arg(locales[index]),
+                                        QStringLiteral(SNOW_SHOT_TEST_TRANSLATIONS_DIR)),
+                        "load localized additional language names");
+                QCoreApplication::installTranslator(&translator);
+            }
             QEvent languageChange(QEvent::LanguageChange);
             QApplication::sendEvent(&page, &languageChange);
             QApplication::sendEvent(modal->contentWidget(), &languageChange);
@@ -1330,13 +1331,14 @@ void navigationThemesLanguagesAndGeometry() {
             const QString theme = appearance == styles::ThemeAppearance::Light
                                       ? QStringLiteral("light")
                                       : QStringLiteral("dark");
-            for (const auto& locale :
-                 {QStringLiteral("en_US"), QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+            for (const auto& locale : {QStringLiteral("en_US"), QStringLiteral("zh_CN")}) {
                 QTranslator translator;
-                require(translator.load(QStringLiteral("snow_shot_%1.qm").arg(locale),
-                                        QStringLiteral(SNOW_SHOT_TEST_TRANSLATIONS_DIR)),
-                        "load complete translation catalog");
-                QCoreApplication::installTranslator(&translator);
+                if (locale != QStringLiteral("en_US")) {
+                    require(translator.load(QStringLiteral("snow_shot_%1.qm").arg(locale),
+                                            QStringLiteral(SNOW_SHOT_TEST_TRANSLATIONS_DIR)),
+                            "load complete translation catalog");
+                    QCoreApplication::installTranslator(&translator);
+                }
                 flushEvents();
                 const QString copyCloseShortcut = snow_shot::shortcuts::formatShortcutDisplayText(
                     snow_shot::shortcuts::bindingFromPortableText(QStringLiteral("Ctrl+Q")));

@@ -561,12 +561,13 @@ void settingsRowsHaveOnlySectionSpacing(const settings::SettingsRegistry& regist
         verifyRows();
     }
     auto& languageManager = snow_shot::presentation::LanguageManager::instance();
-    for (const QString& language :
-         {QStringLiteral("zh_CN"), QStringLiteral("zh_TW"), QStringLiteral("en_US")}) {
-        require(languageManager.setLanguage(language), "change the settings row language");
-        drainEvents();
-        verifyRows();
-    }
+    require(languageManager.setLanguage(QStringLiteral("zh_CN")),
+            "change the settings row language");
+    drainEvents();
+    verifyRows();
+    require(languageManager.setLanguage(QStringLiteral("en_US")), "restore the source language");
+    drainEvents();
+    verifyRows();
 }
 
 class CountingStyle final : public QProxyStyle {
@@ -716,9 +717,7 @@ void variableDescriptionLinks(const settings::SettingsRegistry& registry,
             owner.resize(originalSize);
             drainEvents();
         }
-        require(language.setLanguage(field == fields.constFirst() ? QStringLiteral("zh_CN")
-                                                                  : QStringLiteral("zh_TW")),
-                "switch open help to Chinese");
+        require(language.setLanguage(QStringLiteral("zh_CN")), "switch open help to Chinese");
         drainEvents();
         const auto translated = modal->contentWidget()->findChildren<AdDescriptions*>();
         const QString title =
@@ -846,97 +845,6 @@ void scrollingLoadsSections(const settings::SettingsRegistry& registry,
     page.resize(880, 1000);
     drainEvents();
     require(bar->value() <= bar->maximum(), "resize preserves a valid scroll position");
-}
-
-void cloudSettingsSyncControls(const settings::SettingsRegistry& registry,
-                               settings::SettingsRuntimeSession& session) {
-    SettingsPageWidget page(registry, QStringLiteral("files-history"), session);
-    page.resize(880, 620);
-    int settingsChecks = 0;
-    int manualChecks = 0;
-    settings::SettingsLocation destination;
-    QObject::connect(&session, &settings::SettingsRuntimeSession::cloudSettingsSyncCheckRequested,
-                     &page, [&] { ++settingsChecks; });
-    QObject::connect(&session, &settings::SettingsRuntimeSession::cloudSettingsSyncRequested, &page,
-                     [&] { ++manualChecks; });
-    QObject::connect(&page, &SettingsPageWidget::commandRequested, &page,
-                     [&](const settings::SettingsCommand& command) {
-                         if (command.kind == settings::SettingsCommandKind::Navigate)
-                             destination = command.location;
-                     });
-    page.show();
-    page.reveal({page.pageId(), QStringLiteral("storage-status"),
-                 QStringLiteral("storage.cloud-settings-sync")});
-    drainEvents();
-    require(settingsChecks == 1, "opening Settings requests a background check");
-    auto* button =
-        page.findChild<adqt::widgets::AdButton*>(QStringLiteral("settings-cloud-settings-sync"));
-    require(button && button->text() == u"Sign in to sync settings",
-            "the signed-out row asks the user to sign in");
-    require(button->iconRef() == adqt::icons::antd::outlined::Login(),
-            "the signed-out row shows the login icon");
-    button->click();
-    require(destination.pageId == u"account", "the signed-out row opens the account page");
-
-    session.setCloudSettingsSyncState({true, true, {}});
-    require(button->text() == u"Settings", "the signed-in row opens sync settings");
-    require(button->iconRef() == adqt::icons::antd::outlined::Setting(),
-            "signing in switches the row to the settings icon");
-    button->click();
-    drainEvents();
-    auto* dialog = page.findChild<adqt::widgets::AdModal*>(
-        QStringLiteral("settings-cloud-settings-sync-dialog"));
-    require(dialog && dialog->isOpen() && !dialog->footerVisible(),
-            "the sync dialog contains only its controls and the standard close button");
-    auto* body = dialog->contentWidget();
-    auto* enabled = body->findChild<adqt::widgets::AdSwitch*>(
-        QStringLiteral("settings-cloud-settings-sync-enabled"));
-    auto* manual = body->findChild<adqt::widgets::AdButton*>(
-        QStringLiteral("settings-cloud-settings-sync-now"));
-    auto* last =
-        body->findChild<QLabel*>(QStringLiteral("settings-cloud-settings-sync-last-success"));
-    require(enabled && enabled->isChecked() && manual && manual->isEnabled() && last &&
-                last->text() == u"Last sync: Not synced yet",
-            "the dialog reflects enabled sync before the first success");
-    require(manual->iconRef() == adqt::icons::antd::outlined::CloudSync(),
-            "the manual sync button shows the cloud sync icon");
-    require(last->geometry().right() < manual->geometry().left() &&
-                qAbs(last->geometry().center().y() - manual->geometry().center().y()) <= 1,
-            "manual sync appears to the right of the last sync text on the same row");
-    manual->click();
-    require(manualChecks == 1 && dialog->isOpen(), "manual sync leaves the settings dialog open");
-
-    const auto success = QDateTime::fromString(QStringLiteral("2026-09-03T08:30:00Z"), Qt::ISODate);
-    auto& language = snow_shot::presentation::LanguageManager::instance();
-    const auto localizedTime = [&] {
-        return language.currentLocale().toString(success.toLocalTime(), QLocale::ShortFormat);
-    };
-    const QString expectedLastSync = QStringLiteral("Last sync: %1").arg(localizedTime());
-    session.setCloudSettingsSyncState({true, true, success});
-    require(last->text() == expectedLastSync, "the dialog displays the localized last sync time");
-    QObject::connect(&session, &settings::SettingsRuntimeSession::cloudSettingsSyncEnabledRequested,
-                     &page,
-                     [&](bool next) { session.setCloudSettingsSyncState({true, next, success}); });
-    enabled->click();
-    require(!enabled->isChecked() && !manual->isEnabled() && last->text() == expectedLastSync,
-            "pausing disables manual sync and preserves the last successful time");
-    enabled->click();
-    require(enabled->isChecked() && manual->isEnabled(), "resuming enables manual sync");
-    require(language.setLanguage(QStringLiteral("zh_CN")), "switch the open dialog to Chinese");
-    drainEvents();
-    require(last->text() == QStringLiteral("上次同步：%1").arg(localizedTime()) &&
-                manual->text() == u"立即同步",
-            "the open dialog retranslates the last sync text and button");
-    require(language.setLanguage(QStringLiteral("en_US")), "restore English settings labels");
-    drainEvents();
-    session.setCloudSettingsSyncState({});
-    drainEvents();
-    require(button->text() == u"Sign in to sync settings" &&
-                !page.findChild<adqt::widgets::AdModal*>(
-                    QStringLiteral("settings-cloud-settings-sync-dialog")),
-            "sign-out closes the previous account's settings dialog");
-    require(button->iconRef() == adqt::icons::antd::outlined::Login(),
-            "signing out restores the login icon");
 }
 
 void deferredSections(const settings::SettingsRegistry& registry,
@@ -1399,16 +1307,12 @@ void multiSettingsSelectsSearch(const settings::SettingsRegistry& registry,
                         select->placeholder() == QStringLiteral("Select scenarios"),
                     "empty shutter sound selection displays its scenario placeholder");
             auto& languages = snow_shot::presentation::LanguageManager::instance();
-            const QMap<QString, QString> placeholders{
-                {QStringLiteral("zh_CN"), QStringLiteral("选择场景")},
-                {QStringLiteral("zh_TW"), QStringLiteral("選擇場景")},
-            };
-            for (auto it = placeholders.cbegin(); it != placeholders.cend(); ++it) {
-                require(languages.setLanguage(it.key()), "load the scenario placeholder language");
-                drainEvents();
-                require(select->placeholder() == it.value() && select->selectedValues().isEmpty(),
-                        "language changes update the placeholder while preserving empty selection");
-            }
+            require(languages.setLanguage(QStringLiteral("zh_CN")),
+                    "load the scenario placeholder language");
+            drainEvents();
+            require(select->placeholder() == QString::fromUtf8("选择场景") &&
+                        select->selectedValues().isEmpty(),
+                    "language changes update the placeholder while preserving empty selection");
             require(languages.setLanguage(QStringLiteral("en_US")),
                     "restore English scenario placeholder");
             drainEvents();
@@ -1436,14 +1340,14 @@ void reorganizedSettingsPreserveIndependentState(const settings::SettingsRegistr
     auto* language = general.findChild<adqt::widgets::AdSelect*>(
         QStringLiteral("settings-control-interface-language"));
     require(language != nullptr, "General exposes the application language selector");
-    language->setCurrentValue(QStringLiteral("zh_TW"));
+    language->setCurrentValue(QStringLiteral("zh_CN"));
     drainEvents();
     require(session.selectValue(settings::SettingsSelectBinding::Language).toString() ==
-                QStringLiteral("zh_TW"),
+                QStringLiteral("zh_CN"),
             "General language edits persist");
     require(session.reset(settings::SettingsSectionReset::GeneralSettings) &&
                 session.selectValue(settings::SettingsSelectBinding::Language).toString() ==
-                    QStringLiteral("zh_TW"),
+                    QStringLiteral("zh_CN"),
             "resetting appearance preserves the language chosen in General");
     require(
         session.applySelectValue(settings::SettingsSelectBinding::Theme, QStringLiteral("dark")) &&
@@ -1519,8 +1423,7 @@ void fullscreenDisablingSettings(const settings::SettingsRegistry& registry,
     require(scope->selectedValues() == defaultScope,
             "reset restores only the global shortcuts scope");
     auto& filterLanguage = snow_shot::presentation::LanguageManager::instance();
-    for (const QString& locale :
-         {QStringLiteral("en_US"), QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+    for (const QString& locale : {QStringLiteral("en_US"), QStringLiteral("zh_CN")}) {
         require(filterLanguage.setLanguage(locale), "switch fullscreen filter settings language");
         drainEvents();
         const auto options = filter->options();
@@ -1605,8 +1508,7 @@ void silentExecutionSettings(const settings::SettingsRegistry& registry,
             "all preferences survive reloading the configuration");
 
     auto& language = snow_shot::presentation::LanguageManager::instance();
-    for (const auto& locale : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW"),
-                               QStringLiteral("ru"), QStringLiteral("en_US")}) {
+    for (const auto& locale : {QStringLiteral("zh_CN"), QStringLiteral("en_US")}) {
         require(language.setLanguage(locale), "change language on the open settings page");
         drainEvents();
         require(scenarios->placeholder() ==
@@ -1838,26 +1740,23 @@ void selectedImagesSettings(const settings::SettingsRegistry& registry) {
                 stored.toggleGlobalMouse().isEmpty() && stored.screenshot() == screenshot,
             "Other reset clears its own keys and preserves screenshot keys");
     auto& languages = LanguageManager::instance();
-    for (const auto* locale : {"zh_CN", "zh_TW"}) {
-        require(languages.setLanguage(QString::fromLatin1(locale)),
-                "switch stitching row language");
-        page.retranslateUi();
-        drainEvents();
-        require(
-            stitch->accessibleName() ==
-                    QCoreApplication::translate("SettingsCatalog", "Stitch selected images") &&
-                stitch->accessibleName() != QStringLiteral("Stitch selected images") &&
-                split->accessibleName() ==
-                    QCoreApplication::translate("SettingsCatalog", "Split selected images") &&
-                split->accessibleName() != QStringLiteral("Split selected images") &&
-                compress->accessibleName() ==
-                    QCoreApplication::translate("SettingsCatalog", "Compress selected images") &&
-                compress->accessibleName() != QStringLiteral("Compress selected images") &&
-                edit->accessibleName() ==
-                    QCoreApplication::translate("SettingsCatalog", "Edit selected images") &&
-                edit->accessibleName() != QStringLiteral("Edit selected images"),
-            "both selected-image actions retranslate in both Chinese catalogs");
-    }
+    require(languages.setLanguage(QStringLiteral("zh_CN")), "switch stitching row language");
+    page.retranslateUi();
+    drainEvents();
+    require(
+        stitch->accessibleName() ==
+                QCoreApplication::translate("SettingsCatalog", "Stitch selected images") &&
+            stitch->accessibleName() != QStringLiteral("Stitch selected images") &&
+            split->accessibleName() ==
+                QCoreApplication::translate("SettingsCatalog", "Split selected images") &&
+            split->accessibleName() != QStringLiteral("Split selected images") &&
+            compress->accessibleName() ==
+                QCoreApplication::translate("SettingsCatalog", "Compress selected images") &&
+            compress->accessibleName() != QStringLiteral("Compress selected images") &&
+            edit->accessibleName() ==
+                QCoreApplication::translate("SettingsCatalog", "Edit selected images") &&
+            edit->accessibleName() != QStringLiteral("Edit selected images"),
+        "the selected-image actions retranslate in the Simplified Chinese catalog");
     require(languages.setLanguage(QStringLiteral("en_US")), "restore settings test language");
 }
 
@@ -2010,8 +1909,7 @@ void relatedSettingsLayoutAndKeyboard(const settings::SettingsRegistry& registry
     }
     for (const auto mode : {ThemeMode::Light, ThemeMode::Dark}) {
         theme.setThemeMode(mode);
-        for (const QString& locale :
-             {QStringLiteral("en_US"), QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+        for (const QString& locale : {QStringLiteral("en_US"), QStringLiteral("zh_CN")}) {
             require(language.setLanguage(locale), "translate the related settings panel");
             for (const int width : {440, 880}) {
                 page.resize(width, 760);
@@ -2111,13 +2009,11 @@ void screenshotActionToolbarSettings(const settings::SettingsRegistry& registry,
         QStringLiteral("settings-section"), QStringLiteral("%1-%2").arg(page.pageId(), sectionId)));
     require(header != nullptr, "screenshot action toolbar has a separate category header");
     auto& language = snow_shot::presentation::LanguageManager::instance();
-    for (const QString& locale :
-         {QStringLiteral("en_US"), QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+    for (const QString& locale : {QStringLiteral("en_US"), QStringLiteral("zh_CN")}) {
         require(language.setLanguage(locale), "switch screenshot toolbar settings language");
         drainEvents();
-        const QString title = locale == u"en_US"   ? QStringLiteral("Action toolbar")
-                              : locale == u"zh_CN" ? QString::fromUtf8("操作工具栏")
-                                                   : QString::fromUtf8("操作工具列");
+        const QString title = locale == u"en_US" ? QStringLiteral("Action toolbar")
+                                                 : QString::fromUtf8("操作工具栏");
         bool hasTitle = false;
         for (auto* label : header->findChildren<QLabel*>())
             hasTitle = hasTitle || label->text() == title;
@@ -2150,13 +2046,11 @@ void recordingActionToolbarSettings(const settings::SettingsRegistry& registry,
         QStringLiteral("settings-section"), QStringLiteral("%1-%2").arg(page.pageId(), sectionId)));
     require(header != nullptr, "recording action toolbar has a separate category header");
     auto& language = snow_shot::presentation::LanguageManager::instance();
-    for (const QString& locale :
-         {QStringLiteral("en_US"), QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+    for (const QString& locale : {QStringLiteral("en_US"), QStringLiteral("zh_CN")}) {
         require(language.setLanguage(locale), "switch recording toolbar settings language");
         drainEvents();
-        const QString title = locale == u"en_US"   ? QStringLiteral("Action toolbar")
-                              : locale == u"zh_CN" ? QString::fromUtf8("操作工具栏")
-                                                   : QString::fromUtf8("操作工具列");
+        const QString title = locale == u"en_US" ? QStringLiteral("Action toolbar")
+                                                 : QString::fromUtf8("操作工具栏");
         bool hasTitle = false;
         for (auto* label : header->findChildren<QLabel*>())
             hasTitle = hasTitle || label->text() == title;
@@ -2189,8 +2083,7 @@ void pinnedSettingsGroups(const settings::SettingsRegistry& registry,
             settings::generatedObjectName(QStringLiteral("settings-control"), scalingId));
     };
     auto& language = snow_shot::presentation::LanguageManager::instance();
-    for (const QString& locale :
-         {QStringLiteral("en_US"), QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+    for (const QString& locale : {QStringLiteral("en_US"), QStringLiteral("zh_CN")}) {
         require(language.setLanguage(locale), "switch pinned settings language");
         drainEvents();
         const auto translate = [](const char* source) {
@@ -2204,13 +2097,9 @@ void pinnedSettingsGroups(const settings::SettingsRegistry& registry,
                 ? QStringList{QStringLiteral("Interaction"), QStringLiteral("Window interface"),
                               QStringLiteral("Text style"), imageRendering,
                               QStringLiteral("Action toolbar")}
-            : locale == u"zh_CN"
-                ? QStringList{QString::fromUtf8("操作方式"), QString::fromUtf8("窗口界面"),
+                : QStringList{QString::fromUtf8("操作方式"), QString::fromUtf8("窗口界面"),
                               QString::fromUtf8("文本样式"), imageRendering,
-                              QString::fromUtf8("操作工具栏")}
-                : QStringList{QString::fromUtf8("操作方式"), QString::fromUtf8("視窗介面"),
-                              QString::fromUtf8("文字樣式"), imageRendering,
-                              QString::fromUtf8("操作工具列")};
+                              QString::fromUtf8("操作工具栏")};
         const auto& sections = registry.catalog().page(page.pageId())->sections;
         for (qsizetype index = 0; index < sections.size(); ++index) {
             auto* header = page.findChild<SectionHeaderWidget*>(settings::generatedObjectName(
@@ -2796,11 +2685,6 @@ int main(int argc, char** argv) {
     settings::BuiltInSettingsBackend backend(shortcuts);
     const auto registry = settings::buildBuiltInSettingsRegistry();
     settings::SettingsRuntimeSession session(registry, backend);
-    if (application.arguments().contains(QStringLiteral("--cloud-settings-sync-only"))) {
-        cloudSettingsSyncControls(registry, session);
-        storage.shutdown();
-        return 0;
-    }
     if (application.arguments().contains(QStringLiteral("--shutter-sound-only"))) {
         shutterSoundSelection(registry, session);
         storage.shutdown();

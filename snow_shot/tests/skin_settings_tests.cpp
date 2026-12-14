@@ -811,7 +811,7 @@ void skinCopyFitsAfterStatusLanguageThemeAndResize() {
                                   QStringLiteral("interface.skin.blur-level"),
                                   QStringLiteral("interface.skin.mask-opacity")};
     for (const auto& language :
-         {QStringLiteral("en_US"), QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+         {QStringLiteral("en_US"), QStringLiteral("zh_CN")}) {
         backend.setStatus(SkinStatusBackend::Status::Error);
         require(languages.setLanguage(language), "load each real Skin translation catalog");
         drainEvents();
@@ -821,9 +821,8 @@ void skinCopyFitsAfterStatusLanguageThemeAndResize() {
         require(pathField->definition->title.translated() ==
                     (language == QStringLiteral("en_US")
                          ? QStringLiteral("Main interface skin path")
-                     : language == QStringLiteral("zh_CN") ? QStringLiteral("主界面皮肤路径")
-                                                           : QStringLiteral("主介面皮膚路徑")),
-                "the layout checks must use the real English, Simplified and Traditional copy");
+                         : QStringLiteral("主界面皮肤路径")),
+                "the layout checks must use the real English and Simplified copy");
         for (const auto theme :
              {presentation::styles::ThemeMode::Light, presentation::styles::ThemeMode::Dark}) {
             backend.setStatus(SkinStatusBackend::Status::Error);

@@ -5912,7 +5912,7 @@ void recordingRenderLayout() {
             }
         };
         const auto verifyLanguages = [&](const QString& phase) {
-            for (const auto* locale : {"en_US", "zh_CN", "zh_TW"}) {
+            for (const auto* locale : {"zh_CN"}) {
                 QTranslator translator;
                 require(translator.load(QDir(QStringLiteral(SNOW_SHOT_TEST_TRANSLATIONS_DIR))
                                             .filePath(QStringLiteral("snow_shot_%1.qm")

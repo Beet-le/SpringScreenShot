@@ -3433,7 +3433,7 @@ SettingsItemDefinition clearPinnedHistoryItem() {
     };
 }
 
-#if !SNOW_SHOT_EDITION_MINI
+#if !SNOW_SHOT_EDITION_MINI && SNOW_SHOT_ENABLE_ACCOUNT
 SettingsItemDefinition cloudSettingsSyncItem() {
     return {
         QStringLiteral("storage.cloud-settings-sync"),
@@ -5283,7 +5283,7 @@ constexpr CatalogItemFactory catalogPageFilesHistorySectionPinnedHistoryItems[] 
 };
 
 constexpr CatalogItemFactory catalogPageFilesHistorySectionStorageStatusItems[] = {
-#if !SNOW_SHOT_EDITION_MINI
+#if !SNOW_SHOT_EDITION_MINI && SNOW_SHOT_ENABLE_ACCOUNT
     {cloudSettingsSyncItem},
 #endif
     {exportConfigurationItem}, {importConfigurationItem}, {storageStatusItem},

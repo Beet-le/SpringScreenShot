@@ -197,7 +197,7 @@ QJsonValue cloudSettingValue(const QString& key, const QJsonValue& local) {
         return kUnavailableCloudValue;
     if (key == kInterfaceLanguageKey) {
         const QString locale = normalized.value.toString();
-        if (locale != QStringLiteral("system") && locale != QStringLiteral("en_US") &&
+        if (locale != QStringLiteral("system") &&
             !QFile::exists(QStringLiteral(":/i18n/snow_shot_%1.qm").arg(locale))) {
             return kUnavailableCloudValue;
         }
