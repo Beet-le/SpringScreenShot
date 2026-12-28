@@ -1,10 +1,12 @@
-#include "snow_draw_engine_qt/snow_canvas_smart_erase.h"
-#include "snow_draw_engine_qt/snow_canvas_image_source_types.h"
+#include "snow_draw_qt/snow_canvas_export_types.h"
+#include "snow_draw_qt/snow_canvas_smart_erase.h"
+#include "snow_draw_qt/snow_canvas_image_source_types.h"
 #ifndef SNOW_SHOT_PRESENTATION_SCREENSHOTEXPORTARTIFACT_H
 #define SNOW_SHOT_PRESENTATION_SCREENSHOTEXPORTARTIFACT_H
 
 #include "snow_shot/presentation/screenshotclipboardservice.h"
 #include "snow_shot/presentation/screenshotexportcoordinator.h"
+#include "snow_shot/presentation/screenshotgeometry.h"
 #include "snow_shot/presentation/screenshotimagerowsource.h"
 #include "snow_shot/presentation/screenshotimagefileservice.h"
 #include "snow_shot/presentation/screenshotresultcompositor.h"
@@ -25,7 +27,7 @@ class ScreenshotExportArtifact;
 struct ScreenshotRecognitionImageSnapshot;
 
 struct ScreenshotPinnedViewportExportSource final {
-    QByteArray documentSession;
+    SnowCanvasRenderSnapshot canvas;
     QImage backgroundImage;
     QRectF backgroundCanvasRect;
     QSize contentPixelSize;
@@ -118,6 +120,11 @@ class ScreenshotExportSource final {
         std::function<bool(QObject*, std::function<void(ScreenshotExportImageResult)>)>;
     using RowSourceCallback = std::function<void(ScreenshotImageRowSource, QString)>;
     using RowSourceLoader = std::function<bool(QObject*, RowSourceCallback)>;
+    // GUI-only placement for a flattened image, independent of the export raster scale.
+    struct ImagePinPlacement {
+        QPointer<QScreen> screen;
+        ScreenshotPinnedImageFit fit;
+    };
     // These synchronous callbacks run on export workers. Captured sources/row readers must
     // own their immutable inputs and remain valid until execution actually retires, including
     // after cancellation. They must not access GUI objects or artifact/cache request APIs.
@@ -136,8 +143,9 @@ class ScreenshotExportSource final {
     [[nodiscard]] static ScreenshotExportSource
     fromArtifact(std::shared_ptr<ScreenshotExportArtifact> artifact);
     // The image limit applies only to requests that materialize the scaled rows.
-    [[nodiscard]] static ScreenshotExportSource fromRowSourceLoader(RowSourceLoader loader,
-                                                                    qint64 maximumImagePixels);
+    [[nodiscard]] static ScreenshotExportSource
+    fromRowSourceLoader(RowSourceLoader loader, qint64 maximumImagePixels,
+                        std::optional<ImagePinPlacement> pinPlacement = {});
     [[nodiscard]] static ScreenshotExportSource
     fromRecognitionImage(ScreenshotRecognitionImageSnapshot snapshot);
     [[nodiscard]] static ScreenshotExportSource
@@ -189,6 +197,7 @@ class ScreenshotExportSource final {
     RowSourceFactory m_rowSourceFactory;
     RowSourceLoader m_rowSourceLoader;
     std::optional<qint64> m_maximumImagePixels;
+    std::optional<ImagePinPlacement> m_imagePinPlacement;
     std::optional<ScreenshotClipboardPlacement> m_clipboardPlacement;
     std::optional<ScreenshotClipboardAppearance> m_clipboardAppearance;
     qint64 m_renderingBytes = 0;
@@ -264,12 +273,14 @@ class ScreenshotExportArtifact final : public QObject {
                                             ClipboardCallback callback,
                                             ScreenshotPdfOptions pdf = {},
                                             QDateTime requestedAt = {});
+    [[nodiscard]] std::optional<ScreenshotExportSource::ImagePinPlacement>
+    imagePinPlacement() const;
     [[nodiscard]] std::optional<ScreenshotClipboardPlacement> clipboardPlacement() const;
     [[nodiscard]] std::optional<ScreenshotClipboardAppearance> clipboardAppearance() const;
     struct PreparedFileWriter {
         qint64 workingBytes = 0;
-        std::function<ScreenshotImageFileSaveResult(const QString&, const std::function<bool()>&,
-                                                    bool retainFile)>
+        std::function<ScreenshotImageFileSaveResult(const QString& path, const QString& fileName,
+                                                    const std::function<bool()>&, bool retainFile)>
             write;
     };
     using FileWriterCallback = std::function<void(PreparedFileWriter, QString)>;

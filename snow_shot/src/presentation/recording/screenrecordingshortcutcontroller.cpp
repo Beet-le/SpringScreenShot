@@ -12,7 +12,7 @@
 #include "snow_shot/presentation/screenrecordingtoolbarwindow.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/settingsadapters.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 
 #include <utility>
 
@@ -27,8 +27,7 @@ ScreenRecordingShortcutController::ScreenRecordingShortcutController(
 
     ShortcutManager::Binding selectScreen;
     selectScreen.id = QStringLiteral("recording.select_current_screen");
-    for (const auto& sequence : QKeySequence::keyBindings(QKeySequence::SelectAll))
-        selectScreen.keyCombinations.append(sequence[0]);
+    selectScreen.shortcuts = snow_shot::shortcuts::standardShortcuts(QKeySequence::SelectAll);
     selectScreen.priority = ShortcutManager::StandardPriority::WindowCommand;
     selectScreen.canActivate = [this](const auto& context) {
         return m_selectCurrentScreen && canChangeArea(context);

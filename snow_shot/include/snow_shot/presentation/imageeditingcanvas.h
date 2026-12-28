@@ -2,8 +2,9 @@
 #pragma once
 #include "snow_shot/presentation/imageeditingdocument.h"
 #include "snow_shot/presentation/imageeditingmode.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
-#include "snow_draw_engine_qt/snow_canvas_custom_renderer.h"
+#include "snow_shot/presentation/imagecroppreview.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_custom_renderer.h"
 #include <optional>
 
 class CanvasStatusReadout;
@@ -15,6 +16,12 @@ class ImageEditingCanvas final : public SnowCanvasWidget, private SnowCanvasCust
     explicit ImageEditingCanvas(ImageEditingDocument& document, QWidget* parent = nullptr);
     ~ImageEditingCanvas() override;
     void setMode(Mode mode);
+    void setCropEffect(const ImageCropEffect& effect) {
+        m_cropEffect = effect;
+    }
+    ImageCropEffect cropEffect() const {
+        return m_cropEffect;
+    }
     Mode mode() const {
         return m_mode;
     }
@@ -37,7 +44,15 @@ class ImageEditingCanvas final : public SnowCanvasWidget, private SnowCanvasCust
     bool stripDragActive() const {
         return m_stripDrag.has_value();
     }
-    bool cancelStripDrag();
+#if defined(SNOW_SHOT_TEST_HOOKS)
+    // Set after press and before the first move so benchmarks replay the same tear.
+    void setStripDragSeedForTesting(quint32 seed) {
+        if (m_stripDrag)
+            m_stripDrag->seed = seed;
+    }
+#endif
+    bool cancelDrag();
+    void restoreModeCursor();
     bool undo() override;
     bool redo() override;
     std::function<void(ImageEditingStrip, QPoint)> stripRequested;
@@ -62,14 +77,23 @@ class ImageEditingCanvas final : public SnowCanvasWidget, private SnowCanvasCust
         QPointF last;
         QSize imageSize;
         QPoint sample;
+        ImageCropEffect effect{};
+        quint32 seed = 0;
     };
-    void syncImage();
+    void syncImage(const QTransform& transform);
     void syncCamera(bool showZoomReadout = false);
     double actualSizeZoom() const;
     QPointF pixelAt(QPointF view) const;
     ImageEditingStripSelection dragSelection(const StripDrag& drag) const;
+    ImageEditingStrip dragEdit(const StripDrag& drag) const;
+    void refreshCropPreview();
+    bool showsCropPreview(SnowCanvasRenderContext::Purpose purpose) const;
+    bool canCacheOriginalBackground(SnowCanvasRenderContext::Purpose purpose) const override;
+    QTransform imageToCanvas() const;
     std::optional<ImageEditingStrip> previewStrip() const;
     QRegion stripPreviewDamage() const;
+    QRegion stripMotionDamage(const ImageEditingStripSelection& before,
+                              const ImageEditingStripSelection& after) const;
     QRectF expansionLabelRect(const QRectF& view, const QString& text) const;
     std::uint64_t contentRevision() const override;
     QList<SnowCanvasBaseImageSource> baseImageSources() const override;
@@ -82,10 +106,13 @@ class ImageEditingCanvas final : public SnowCanvasWidget, private SnowCanvasCust
     Mode m_mode = Mode::Pan;
     QPointF m_center;
     double m_zoom = 1;
-    bool m_fitted = false;
+    enum class ViewMode { Initial, Fit, ActualSize, Manual };
+    ViewMode m_viewMode = ViewMode::Initial;
     bool m_panning = false;
     std::optional<QPointF> m_pointerView;
     std::optional<StripDrag> m_stripDrag;
+    ImageCropEffect m_cropEffect;
+    ImageCropPreview m_cropPreview;
     QPointF m_last;
     QImage m_recognitionBackground;
     QRectF m_recognitionBackgroundRect;

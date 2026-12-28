@@ -1,4 +1,5 @@
 #include "snow_shot/presentation/screenshotocrpresentation.h"
+#include "../src/presentation/ocr/screenshotocrtranslationcoordinator_p.h"
 #include "snow_shot/presentation/screenshotocrtextlayout.h"
 #include "snow_shot/presentation/screenshotrecognitionsessioncontroller.h"
 #include "snow_shot/presentation/screenshotrecognitionwindow.h"
@@ -6,6 +7,8 @@
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/settingsadapters.h"
 #include "snow_shot/translation/translationservice.h"
+#include "translation_image_copy_test_support.h"
+#include "theme/theme_manager.h"
 #include "widgets/modal.h"
 #include "widgets/switch.h"
 
@@ -24,10 +27,12 @@
 #include <QMimeData>
 #include <QNetworkReply>
 #include <QSignalBlocker>
+#include <QSemaphore>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTextDocument>
 #include <QThread>
+#include <QThreadPool>
 #include <QTimer>
 
 #include <algorithm>
@@ -35,15 +40,18 @@
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 
 #if defined(SNOW_SHOT_TEST_PINNED_TRANSLATION)
+#include "recognition_attachment_test_access.h"
 #include "snow_shot/presentation/screenshotpinnedwindow.h"
+#include "snow_shot/presentation/screenshotpinnedrenderpreparation.h"
 #include "snow_shot/presentation/screenshotpinnededitcontroller.h"
 #include "snow_shot/presentation/screenshotfloatingtoolpalettewindow.h"
 #include "snow_shot/presentation/screenshottoolpalette.h"
 #include "snow_shot/presentation/screenshotgeometry.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 #include "widgets/context_menu.h"
 #include "widgets/button.h"
 #include <QAction>
@@ -100,6 +108,20 @@ void waitUntil(const std::function<bool()>& condition, const char* message) {
     }
     require(condition(), message);
 }
+
+#if defined(SNOW_SHOT_TEST_PINNED_TRANSLATION)
+QImage renderPinSnapshot(const ScreenshotPinnedImageSnapshot& snapshot, QObject& receiver) {
+    auto artifact = std::make_shared<ScreenshotExportArtifact>(snapshot.source);
+    std::optional<ScreenshotExportImageResult> rendered;
+    require(
+        snapshot.error.isEmpty() &&
+            artifact->requestImage(&receiver, [&](auto result) { rendered = std::move(result); }),
+        "request the source-resolution image of the merged pin");
+    waitUntil([&] { return rendered.has_value(); }, "render the merged pin");
+    require(rendered->succeeded(), "the merged pin renders successfully");
+    return rendered->image;
+}
+#endif
 
 QTimer* translationUpdateTimer(const ScreenshotRecognitionSessionController& controller) {
     auto* timer = controller.findChild<QTimer*>(QStringLiteral("screenshotTranslationUpdateTimer"));
@@ -315,10 +337,11 @@ struct SessionProbe {
     QString translationService;
     QVector<SnowShotChatModel> translationServices;
     int textUpdates = 0;
+    int placementUpdates = 0;
     int backgrounds = 0;
     bool streaming = false;
     bool overlayState = false;
-    std::function<QImage()> renderImage;
+    std::function<std::optional<ScreenshotRecognitionImageSnapshot>()> copySnapshot;
 
     ~SessionProbe() {
         controller.reset();
@@ -330,7 +353,9 @@ struct SessionProbe {
                  ScreenshotRecognitionWindow* recognitionWindow = nullptr,
                  const QStringList& sourceTexts = {}) {
         ScreenshotRecognitionSessionActions actions;
-        actions.renderTranslationImage = [this] { return renderImage ? renderImage() : QImage{}; };
+        actions.translationCopySnapshot = [this] {
+            return copySnapshot ? copySnapshot() : std::nullopt;
+        };
         if (recognitionWindow != nullptr) {
             actions.ensureContent = [recognitionWindow]() { return recognitionWindow; };
         }
@@ -353,27 +378,27 @@ struct SessionProbe {
         if (ocr != nullptr) {
             actions.applyOcrBackgroundImage = [](auto, QImage, QRectF) {};
         }
-        actions.updateOcrTexts = [this, recognitionWindow](const auto& updates) {
-            textUpdates += static_cast<int>(updates.size());
-            require(displayed != source, "stream updates must not modify the source presentation");
-            if (recognitionWindow != nullptr) {
-                recognitionWindow->updateOcrTexts(updates);
-            } else {
-                for (const auto& update : updates)
-                    displayed->setLineText(update.index, update.text, update.streaming);
-            }
-        };
+        actions.updateOcrLines =
+            [this, recognitionWindow](const ScreenshotOcrPresentation& presentation,
+                                      const QVector<int>& indices, ScreenshotOcrLineChange change) {
+                require(&presentation == displayed.get() && displayed != source,
+                        "updates belong to the displayed overlay only");
+                (change == ScreenshotOcrLineChange::Text ? textUpdates : placementUpdates) +=
+                    static_cast<int>(indices.size());
+                if (recognitionWindow)
+                    recognitionWindow->refreshOcrLines(indices);
+            };
         actions.showStatus = [this](const QString& text, bool error) {
             if (error) {
                 errors.push_back(text);
             }
         };
-        actions.setTextTranslationState = [this](bool, bool, bool busy, bool undo, bool redo,
-                                                 bool reset, bool overlay) {
-            streaming = busy;
-            overlayState = overlay;
-            if (overlay) {
-                require(!undo && !redo && !reset, "overlay translation has no editing history");
+        actions.setRecognitionTextState = [this](const ScreenshotRecognitionTextState& text) {
+            streaming = text.streaming;
+            overlayState = text.mode == ScreenshotRecognitionTextState::Mode::OverlayTranslation;
+            if (overlayState) {
+                require(!text.canUndo && !text.canRedo && !text.canReset,
+                        "overlay translation has no editing history");
             }
         };
         controller = std::make_unique<ScreenshotRecognitionSessionController>(
@@ -422,12 +447,10 @@ void translationImageCopyHonorsSelectionAndSnapshots() {
                              &window);
         window.resize(240, 90);
         window.show();
-        session.renderImage = [&] {
+        session.copySnapshot = [&] {
             QImage background(160, 240, QImage::Format_ARGB32_Premultiplied);
             background.fill(Qt::white);
-            auto snapshot =
-                window.imageSnapshot(background, session.source->selection, {}, {}, {}, true);
-            return snapshot ? renderScreenshotRecognitionImage(*snapshot) : QImage{};
+            return window.imageSnapshot(background, session.source->selection, {}, {}, true);
         };
         session.controller->beginTextTranslation();
         server.waitForStreams(1);
@@ -450,16 +473,14 @@ void translationImageCopyHonorsSelectionAndSnapshots() {
             scroll = editor->verticalScrollBar()->value();
             revision = editor->document()->revision();
         }
-        auto mime = session.controller->recognitionClipboardMimeData();
-        require(mime && mime->hasImage() && !mime->hasText(),
-                "unselected translation copies only an image");
-        const QImage image = qvariant_cast<QImage>(mime->imageData());
+        const QImage image = translation_tests::prepareClipboardImage(*session.controller);
         require(!image.isNull() && (overlay ? image.size() == QSize(160, 240)
                                             : image.height() > editor->viewport()->height()),
                 "image export covers the full source image or complete scrolled document");
-        require(window.copyVisibleContentToClipboard() &&
-                    QApplication::clipboard()->mimeData()->hasImage(),
-                "recognition-window copying shares the translation image policy");
+        QApplication::clipboard()->setText(QStringLiteral("before translation copy"));
+        require(window.copyVisibleContentToClipboard(), "start recognition-window image copy");
+        waitUntil([] { return QApplication::clipboard()->mimeData()->hasImage(); },
+                  "recognition-window copying shares the translation image policy");
         if (overlay) {
             session.displayed->beginTextSelection(ScreenshotOcrTextPosition{0, 0});
             session.displayed->updateTextSelection(ScreenshotOcrTextPosition{0, 10});
@@ -474,7 +495,7 @@ void translationImageCopyHonorsSelectionAndSnapshots() {
             cursor.setPosition(10, QTextCursor::KeepAnchor);
             editor->setTextCursor(cursor);
         }
-        mime = session.controller->recognitionClipboardMimeData();
+        auto mime = session.controller->recognitionClipboardMimeData();
         require(mime && !mime->hasImage() && mime->text() == QStringLiteral("Translated"),
                 "selected translation text takes precedence over image copying");
         if (overlay) {
@@ -483,11 +504,23 @@ void translationImageCopyHonorsSelectionAndSnapshots() {
             mime = session.controller->recognitionClipboardMimeData();
             require(mime && mime->hasText() && !mime->hasImage(), "OCR box selection copies text");
             session.displayed->clearTextSelection();
-            session.renderImage = {};
+            session.copySnapshot = {};
             QApplication::clipboard()->setText(QStringLiteral("keep clipboard"));
             require(!window.copyVisibleContentToClipboard() &&
                         QApplication::clipboard()->text() == QStringLiteral("keep clipboard"),
-                    "render failure preserves the clipboard and reports failure");
+                    "a missing snapshot rejects the copy without changing the clipboard");
+            session.copySnapshot = [] { return ScreenshotRecognitionImageSnapshot{}; };
+            const auto errors = session.errors.size();
+            std::optional<bool> published;
+            require(
+                session.controller->copyToClipboard(ScreenshotRecognitionCopy::Result, nullptr,
+                                                    [&](bool success) { published = success; }) &&
+                    !published.has_value(),
+                "submit a snapshot whose worker render will fail");
+            waitUntil([&] { return published.has_value(); }, "finish the failed image copy");
+            require(!*published && session.errors.size() == errors + 1 &&
+                        QApplication::clipboard()->text() == QStringLiteral("keep clipboard"),
+                    "a failed render reports one error and preserves the clipboard");
         }
         require(session.streaming && server.streams.size() == requests,
                 "image copy and preference changes leave the streaming job intact");
@@ -495,6 +528,118 @@ void translationImageCopyHonorsSelectionAndSnapshots() {
         waitUntil([&] { return !session.streaming; }, "finish image-copy translation");
         require(settings.setCopyTranslationResultsAsImage(false), "restore image-copy preference");
     }
+}
+
+void copyWhilePlacementIsPending() {
+    const snow_shot::storage::ScreenshotTranslationSettings settings;
+    const bool previousCopy = settings.copyTranslationResultsAsImage();
+    const auto restore = qScopeGuard(
+        [&] { static_cast<void>(settings.setCopyTranslationResultsAsImage(previousCopy)); });
+    configureTranslation();
+    require(settings.setCopyTranslationResultsAsImage(true), "enable translation image copies");
+    TranslationServer server;
+    SnowShotApiClient api(server.url());
+    ScreenshotRecognitionWindow window({});
+    SessionProbe session(&api, 1, QStringLiteral("pending-copy"), false, nullptr, nullptr, &window);
+    window.resize(160, 240);
+    window.show();
+    QImage filtered(session.source->selection.size(), QImage::Format_RGB32);
+    filtered.fill(Qt::white);
+    session.copySnapshot = [&] {
+        return session.controller->translationImageSnapshot(filtered, filtered.rect());
+    };
+    session.controller->beginTextTranslation();
+    server.waitForStreams(1);
+    waitUntil([&] { return session.displayed && session.displayed->translationSpace; },
+              "finish the initial placement analysis");
+    const QSignalBlocker timerBlocked(translationUpdateTimer(*session.controller));
+    const auto text =
+        QStringLiteral("This translated label will need a much larger area than the original one.");
+    server.delta(0, text);
+    waitUntil([&] { return session.controller->textDraft() == text; }, "queue translated text");
+    auto& exports = ScreenshotExportCoordinator::shared();
+    const auto gate = std::make_shared<QSemaphore>();
+    const auto blocker = exports.submit(
+        &window, ScreenshotExportCoordinator::Priority::Foreground,
+        [gate](const auto&) {
+            gate->acquire();
+            return ScreenshotExportTaskResult{};
+        },
+        [](auto) {}, std::numeric_limits<qint64>::max());
+    require(blocker.isValid(), "hold render admission until after the UI has updated");
+    const int pending = exports.pendingJobCount();
+    const auto startCopy = [&](auto ready) {
+        return session.controller->prepareClipboardCopy(
+            ScreenshotRecognitionCopy::Result, nullptr,
+            ScreenshotClipboardService::reservePublication(QApplication::clipboard()),
+            std::move(ready));
+    };
+    require(startCopy([](auto, const QString&) {
+                require(false, "a superseded preparation must never deliver a result");
+            }),
+            "accept the first queued image copy");
+    QImage copied;
+    require(startCopy([&](auto mime, const QString& error) {
+                require(error.isEmpty() && mime && mime->hasImage(), "render the queued image");
+                copied = qvariant_cast<QImage>(mime->imageData());
+            }),
+            "accept a replacement image copy");
+    require(copied.isNull() && exports.pendingJobCount() == pending + 1,
+            "only the current copy remains queued behind the blocker");
+    require(session.displayed->lines.first().text == text && session.placementUpdates == 0 &&
+                session.displayed->lines.first().translationRect.isEmpty(),
+            "copy flushes text without mutating the displayed placement");
+    const auto visible = session.copySnapshot();
+    waitUntil([&] { return session.placementUpdates > 0; }, "publish the new placement");
+    require(visible && copied.isNull(), "placement can finish while copying is queued");
+    filtered.fill(Qt::red);
+    gate->release();
+    waitUntil([&] { return !copied.isNull(); }, "deliver the queued image");
+    require(renderScreenshotRecognitionImage(*visible) != copied,
+            "ordinary image snapshots preserve the placement visible at capture time");
+    filtered.fill(Qt::white);
+    require(translation_tests::prepareClipboardImage(*session.controller) == copied,
+            "the copy fits pending text and retains the background captured at request time");
+    server.finish(0);
+    waitUntil([&] { return !session.streaming; }, "finish pending-copy translation");
+}
+
+void themeChangesRefitFallbackInk() {
+    auto& themes = adqt::theme::ThemeManager::instance();
+    const auto saved = themes.config();
+    const auto restore = qScopeGuard([&] { themes.setConfig(saved); });
+    themes.setColorScheme(adqt::theme::ThemeScheme::Light);
+    configureTranslation();
+    TranslationServer server;
+    SnowShotApiClient api(server.url());
+    ScreenshotRecognitionWindow window({});
+    SessionProbe session(&api, 1, QStringLiteral("theme"), false, nullptr, nullptr, &window);
+    window.resize(160, 240);
+    window.show();
+    session.controller->beginTextTranslation();
+    server.waitForStreams(1);
+    server.delta(0,
+                 QStringLiteral(
+                     "This translated label will need a much larger area than the original one."));
+    server.finish(0);
+    waitUntil([&] { return !session.streaming && session.placementUpdates > 0; },
+              "fit dark fallback ink on the white page");
+    const auto space = session.displayed->translationSpace;
+    const auto extended = session.displayed->lines.first().translationRect;
+    require(!extended.isEmpty() && !session.displayed->lines.first().sourceTextColor.isValid(),
+            "the fixture borrows space using the theme text color");
+    themes.setColorScheme(adqt::theme::ThemeScheme::Dark);
+    require(session.displayed->lines.first().translationRect.isEmpty(),
+            "light fallback ink immediately leaves the white extension");
+    require(QThreadPool::globalInstance()->waitForDone(5000), "finish the dark theme placement");
+    QCoreApplication::processEvents();
+    require(session.displayed->lines.first().translationRect.isEmpty(),
+            "the worker cannot restore unreadable placement");
+    themes.setColorScheme(adqt::theme::ThemeScheme::Light);
+    waitUntil([&] { return session.displayed->lines.first().translationRect == extended; },
+              "readable fallback ink restores the original extension");
+    require(session.displayed->translationSpace == space && server.streams.size() == 1,
+            "theme changes reuse the image analysis and translated text");
 }
 
 void customModelPageAndScreenshotParity(bool originalImage) {
@@ -576,6 +721,48 @@ void customModelPageAndScreenshotParity(bool originalImage) {
                 server.streams.size() == 4,
             "invalidating the job clears progress and unlocks the open translation editor");
     require(apiSettings.setCustomModels(previousModels), "restore cross-view custom models");
+}
+
+void imageCopyReusesOnlyTheMatchingBackground(bool groupedBeforeCopy) {
+    configureTranslation();
+    const snow_shot::storage::ScreenshotTranslationSettings settings;
+    const auto restore = qScopeGuard([&] { settings.setCopyTranslationResultsAsImage(false); });
+    require(settings.setLayoutProcessing(QStringLiteral("smart_merge")) &&
+                settings.setCopyTranslationResultsAsImage(true),
+            "copy a merged translation as an image");
+    TranslationServer server;
+    SnowShotApiClient api(server.url());
+    SessionProbe session(&api, 2);
+    session.controller->beginTextTranslation();
+    require(session.paragraphFixture.requests == 1 && session.displayed == session.source,
+            "the source rows are still displayed while grouping is queued");
+    if (groupedBeforeCopy) {
+        server.waitForStreams(1);
+        require(session.displayed != session.source && session.displayed->lines.size() == 1,
+                "the translated paragraph layout is visible before copying");
+    }
+
+    // Mark a gap between the source rows that belongs inside the merged paragraph.
+    QImage preview(session.source->selection.size(), QImage::Format_ARGB32_Premultiplied);
+    preview.fill(Qt::white);
+    const QPoint gap(135, 22);
+    preview.setPixelColor(gap, Qt::magenta);
+    const auto publication =
+        ScreenshotClipboardService::reservePublication(QApplication::clipboard());
+    session.controller->detachForCopy(ScreenshotRecognitionCopy::Result, true, publication,
+                                      std::move(preview), session.source->selection);
+    QImage copied;
+    session.controller->prepareBackgroundCopy([&](auto mime, const QString& error) {
+        require(mime && mime->hasImage() && error.isEmpty(), "copy the translated image");
+        copied = qvariant_cast<QImage>(mime->imageData());
+    });
+    server.waitForStreams(1);
+    server.delta(0, QStringLiteral("Merged"));
+    server.finish(0);
+    waitUntil([&] { return !copied.isNull(); }, "render the merged paragraph");
+    require(copied.size() == session.source->selection.size() &&
+                (copied.pixelColor(gap) == Qt::magenta) == groupedBeforeCopy,
+            "reuse the preview filter only when it belongs to the merged layout");
 }
 
 void smartLayoutStreamsParagraphsAndSwitchesModes() {
@@ -857,7 +1044,7 @@ void fontChangesRefitStreamingAndCompletedTranslations() {
     const auto newSize = renderedFontSize(session.source->lines.first());
     const auto& live = session.displayed->lines.first();
     require(newSize > oldSize * 1.2 && std::abs(renderedFontSize(live) - newSize) < 0.01 &&
-                live.translationStreaming && frozen &&
+                live.translationStreaming() && frozen &&
                 frozen->lines.first().fontSizeCapRatio != live.fontSizeCapRatio,
             "a font change must remeasure the live OCR source while preserving a frozen snapshot");
     server.finish(0);
@@ -867,6 +1054,45 @@ void fontChangesRefitStreamingAndCompletedTranslations() {
                 session.displayed->lines.first().text == QStringLiteral("字") &&
                 server.streams.size() == 1,
             "a completed overlay must follow the font without translating its text again");
+}
+
+void streamedTranslationsUseAvailableHeight() {
+    configureTranslation();
+    TranslationServer server;
+    SnowShotApiClient api(server.url());
+    SessionProbe session(&api, 1);
+    session.controller->beginTextTranslation();
+    server.waitForStreams(1);
+    const QString prefix = QStringLiteral("A longer translation with several words ").repeated(2);
+    server.delta(0, prefix);
+    waitUntil(
+        [&] {
+            const auto& line = session.displayed->lines.first();
+            return line.translationStreaming() && !line.translationRect.isEmpty();
+        },
+        "the first translation can borrow space below the source");
+    require(session.textUpdates == 1 && session.placementUpdates == 1,
+            "a placement refresh is independent of text delivery");
+    const auto preview = session.displayed->lines.first();
+    auto fixed = preview;
+    fixed.translationRect = {};
+    require(preview.quad == session.source->lines.first().quad &&
+                preview.displayQuad().boundingRect().bottom() > 30 &&
+                renderedFontSize(preview) > renderedFontSize(fixed),
+            "streaming improves readability without changing the source coordinates");
+    const auto space = session.displayed->translationSpace;
+    const auto frozen = session.controller->recognitionResultsSnapshot();
+    server.delta(0, QStringLiteral("and a final word."));
+    server.finish(0);
+    waitUntil([&] { return !session.streaming; }, "complete the expanded translation");
+    require(frozen.translatedText && !frozen.translatedTextComplete &&
+                frozen.translatedText->lines.first().text == prefix &&
+                frozen.translatedText->lines.first().translationRect == preview.translationRect &&
+                session.displayed->translationSpace == space &&
+                session.displayed->lines.first().text ==
+                    prefix + QStringLiteral("and a final word.") &&
+                session.source->lines.first().translationRect.isEmpty(),
+            "stream updates reuse the scan and leave captured partial output unchanged");
 }
 
 void streamsIndividualBoxesAndKeepsOriginals() {
@@ -895,9 +1121,9 @@ void streamsIndividualBoxesAndKeepsOriginals() {
                 session.displayed->lines[1].text == QStringLiteral("source 1") &&
                 session.displayed->lines[5].text == QStringLiteral("source 5"),
             "streaming boxes should retain independent display content");
-    require(session.displayed->lines[0].translationStreaming &&
-                session.displayed->lines[2].translationStreaming &&
-                !session.displayed->lines[1].translationStreaming,
+    require(session.displayed->lines[0].translationStreaming() &&
+                session.displayed->lines[2].translationStreaming() &&
+                !session.displayed->lines[1].translationStreaming(),
             "only blocks that received a delta use the streaming layout");
     const auto snapshot = session.controller->recognitionResultsSnapshot();
     require(snapshot.text.has_value() &&
@@ -910,7 +1136,7 @@ void streamsIndividualBoxesAndKeepsOriginals() {
                 snapshot.translatedText->lines[1].text == QStringLiteral("source 1"),
             "a pin snapshot must freeze partial translation and untouched source boxes");
     for (int index = 0; index < 6; ++index) {
-        require(!snapshot.translatedText->lines[index].translationStreaming &&
+        require(!snapshot.translatedText->lines[index].translationStreaming() &&
                     snapshot.translatedText->lines[index].fontSizeCapRatio ==
                         session.displayed->lines[index].fontSizeCapRatio,
                 "partial translation snapshots retain every source font cap");
@@ -945,9 +1171,9 @@ void streamsIndividualBoxesAndKeepsOriginals() {
     server.finish(2);
     waitUntil([&] { return session.displayed->lines[2].text == QStringLiteral("third box"); },
               "the streamed delta reaches the selected translated box");
-    waitUntil([&] { return !session.displayed->lines[2].translationStreaming; },
+    waitUntil([&] { return !session.displayed->lines[2].translationStreaming(); },
               "a finished block returns to final layout while its neighbor is still streaming");
-    require(session.displayed->lines[0].translationStreaming &&
+    require(session.displayed->lines[0].translationStreaming() &&
                 snapshot.translatedText->lines[2].text == QStringLiteral("third"),
             "later translation deltas must not modify a previously captured pin snapshot");
     require(session.displayed->selectedText() == QStringLiteral("first\nthird box") &&
@@ -1047,7 +1273,7 @@ void partialFailuresRetryOnlyFailedBoxes() {
                 session.errors.first().contains(QStringLiteral("The model returned no content")),
             "overlay failure summary includes the underlying reason");
     require(session.displayed->lines[0].text == QStringLiteral("partial") &&
-                !session.displayed->lines[0].translationStreaming,
+                !session.displayed->lines[0].translationStreaming(),
             "a failed box keeps its partial output in the final layout");
     require(session.displayed->lines[1].text == QStringLiteral("source 1"),
             "failure before a delta should keep the second source box");
@@ -1338,8 +1564,14 @@ void translationDraftRestoresBothLayouts() {
             }
             const QString baseline = translated.join(u'\n');
             waitUntil([&] { return !session.streaming; }, "finish all translation blocks");
-            if (!imageDefault)
+            if (!imageDefault) {
+                const auto result = session.controller->recognitionResultsSnapshot();
+                require(result.translatedText && !result.translatedText->translationSpace,
+                        "an editor-only translation does not analyze screenshot pixels");
                 session.controller->toggleTextEditing();
+                waitUntil([&] { return session.displayed && session.displayed->translationSpace; },
+                          "showing the translated image starts placement on demand");
+            }
             const auto overlay = session.displayed;
             require(session.overlayState && overlay != session.source &&
                         overlay->lines.size() == units &&
@@ -1625,7 +1857,7 @@ void renderSnapshotsAndLateCallbacksStayIsolated() {
             "streaming must not mutate a worker's snapshot");
     ocr.reset();
     waitUntil([&]() { return !session.streaming; }, "OCR provider loss should cancel translation");
-    require(!session.displayed->lines[0].translationStreaming,
+    require(!session.displayed->lines[0].translationStreaming(),
             "cancellation retires the preview layout for partial text");
     for (int index = 0; index < 4; ++index) {
         waitUntil([&]() { return server.disconnected(index); }, "OCR provider loss closes streams");
@@ -1692,7 +1924,7 @@ void streamingBurstsCoalesceByBoxAndFlushOnCompletion() {
               "receive the complete burst before flushing");
     require(session.textUpdates == 0 && session.controller->flushTranslationUpdates() &&
                 session.textUpdates == 1 && session.displayed->lines[0].text == QString(24, u'x') &&
-                session.displayed->lines[0].translationStreaming,
+                session.displayed->lines[0].translationStreaming(),
             "a burst only refits the affected overlay box once");
 
     server.send(0, token.repeated(24));
@@ -1701,9 +1933,92 @@ void streamingBurstsCoalesceByBoxAndFlushOnCompletion() {
     require(session.textUpdates == 1, "the final burst stays queued until completion");
     server.finish(0);
     waitUntil([&] { return !session.streaming; }, "the final burst completes");
-    require(session.textUpdates == 2 && !session.displayed->lines[0].translationStreaming &&
+    require(session.textUpdates == 2 && !session.displayed->lines[0].translationStreaming() &&
                 session.displayed->lines[0].text == QString(48, u'x'),
             "completion publishes the last text and retires the stream in one visual update");
+}
+
+void placementPublishesOnlyTheLatestSnapshot() {
+    using snow_shot::presentation::TranslationFitter;
+    using snow_shot::presentation::TranslationLayoutCoordinator;
+    TranslationLayoutCoordinator::Request request;
+    request.input.image = QImage(320, 60, QImage::Format_RGB32);
+    request.input.image.fill(Qt::white);
+    request.input.canvas = request.input.image.rect();
+    request.font = QApplication::font();
+    request.defaultInk = Qt::black;
+    ScreenshotOcrLine line;
+    line.quad = {{4, 6}, {64, 6}, {64, 30}, {4, 30}};
+    line.fontSizeCapRatio = 0.7;
+    line.textState = ScreenshotOcrTextState::Translated;
+    line.text = QStringLiteral("OK");
+    request.input.lines = {line};
+
+    int publications = 0;
+    QVector<QRectF> result;
+    auto coordinator = std::make_shared<TranslationLayoutCoordinator>(
+        nullptr, [&](auto space, QVector<QRectF> rects) {
+            require(QThread::currentThread() == qApp->thread() && space,
+                    "placement returns to the GUI thread with a completed analysis");
+            ++publications;
+            result = std::move(rects);
+        });
+    // No event loop between submissions. Even an already finished first task is stale.
+    coordinator->submit(request);
+    request.input.lines.first().text = QStringLiteral("More");
+    coordinator->submit(request);
+    request.input.lines.first().text = QStringLiteral("Show more information about this setting");
+    coordinator->submit(request);
+    require(publications == 0, "single-line placement also runs asynchronously");
+    const auto space = request.input.resolveSpace({});
+    const auto expected =
+        TranslationFitter(space).fit(request.input.lines, request.font, request.defaultInk);
+    waitUntil([&] { return publications != 0; }, "receive the coalesced placement");
+    require(publications == 1 && !expected.value(0).isEmpty() && result == expected,
+            "only the latest request can move the live text");
+
+    coordinator->submit(request);
+    require(QThreadPool::globalInstance()->waitForDone(5000),
+            "finish the worker before retiring the overlay with publication queued");
+    coordinator.reset();
+    QCoreApplication::processEvents();
+    require(publications == 1, "retiring the overlay drops queued publication");
+}
+
+void denseTranslationsPublishTheLatestLayout() {
+    configureTranslation();
+    TranslationServer server;
+    SnowShotApiClient api(server.url());
+    // Identical source labels are dispatched together. The last row has room below.
+    SessionProbe session(&api, 9, QStringLiteral("dense-updates"), false, nullptr, nullptr, nullptr,
+                         QStringList(9, QStringLiteral("Label")));
+    session.controller->beginTextTranslation();
+    server.waitForStreams(1);
+    const auto text = QStringLiteral("A long translation across two or more rows");
+    server.delta(0, text);
+    waitUntil(
+        [&] {
+            return session.displayed->lines.last().translationStreaming() &&
+                   !session.displayed->lines.last().translationRect.isEmpty();
+        },
+        "a worker publishes the longer label in the available space");
+    const auto scan = session.displayed->translationSpace;
+    server.delta(0, QStringLiteral(" with more words"));
+    server.finish(0);
+    waitUntil(
+        [&] {
+            const auto& line = session.displayed->lines.last();
+            return !session.streaming && !line.translationStreaming() &&
+                   line.text == text + QStringLiteral(" with more words") &&
+                   !line.translationRect.isEmpty();
+        },
+        "the final batch uses the most recent translation");
+    require(session.displayed->translationSpace == scan &&
+                session.source->lines.last().text == QStringLiteral("Label"),
+            "dense updates keep the same analysis and source");
+    session.controller->invalidate();
+    require(!session.controller->hasTarget(),
+            "cancel outstanding placement on target invalidation");
 }
 
 void denseOverlayPreparationUsesTheLatestConfiguration() {
@@ -1731,10 +2046,61 @@ void denseOverlayPreparationUsesTheLatestConfiguration() {
     session.controller->invalidate();
     require(!session.controller->hasTarget(), "invalidation retires the current dense overlay");
 }
+#if defined(SNOW_SHOT_TEST_PINNED_TRANSLATION)
+void pinnedPlacementUpdatesShareOneRevision(ScreenshotPinnedWindow::Config config) {
+    auto& themes = adqt::theme::ThemeManager::instance();
+    const auto saved = themes.config();
+    const auto restore = qScopeGuard([&] { themes.setConfig(saved); });
+    themes.setColorScheme(adqt::theme::ThemeScheme::Light);
+    auto source = std::make_shared<ScreenshotOcrPresentation>();
+    source->selection = config.canvasSourceRect.toRect();
+    for (qreal top : {10.0, 130.0}) {
+        source->lines.push_back(
+            {QStringLiteral("Label"), 0.95, {{5, top}, {65, top}, {65, top + 20}, {5, top + 20}}});
+    }
+    auto translated = std::make_shared<ScreenshotOcrPresentation>(*source);
+    for (auto& line : translated->lines) {
+        line.text = QStringLiteral("Show more information about this setting");
+        line.textState = ScreenshotOcrTextState::Translated;
+    }
+    auto& results = config.recognitionResults;
+    results.key = QStringLiteral("pin-placement");
+    results.text = ScreenshotOcrRecognitionResult{source};
+    results.translatedText = translated;
+    results.translatedTextComplete = true;
+    QPointer<ScreenshotPinnedWindow> pin = new ScreenshotPinnedWindow;
+    require(pin->present(config), "present two translated rows on the white pin");
+    const auto mapped = [&] {
+        auto* content = pin->findChild<ScreenshotRecognitionWindow*>();
+        return content ? ScreenshotRecognitionWindowTestAccess::ocrPresentation(*content) : nullptr;
+    };
+    waitUntil(
+        [&] {
+            const auto* display = mapped();
+            return display && display->lines.size() == 2 &&
+                   !display->lines.at(0).translationRect.isEmpty() &&
+                   !display->lines.at(1).translationRect.isEmpty();
+        },
+        "both pinned labels borrow space");
+    auto* display = mapped();
+    const auto revision = display->selectionRevision();
+    themes.setColorScheme(adqt::theme::ThemeScheme::Dark);
+    require(display == mapped() && display->selectionRevision() == revision + 1 &&
+                display->lines.at(0).translationRect.isEmpty() &&
+                display->lines.at(1).translationRect.isEmpty(),
+            "one placement update resets both mapped labels in one revision");
+    pin->close();
+    waitUntil([&] { return !pin; }, "close placement pin");
+}
+#endif
 } // namespace
 
 void runOriginalImageTranslationTests() {
     translationImageCopyHonorsSelectionAndSnapshots();
+    copyWhilePlacementIsPending();
+    themeChangesRefitFallbackInk();
+    imageCopyReusesOnlyTheMatchingBackground(false);
+    imageCopyReusesOnlyTheMatchingBackground(true);
     mixedOriginalBoxesShareOneDetectedTarget();
     quickPrimaryTargetRestartsOriginalBlocks();
     quickServiceRestartsOriginalBlocks();
@@ -1746,6 +2112,7 @@ void runOriginalImageTranslationTests() {
     smartLayoutTranslatesVerticalColumnsInReadingOrder();
     sourceSelectionSurvivesOriginalImageTranslation();
     fontChangesRefitStreamingAndCompletedTranslations();
+    streamedTranslationsUseAvailableHeight();
     streamsIndividualBoxesAndKeepsOriginals();
     fourBoxesAndOwnerClosure();
     partialFailuresRetryOnlyFailedBoxes();
@@ -1759,6 +2126,8 @@ void runOriginalImageTranslationTests() {
     renderSnapshotsAndLateCallbacksStayIsolated();
     fragmentedUnicodeStreamsUpdateOnlyCompleteEvents();
     streamingBurstsCoalesceByBoxAndFlushOnCompletion();
+    placementPublishesOnlyTheLatestSnapshot();
+    denseTranslationsPublishTheLatestLayout();
     denseOverlayPreparationUsesTheLatestConfiguration();
 }
 
@@ -1773,9 +2142,15 @@ void runPinnedOriginalImageTranslationTests() {
         SessionProbe mergedSeed(&mergedApi, 3);
         mergedSeed.controller->beginTextTranslation();
         mergedServer.waitForStreams(1);
-        mergedServer.delta(0, QStringLiteral("translated paragraph across multiple lines"));
+        mergedServer.delta(
+            0, QStringLiteral("translated paragraph across multiple lines ").repeated(3).trimmed());
         mergedServer.finish(0);
-        waitUntil([&]() { return !mergedSeed.streaming; }, "finish merged translation for pinning");
+        waitUntil(
+            [&]() {
+                return !mergedSeed.streaming && mergedSeed.displayed &&
+                       mergedSeed.displayed->translationSpace && mergedSeed.placementUpdates > 0;
+            },
+            "finish merged translation and placement for pinning");
         const auto results = mergedSeed.controller->recognitionResultsSnapshot();
         mergedSeed.controller.reset();
         require(results.translatedText != nullptr && results.translatedText->lines.size() == 1,
@@ -1796,17 +2171,28 @@ void runPinnedOriginalImageTranslationTests() {
         mergedConfig.automaticTextRecognition = false;
         mergedConfig.recognitionVisible = true;
         mergedConfig.translationVisible = true;
+        pinnedPlacementUpdatesShareOneRevision(mergedConfig);
         mergedConfig.recognitionResults = results;
         // Captured translations must survive even if the global layout setting has changed.
         configureTranslation(false);
         for (const bool restore : {false, true}) {
             mergedConfig.restorePersistentState = restore;
+            if (restore) {
+                mergedConfig.persistedImageTransform = QTransform().rotate(90);
+                mergedConfig.persistedQuarterTurns = 1;
+                mergedConfig.nativeGeometry.setSize(image.size().transposed());
+            }
             auto* window = new ScreenshotPinnedWindow;
             QPointer<ScreenshotPinnedWindow> guard(window);
             require(window->present(mergedConfig), "present merged translation pin");
             auto* session = window->findChild<ScreenshotRecognitionSessionController*>();
             require(session != nullptr, "merged pin owns a recognition session");
-            waitUntil([&]() { return session->hasTextResult(); }, "load merged pin OCR");
+            waitUntil(
+                [&]() {
+                    const auto overlay = session->recognitionResultsSnapshot().translatedText;
+                    return session->hasTextResult() && overlay && overlay->translationSpace;
+                },
+                "load merged pin OCR and reconstruct placement from the original image");
             require(session->originalImageTranslationActive(),
                     "pinning and restoring must preserve the merged translation overlay");
             const auto snapshot = session->recognitionResultsSnapshot();
@@ -1824,8 +2210,19 @@ void runPinnedOriginalImageTranslationTests() {
             require(actual.smartMergeTranslation && expected.smartMergeTranslation &&
                         actual.sourceTextMetrics == expected.sourceTextMetrics &&
                         actual.fontSizeCapRatio == expected.fontSizeCapRatio &&
+                        !actual.translationRect.isEmpty() &&
+                        actual.translationRect == expected.translationRect &&
                         std::abs(renderedFontSize(actual) - renderedFontSize(expected)) < 0.0001,
                     "pin restoration reconstructs the source metrics and Smart Merge fit");
+            auto preparation = captureScreenshotPinnedRenderPreparation(window);
+            preparation.exportOptions.ignoreOpacity = true;
+            preparation.exportOptions.ignoreScale = true;
+            const auto stored = snow_shot::presentation::readScreenshotPinnedImageSnapshot(
+                window->persistenceSnapshot(), preparation);
+            const auto live = renderPinSnapshot(window->splittingSnapshot(), *window);
+            require(live.size() == (restore ? image.size().transposed() : image.size()) &&
+                        renderPinSnapshot(stored, *window) == live,
+                    "a saved translation reconstructs the same expanded text as a live pin");
             auto* content = window->findChild<ScreenshotRecognitionWindow*>();
             require(content != nullptr, "the merged pin must have a visible recognition view");
             {
@@ -1835,7 +2232,7 @@ void runPinnedOriginalImageTranslationTests() {
                 changed.setStretch(savedFont.stretch() == 150 ? 80 : 150);
                 QApplication::setFont(changed);
                 const auto displayed =
-                    content->imageSnapshot(image, mergedConfig.canvasSourceRect, {}, {}, {});
+                    content->imageSnapshot(image, mergedConfig.canvasSourceRect, {}, {});
                 require(displayed && displayed->lines.size() == 1 &&
                             displayed->lines.first().sourceTextMetrics &&
                             displayed->lines.first().sourceTextMetrics->measuredFont ==
@@ -1943,9 +2340,7 @@ void runPinnedOriginalImageTranslationTests() {
             [&] { static_cast<void>(settings.setCopyTranslationResultsAsImage(false)); });
         require(settings.setCopyTranslationResultsAsImage(true),
                 "enable pinned translation image copy");
-        const auto mime = controller->recognitionClipboardMimeData();
-        require(mime && mime->hasImage() && !mime->hasText() &&
-                    qvariant_cast<QImage>(mime->imageData()).size() == background.size(),
+        require(translation_tests::prepareClipboardImage(*controller).size() == background.size(),
                 "pinned translation copies its full rendered image at source resolution");
         QApplication::clipboard()->setText(QStringLiteral("Before pinned image copy"));
         require(content->copyVisibleContentToClipboard(), "start embedded pinned image copy");
@@ -1963,6 +2358,25 @@ void runPinnedOriginalImageTranslationTests() {
         for (const auto& line : source.lines) {
             stream << line.text << line.confidence << line.quad
                    << quint8(line.direction == ScreenshotOcrTextDirection::Vertical ? 1 : 0);
+        }
+        // Version 4 only recorded completion for the whole overlay.
+        for (const bool complete : {false, true}) {
+            QByteArray payload = legacyPayload;
+            QDataStream extension(&payload, QIODevice::Append);
+            const auto& overlay = *partialResults.translatedText;
+            extension << quint32(0x53535452) << quint8(4) << complete << overlay.selection
+                      << qint64(overlay.lines.size());
+            for (const auto& line : overlay.lines) {
+                extension << line.text << line.confidence << line.quad
+                          << quint8(line.direction == ScreenshotOcrTextDirection::Vertical)
+                          << line.paragraph << line.sourceLineQuads << line.sourceLineIndices;
+            }
+            const auto decoded = ScreenshotPinnedWindow::decodeRecognitionSnapshot(payload);
+            require(decoded.translatedText &&
+                        decoded.translatedText->lines.size() == overlay.lines.size() &&
+                        decoded.translatedText->lines.first().text == overlay.lines.first().text &&
+                        decoded.translatedText->lines.last().hasTranslationOutput() == complete,
+                    "only complete legacy overlays guarantee output on every line");
         }
         stream << quint32(0x53535452) << quint8(1)
                << QStringList{QStringLiteral("translated"), QStringLiteral("source 1")};
@@ -2015,7 +2429,7 @@ void runPinnedOriginalImageTranslationTests() {
             [&] { return controller->textDraft().endsWith(QStringLiteral("queued for save")); },
             "receive a translation delta while the display is still queued");
         const auto displayed = [&] {
-            return content->imageSnapshot(background, config.canvasSourceRect, {}, {}, {}, true);
+            return content->imageSnapshot(background, config.canvasSourceRect, {}, {}, true);
         };
         const auto before = displayed();
         require(before && before->lines[1].text == QStringLiteral("vertical result"),

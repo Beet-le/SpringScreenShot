@@ -1,7 +1,9 @@
 #include "snow_shot/presentation/languagemanager.h"
+#include "snow_shot/presentation/screenshotshortcuthints.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/settingsadapters.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 
 #include "locale/locale.h"
 
@@ -21,6 +23,22 @@ void require(bool condition, const char* message) {
         std::cerr << message << '\n';
         std::exit(1);
     }
+}
+
+void requireShortcutHintLabels(const QString& drawFromCenter, const QString& duplicateRegion) {
+    ScreenshotShortcutHintContext context;
+    context.captureMode = ScreenshotCaptureMode::Editing;
+    context.activeTool = ScreenshotActiveTool::RectangleEraser;
+    const auto eraser = screenshotShortcutHintRows(context);
+    require(eraser.size() == 2 && eraser.last().label == drawFromCenter,
+            "the rectangle eraser hint follows the current language");
+
+    context.captureMode = ScreenshotCaptureMode::MovingSelection;
+    context.activeTool = ScreenshotActiveTool::Move;
+    context.multiRegionEditing = true;
+    const auto regions = screenshotShortcutHintRows(context);
+    require(!regions.isEmpty() && regions.last().label == duplicateRegion,
+            "the multi-region duplicate hint follows the current language");
 }
 
 void selectSequenceNumber(SnowCanvasWidget& canvas) {
@@ -87,10 +105,33 @@ int main(int argc, char** argv) {
     require(manager.isLanguageAvailable(QStringLiteral("system")),
             "Follow system should always be an available preference");
 
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     selectSequenceNumber(canvas);
     requireSequenceNumberToolTips(canvas, {QStringLiteral("减小序号"), QStringLiteral("增大序号"),
                                            QStringLiteral("创建文本")});
+    requireShortcutHintLabels(QStringLiteral("从中心绘制"), QStringLiteral("复制最近添加的区域"));
+    require(QCoreApplication::translate("MouseOperations", "Close window") ==
+                    QStringLiteral("关闭窗口") &&
+                QCoreApplication::translate("SettingsCatalog", "Close window") ==
+                    QStringLiteral("关闭窗口") &&
+                QCoreApplication::translate("MouseOperations", "Open window menu") ==
+                    QStringLiteral("打开窗口菜单"),
+            "pinned mouse and keyboard actions should use consistent window terminology");
+    require(QCoreApplication::translate("SettingsCatalog", "Disable/enable global mouse") ==
+                    QStringLiteral("禁用/启用全局鼠标") &&
+                QCoreApplication::translate("SettingsCatalog", "Toggle cursor visibility") ==
+                    QStringLiteral("切换鼠标指针显示") &&
+                QCoreApplication::translate("SettingsCatalog", "Move cursor up") ==
+                    QStringLiteral("向上移动光标"),
+            "global mouse and pointer labels must preserve the directional action titles");
+    require(QCoreApplication::translate("SettingsCatalog", "Image stitching") ==
+                    QStringLiteral("图像拼接") &&
+                QCoreApplication::translate("SettingsCatalog", "Stitch selected images") ==
+                    QStringLiteral("拼接选中的图像") &&
+                QCoreApplication::translate("SettingsCatalog", "Stitch images") ==
+                    QStringLiteral("进行图像拼接"),
+            "tray, global shortcut and context menu labels should retain their own scope");
     require(QCoreApplication::translate("SettingsCatalog",
                                         "Keep selection width and height consistent") ==
                 QString::fromUtf8("保持选区宽高一致"),
@@ -107,6 +148,13 @@ int main(int argc, char** argv) {
                 QCoreApplication::translate("CanvasStatusReadout", "Rendering preview") ==
                     QString::fromUtf8("正在渲染预览"),
             "Simplified Chinese must load the shared canvas hint context");
+    require(QCoreApplication::translate("SettingsCatalog", "Pin clipboard content to screen") ==
+                    QStringLiteral("固定剪贴板内容到屏幕") &&
+                QCoreApplication::translate("SettingsCatalog", "Pin selected files to screen") ==
+                    QStringLiteral("固定所选文件到屏幕") &&
+                QCoreApplication::translate("SettingsCatalog", "Pin selection to screen") ==
+                    QStringLiteral("固定选区到屏幕"),
+            "Simplified Chinese pin actions should start with the verb");
     require(QCoreApplication::translate("SettingsCatalog", "When pinning duplicate content") ==
                     QString::fromUtf8("将重复内容固定到屏幕时") &&
                 QCoreApplication::translate("SettingsCatalog", "Shake window") ==
@@ -165,6 +213,8 @@ int main(int argc, char** argv) {
     requireSequenceNumberToolTips(canvas, {QStringLiteral("Decrease sequence number"),
                                            QStringLiteral("Increase sequence number"),
                                            QStringLiteral("Create text")});
+    requireShortcutHintLabels(QStringLiteral("Draw from center"),
+                              QStringLiteral("Duplicate latest region"));
     require(QCoreApplication::translate("CanvasStatusReadout", "Locked") ==
                 QStringLiteral("Locked"),
             "switching to the source language must remove previous translations");

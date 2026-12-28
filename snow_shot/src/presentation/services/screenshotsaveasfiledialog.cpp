@@ -1,5 +1,6 @@
 #include "snow_shot/presentation/screenshotsaveasfiledialog.h"
 #include "snow_shot/presentation/components/modalwindow.h"
+#include "snow_shot/presentation/components/windowconfirmation.h"
 
 #include "snow_shot/presentation/components/actionpopupmenu.h"
 #include "snow_shot/presentation/components/pathinput.h"
@@ -115,9 +116,7 @@ class SaveContent final : public ImageExportEditor {
         m_shortcutsHost = new QWidget(directory);
         m_shortcutsHost->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
         m_shortcutsLayout = new adqt::widgets::detail::FlowLayout(m_shortcutsHost, 0, 6, 6);
-        m_shortcutsHost->installEventFilter(this);
         directoryLayout->addWidget(m_shortcutsHost);
-        rebuildShortcuts();
 
         m_filename = new AdLineEdit(m_form);
         m_filename->setObjectName(QStringLiteral("saveFilenameInput"));
@@ -212,7 +211,7 @@ class SaveContent final : public ImageExportEditor {
         updatePresentation();
     }
     void save() {
-        if (m_phase != Phase::Editing || !m_source.rows.isValid())
+        if (m_phase != Phase::Editing || !m_source.rows.isValid() || m_overwrite)
             return;
         commitDimensionEdit();
         m_state.directory = m_directory->text();
@@ -224,27 +223,21 @@ class SaveContent final : public ImageExportEditor {
         }
         const QString path = m_state.outputPath();
         if (QFileInfo::exists(path)) {
-            auto* confirm = new AdModal(this);
+            auto* confirm =
+                snow_shot::presentation::modal_window::createConfirmation(this, window());
             m_overwrite = confirm;
             confirm->setObjectName(QStringLiteral("saveOverwriteModal"));
-            confirm->setOwnerWindow(window());
-            confirm->setRenderContainer(window());
-            confirm->setWindowTitle(tr("Replace file"));
-            confirm->setText(
-                tr("Replace the existing file \"%1\"?").arg(QFileInfo(path).fileName()));
             confirm->setProperty("filename", QFileInfo(path).fileName());
-            confirm->setAcceptText(tr("Replace"));
-            confirm->setRejectText(tr("Cancel"));
-            confirm->setClosePolicy(AdModal::ClosePolicy::Manual);
-            connect(confirm, &AdModal::closeRequested, confirm,
-                    [this, confirm](AdModal::CloseReason reason) {
-                        if (reason == AdModal::CloseReason::OkAction) {
-                            confirm->accept();
-                            beginSave();
-                        } else
-                            confirm->reject();
-                    });
-            connect(confirm, &AdModal::finished, confirm, &QObject::deleteLater);
+            retranslateSecondary();
+            connect(confirm, &AdModal::finished, this, [this](AdModal::DialogCode code) {
+                m_overwrite.clear();
+                if (code == AdModal::DialogCode::Accepted) {
+                    beginSave();
+                } else if (isVisible()) {
+                    window()->activateWindow();
+                    m_filename->setFocus();
+                }
+            });
             confirm->open();
         } else
             beginSave();
@@ -257,10 +250,6 @@ class SaveContent final : public ImageExportEditor {
         QWidget::changeEvent(event);
     }
     bool eventFilter(QObject* object, QEvent* event) override {
-        if (object == m_shortcutsHost &&
-            (event->type() == QEvent::Resize || event->type() == QEvent::LayoutRequest)) {
-            updateShortcutHeight();
-        }
         if (event->type() == QEvent::LanguageChange && m_editor &&
             object == m_editor->contentWidget())
             retranslateSecondary();
@@ -296,7 +285,7 @@ class SaveContent final : public ImageExportEditor {
             return;
         auto setError = [this](const QString& key, const QString& message) {
             for (auto* item : m_form->findChildren<AdFormItem*>()) {
-                if (item->fieldName() == key)
+                if (item->fieldKey() == key)
                     item->setErrorMessages(message.isEmpty() ? QStringList{}
                                                              : QStringList{message});
             }
@@ -309,7 +298,7 @@ class SaveContent final : public ImageExportEditor {
         setError(QStringLiteral("filename"), !badPath && error != imageError ? error : QString());
         const bool existingFile =
             !badPath && error == imageError && QFileInfo::exists(m_state.outputPath());
-        m_form->itemForName(QStringLiteral("filename"))
+        m_form->field(QStringLiteral("filename"))
             ->setWarningMessages(existingFile
                                      ? QStringList{tr("A file with this name already exists")}
                                      : QStringList{});
@@ -356,8 +345,8 @@ class SaveContent final : public ImageExportEditor {
             m_editor->setRejectText(tr("Cancel"));
             auto* form = qobject_cast<AdForm*>(m_editor->contentWidget());
             if (form) {
-                form->itemForName(QStringLiteral("name"))->setLabel(tr("Name"));
-                form->itemForName(QStringLiteral("path"))->setLabel(tr("Path"));
+                form->field(QStringLiteral("name"))->setLabel(tr("Name"));
+                form->field(QStringLiteral("path"))->setLabel(tr("Path"));
                 form->findChild<AdLineEdit*>(QStringLiteral("savePathNameInput"))
                     ->setAccessibleName(tr("Name"));
                 form->findChild<AdLineEdit*>(QStringLiteral("savePathValueInput"))
@@ -379,7 +368,13 @@ class SaveContent final : public ImageExportEditor {
             delete item;
         }
         m_shortcuts = snow_shot::storage::ScreenshotSettings().savePathShortcuts();
-        auto add = [this](const QString& name, const QString& path, int index) {
+        // Qt normally queues showing new children of a visible layout. Make them available
+        // immediately so the flow layout measures every row during a rebuild.
+        const auto addShortcutWidget = [this](QWidget* widget) {
+            m_shortcutsLayout->addWidget(widget);
+            widget->show();
+        };
+        auto add = [this, &addShortcutWidget](const QString& name, const QString& path, int index) {
             auto* group = new AdFieldGroup(m_shortcutsHost);
             group->setObjectName(QStringLiteral("savePathShortcutGroup_%1").arg(index));
             auto* button = new AdButton(name, group);
@@ -404,7 +399,7 @@ class SaveContent final : public ImageExportEditor {
                     snow_shot::presentation::ActionPopupMenu::Placement::BottomLeft,
                     snow_shot::presentation::ActionPopupMenu::Surface::Widget);
             }
-            m_shortcutsLayout->addWidget(group);
+            addShortcutWidget(group);
         };
         add(tr("App directory"),
             snow_shot::storage::expandScreenshotExportDirectory(
@@ -422,14 +417,8 @@ class SaveContent final : public ImageExportEditor {
         button->setToolTip(tr("Add save path"));
         button->setAccessibleName(button->toolTip());
         connect(button, &QAbstractButton::clicked, this, [this] { shortcutDialog(-1); });
-        m_shortcutsLayout->addWidget(button);
-        updateShortcutHeight();
-        m_shortcutsHost->updateGeometry();
-    }
-    void updateShortcutHeight() {
-        const int height = m_shortcutsLayout->heightForWidth(m_shortcutsHost->width());
-        if (m_shortcutsHost->minimumHeight() != height)
-            m_shortcutsHost->setFixedHeight(height);
+        addShortcutWidget(button);
+        m_shortcutsLayout->invalidate();
     }
     AdContextMenu* createShortcutMenu(AdButton* trigger, int index) {
         if (index < 0 || index >= m_shortcuts.size())
@@ -539,9 +528,9 @@ class SaveContent final : public ImageExportEditor {
         const QString pathError = path.isEmpty() || !QDir::isAbsolutePath(path)
                                       ? tr("Please enter an absolute directory path")
                                       : QString();
-        form->itemForName(QStringLiteral("name"))
+        form->field(QStringLiteral("name"))
             ->setErrorMessages(nameError.isEmpty() ? QStringList{} : QStringList{nameError});
-        form->itemForName(QStringLiteral("path"))
+        form->field(QStringLiteral("path"))
             ->setErrorMessages(pathError.isEmpty() ? QStringList{} : QStringList{pathError});
         return nameError.isEmpty() && pathError.isEmpty();
     }

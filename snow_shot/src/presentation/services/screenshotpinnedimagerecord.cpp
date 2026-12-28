@@ -8,8 +8,8 @@
 #include "snow_shot/presentation/screenshotocrlayout.h"
 #include "snow_shot/presentation/screenshotrecognitionimage.h"
 #include "snow_shot/presentation/screenshottextannotationgeometry.h"
-#include "snow_draw_engine_qt/snow_canvas_image.h"
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_image.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
 #include <QCoreApplication>
 #include <QTextDocument>
 #include <limits>
@@ -18,12 +18,13 @@
 namespace snow_shot::presentation {
 namespace {
 QString loadError() {
-    return QCoreApplication::translate("ImageEditingWindow", "The image could not be loaded");
+    return QCoreApplication::translate("ScreenshotPinnedWindow", "The image could not be loaded");
 }
 
 struct PreparedPinnedImage final {
     ScreenshotPinnedViewportExportSource viewport;
     ScreenshotPinnedImageSnapshot snapshot;
+    bool ready = false;
 };
 
 PreparedPinnedImage
@@ -38,15 +39,11 @@ preparePinnedImageRecord(storage::PinnedWindowRecord record,
     snapshot.label = record.id;
     snapshot.originalFileName = record.originalFileName;
     snapshot.createdUtc = record.createdUtc;
-    snapshot.error = loadError();
     const auto stopped = [&] { return cancelled && cancelled(); };
     if (stopped())
         return prepared;
     std::shared_ptr<QTextDocument> formattedDocument;
     qreal formattedDpi = 1;
-    const auto style = decodeScreenshotResultStyle(record.resultStyle);
-    if (!style)
-        return prepared;
     if (record.sourceKind == storage::PinnedWindowSourceKind::ClipboardText) {
         ScreenshotClipboardOriginalContent original;
         original.html = record.originalHtml;
@@ -54,8 +51,11 @@ preparePinnedImageRecord(storage::PinnedWindowRecord record,
         original.textStyle = record.textStyle;
         original.textFormat = record.textFormat;
         const auto rendered = ScreenshotClipboardContentReader::renderOriginalText(
-            original, record.firstCreationTextDpi, preparation.text.baseColor, allocate,
-            preparation.text.colorSwatchStyle);
+            original, record.firstCreationTextDpi,
+            {.baseColor = preparation.text.baseColor,
+             .allocate = allocate,
+             .cancelled = cancelled,
+             .colorSwatchStyle = preparation.text.colorSwatchStyle});
         if (!rendered)
             return prepared;
         record.image = rendered->image;
@@ -98,7 +98,7 @@ preparePinnedImageRecord(storage::PinnedWindowRecord record,
         const auto crop = geometry.crop ? record.cropRect : std::nullopt;
         const QSizeF baseline = screenshotPinnedScaleReferenceSize(
             record.initialWindowSize, record.exactInitialWindowSize, record.quarterTurns, crop,
-            record.image.size(), record.canvasSourceRect, *style);
+            record.image.size());
         const QSize encodedSize =
             record.thumbnailMode && record.preThumbnailPlacement.isValid()
                 ? record.preThumbnailPlacement.windowSize
@@ -114,13 +114,12 @@ preparePinnedImageRecord(storage::PinnedWindowRecord record,
     using namespace screenshot_pinned_opacity;
     const int opacity = qBound(record.hideToTopMode ? kMinimumOpacityPercent : 1,
                                record.opacityPercent, kMaximumOpacityPercent);
-    const auto appearance = screenshot_pinned_export::appearance(oriented, geometry.canvas, zoom,
-                                                                 opacity, *style, options);
+    const auto appearance =
+        screenshot_pinned_export::appearance(oriented, geometry.canvas, zoom, opacity, options);
     if (!appearance)
         return prepared;
     result.contentPixelSize = appearance->pixels;
     result.outputOpacity = appearance->opacity;
-    result.resultStyle = appearance->style;
     if (!options.ignoreScale)
         result.upscalingMode = preparation.upscalingMode;
     bool needsDrawingDonor = false;
@@ -129,8 +128,8 @@ preparePinnedImageRecord(storage::PinnedWindowRecord record,
         if (!validator.isValid() || !validator.restoreDocumentSession(record.canvasSession))
             return prepared;
         if (validator.hasDocumentContent()) {
-            result.documentSession = validator.serializeDocumentSnapshot();
-            if (result.documentSession.isEmpty())
+            result.canvas = validator.captureRenderSnapshot();
+            if (result.canvas.document.isEmpty())
                 return prepared;
             result.documentToCanvas = geometry.displayedToCanvas;
             needsDrawingDonor =
@@ -231,30 +230,32 @@ preparePinnedImageRecord(storage::PinnedWindowRecord record,
         prepareScreenshotOcrTextColors(*presentation, record.image, record.canvasSourceRect);
         prepareScreenshotOcrFillColors(*presentation, record.image, record.canvasSourceRect,
                                        preparation.backgroundFill);
+        // Saved pins store the source quads. Reconstruct placement after the displayed
+        // background has established the ink, keeping orientation out of the space analysis.
+        std::optional<TranslationLayoutInput> placement;
+        if (translated)
+            placement.emplace(record.image, record.canvasSourceRect, presentation->lines);
         recognition = transformScreenshotPinnedRecognition(
             std::move(recognition), record.canvasSourceRect, record.image.size(), orientation,
             result.backgroundImage.size(), result.backgroundCanvasRect);
         presentation = translated ? recognition.translatedText : recognition.text->presentation;
         ScreenshotRecognitionImageSnapshot overlay;
         overlay.canvasRect = result.backgroundCanvasRect;
-        overlay.lines = presentation->lines;
         overlay.font = preparation.font;
         overlay.textColor = preparation.textColor;
-        QRect filteredPixels;
-        overlay.filteredImage = renderScreenshotOcrFilteredImage(
-            result.backgroundImage, result.backgroundCanvasRect, *presentation,
-            preparation.backgroundColor,
-            std::max(qreal(1),
-                     result.backgroundImage.width() / result.backgroundCanvasRect.width()),
-            &filteredPixels);
-        if (overlay.filteredImage.isNull())
+        auto rendered =
+            renderScreenshotOcrBackground(result.backgroundImage, result.backgroundCanvasRect,
+                                          *presentation, preparation.backgroundColor);
+        if (!rendered.applyContrast(*presentation))
             return prepared;
-        overlay.filteredCanvasRect = screenshotOcrFilteredImageCanvasRect(
-            result.backgroundCanvasRect, result.backgroundImage.size(), filteredPixels);
+        overlay.filteredImage = std::move(rendered.image);
+        overlay.filteredCanvasRect = rendered.canvasRect;
+        overlay.lines = std::move(presentation->lines);
+        if (placement && !overlay.fitTranslation(*placement, cancelled))
+            return prepared;
         result.recognitionOverlay = std::move(overlay);
     }
-    if (!stopped())
-        snapshot.error.clear();
+    prepared.ready = !stopped();
     return prepared;
 }
 } // namespace
@@ -266,9 +267,11 @@ readScreenshotPinnedImageSnapshot(storage::PinnedWindowRecord record,
                                   ScreenshotClipboardContentReader::AllocationCheck allocate) {
     auto prepared = preparePinnedImageRecord(std::move(record), preparation, cancelled, allocate,
                                              ScreenshotPinnedRenderMode::WindowAppearance);
-    if (prepared.snapshot.error.isEmpty())
+    if (prepared.ready)
         prepared.snapshot.source =
             ScreenshotExportSource::fromPinnedViewport(std::move(prepared.viewport));
+    else
+        prepared.snapshot.error = loadError();
     return std::move(prepared.snapshot);
 }
 
@@ -278,8 +281,8 @@ ScreenshotExportImageResult renderScreenshotPinnedImageRecord(
     ScreenshotClipboardContentReader::AllocationCheck allocate, ScreenshotPinnedRenderMode mode) {
     auto prepared =
         preparePinnedImageRecord(std::move(record), preparation, cancelled, allocate, mode);
-    if (!prepared.snapshot.error.isEmpty())
-        return {{}, std::move(prepared.snapshot.error)};
+    if (!prepared.ready)
+        return {{}, loadError()};
     auto image = renderScreenshotPinnedViewport(prepared.viewport, cancelled);
     return image.isNull() ? ScreenshotExportImageResult{{}, loadError()}
                           : ScreenshotExportImageResult{std::move(image), {}};

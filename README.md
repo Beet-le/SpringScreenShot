@@ -5,7 +5,8 @@
 
   <p>
     Snow Shot is a free, open-source screenshot and screen recording tool for Windows and macOS.
-    Take scrolling screenshots, annotate images, extract text, and pin content above other windows.
+    Capture a long page in one scrolling screenshot, annotate it, and pin it above other windows for easy reference.
+    Use on-device OCR to extract text from images. Save screen recordings as videos or animated GIFs.
   </p>
 
   <p>
@@ -115,12 +116,12 @@ See [edition details](docs/snow-shot-releases.md#snow-shot-mini-paired-releases)
 Snow Shot is built with **C++ / Qt and Rust**.
 
 ```sh
-git clone --recurse-submodules https://github.com/mg-chao/snow-shot.git
-cd snow-shot
+git clone --recurse-submodules https://github.com/mg-chao/snow-apps.git
+cd snow-apps
 ```
 
 The [development guide](docs/development.md) covers platform setup, build commands,
-focused validation, and the OCR submodule. See also the [macOS](docs-macos-build.md)
+focused validation, and the drawing, OCR and updater submodules. See also the [macOS](docs-macos-build.md)
 and [Windows ARM64](docs-windows-arm64-build.md) guides.
 
 ## 🤝 Contributing

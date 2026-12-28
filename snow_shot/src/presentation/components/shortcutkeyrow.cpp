@@ -2,6 +2,7 @@
 #include "snow_shot/presentation/components/formfields.h"
 #include "widgets/detail/pointer_region.h"
 #include "snow_shot/presentation/shortcutdisplaytext.h"
+#include "snow_shot/presentation/wheeladjustmentcursor.h"
 
 #include "snow_shot/shortcuts/shortcutrecorder.h"
 #include "snow_shot/presentation/components/infotooltipicon.h"
@@ -133,18 +134,19 @@ shortcutValidationMessage(const snow_shot::presentation::GlobalShortcutValidatio
                           ShortcutKeyRowConfig::ValidationScope validationScope) {
     const QString displayShortcut = snow_shot::shortcuts::formatShortcutDisplayText(
         attemptedShortcut, shortcutPolicy(validationScope));
-    if (validationScope == ShortcutKeyRowConfig::ValidationScope::WindowsContextMenu) {
+    const bool accessKey =
+        validationScope == ShortcutKeyRowConfig::ValidationScope::WindowsContextMenu;
+    if (validation.failureReason == GlobalShortcutFailureReason::AlreadyInUse) {
+        if (accessKey)
+            return QObject::tr("This context menu access key is already assigned");
+        return displayShortcut.isEmpty()
+                   ? QObject::tr("This shortcut is already assigned")
+                   : QObject::tr("%1 is already assigned").arg(displayShortcut);
+    }
+    if (accessKey) {
         return QObject::tr("Use one letter (A–Z) or digit (0–9) without modifier keys");
     }
     if (validationScope == ShortcutKeyRowConfig::ValidationScope::ScreenshotShortcut) {
-        if (validation.failureReason ==
-            snow_shot::presentation::GlobalShortcutFailureReason::AlreadyInUse) {
-            return displayShortcut.isEmpty()
-                       ? QObject::tr(
-                             "This key is already assigned to another shortcut, try another key")
-                       : QObject::tr("%1 is already assigned to another shortcut, try another key")
-                             .arg(displayShortcut);
-        }
         return displayShortcut.isEmpty()
                    ? QObject::tr(
                          "This key cannot be used as a screenshot shortcut, try another key")
@@ -152,15 +154,6 @@ shortcutValidationMessage(const snow_shot::presentation::GlobalShortcutValidatio
                          .arg(displayShortcut);
     }
     if (validationScope == ShortcutKeyRowConfig::ValidationScope::DrawingShortcut) {
-        if (validation.failureReason ==
-            snow_shot::presentation::GlobalShortcutFailureReason::AlreadyInUse) {
-            return displayShortcut.isEmpty()
-                       ? QObject::tr("This key is already assigned to another annotation tool, try "
-                                     "another key")
-                       : QObject::tr(
-                             "%1 is already assigned to another annotation tool, try another key")
-                             .arg(displayShortcut);
-        }
         return displayShortcut.isEmpty()
                    ? QObject::tr(
                          "This key cannot be used as an annotation shortcut, try another key")
@@ -168,15 +161,6 @@ shortcutValidationMessage(const snow_shot::presentation::GlobalShortcutValidatio
                          .arg(displayShortcut);
     }
     if (validationScope == ShortcutKeyRowConfig::ValidationScope::PinnedWindowShortcut) {
-        if (validation.failureReason ==
-            snow_shot::presentation::GlobalShortcutFailureReason::AlreadyInUse) {
-            return displayShortcut.isEmpty()
-                       ? QObject::tr("This key is already assigned to another pinned window "
-                                     "action, try another key")
-                       : QObject::tr("%1 is already assigned to another pinned window action, try "
-                                     "another key")
-                             .arg(displayShortcut);
-        }
         return displayShortcut.isEmpty()
                    ? QObject::tr(
                          "This key cannot be used as a pinned window shortcut, try another key")
@@ -184,15 +168,6 @@ shortcutValidationMessage(const snow_shot::presentation::GlobalShortcutValidatio
                          .arg(displayShortcut);
     }
     if (validationScope == ShortcutKeyRowConfig::ValidationScope::RecordingShortcut) {
-        if (validation.failureReason ==
-            snow_shot::presentation::GlobalShortcutFailureReason::AlreadyInUse) {
-            return displayShortcut.isEmpty()
-                       ? QObject::tr("This key is already assigned to another recording action, "
-                                     "try another key")
-                       : QObject::tr(
-                             "%1 is already assigned to another recording action, try another key")
-                             .arg(displayShortcut);
-        }
         return displayShortcut.isEmpty()
                    ? QObject::tr("This key cannot be used as a recording shortcut, try another key")
                    : QObject::tr("%1 cannot be used as a recording shortcut, try another key")
@@ -439,7 +414,7 @@ class ShortcutKeyConfigContent final : public QWidget {
         m_keyListLayout->setSpacing(metric.margin);
         rootLayout->addLayout(m_keyListLayout);
 
-        m_addButton = new adqt::widgets::AdButton(QObject::tr("Add key configuration"), this);
+        m_addButton = new adqt::widgets::AdButton(QObject::tr("Add shortcut"), this);
         m_addButton->setObjectName(QStringLiteral("shortcutConfigAddButton"));
         m_addButton->setButtonStyle(adqt::widgets::AdButton::ButtonStyle::Dashed);
         m_addButton->setAccentRole(adqt::widgets::AdButton::AccentRole::Primary);
@@ -526,7 +501,7 @@ class ShortcutKeyConfigContent final : public QWidget {
     }
 
     void retranslateUi() {
-        m_addButton->setText(QObject::tr("Add key configuration"));
+        m_addButton->setText(QObject::tr("Add shortcut"));
         if (!m_validationMessage.isEmpty()) {
             updateValidationMessage();
         }
@@ -710,13 +685,18 @@ class ShortcutKeyConfigContent final : public QWidget {
                 } else {
                     keyButton->setText(
                         m_pendingShortcut.portableText.isEmpty()
-                            ? QObject::tr("Please press a key")
+                            ? (m_validationScope ==
+                                       ShortcutKeyRowConfig::ValidationScope::WindowsContextMenu
+                                   ? QObject::tr("Press a letter or digit")
+                                   : QObject::tr("Press a shortcut"))
                             : snow_shot::shortcuts::formatShortcutDisplayText(
                                   m_pendingShortcut, shortcutPolicy(m_validationScope)));
                 }
             } else {
-                keyButton->setText(snow_shot::shortcuts::formatShortcutDisplayText(
-                    keyConfig.binding, shortcutPolicy(m_validationScope)));
+                using Display = snow_shot::shortcuts::ShortcutDisplayService;
+                keyButton->setText(Display::instance().text(keyConfig.binding,
+                                                            shortcutPolicy(m_validationScope),
+                                                            Display::Purpose::Settings));
             }
 
             connect(keyButton, &QAbstractButton::clicked, this,
@@ -852,10 +832,11 @@ class ShortcutKeyConfigContent final : public QWidget {
         const bool allowModifierOnlyShift =
             m_validationScope == ShortcutKeyRowConfig::ValidationScope::ScreenshotShortcut ||
             m_validationScope == ShortcutKeyRowConfig::ValidationScope::RecordingShortcut;
-        const snow_shot::shortcuts::ShortcutBinding shortcut =
-            snow_shot::shortcuts::bindingFromKeyEvent(event, allowModifierOnlyShift,
-                                                      m_allowModifierOnlyAlt,
-                                                      shortcutPolicy(m_validationScope));
+        const auto shortcut =
+            shortcutPolicy(m_validationScope) == snow_shot::shortcuts::ShortcutPolicy::Native
+                ? snow_shot::shortcuts::recordNativeShortcut(event)
+                : snow_shot::shortcuts::recordApplicationShortcut(event, allowModifierOnlyShift,
+                                                                  m_allowModifierOnlyAlt);
         validateRecordedShortcut(shortcut);
         ensureKeyboardGrabbed();
     }
@@ -1068,7 +1049,7 @@ ShortcutKeyRow::ShortcutKeyRow(
                                                   : QStringLiteral("shortcutTitleLabel"));
     m_titleLabel->setAttribute(Qt::WA_TransparentForMouseEvents, !m_adjustableDelay);
     if (m_adjustableDelay) {
-        m_titleLabel->setCursor(Qt::SplitVCursor);
+        snow_shot::presentation::installWheelAdjustmentCursor(m_titleLabel);
         m_titleLabel->installEventFilter(this);
         m_delayUnderline = new QWidget(m_titleLabel);
         m_delayUnderline->setObjectName(QStringLiteral("delaySecondsHoverUnderline"));
@@ -1157,7 +1138,7 @@ bool ShortcutKeyRow::event(QEvent* event) {
 bool ShortcutKeyRow::eventFilter(QObject* watched, QEvent* event) {
     if (watched == m_titleLabel && m_adjustableDelay) {
         const QEvent::Type type = event->type();
-        if (type == QEvent::Wheel && adjustDelayFromWheel(event)) {
+        if (type == QEvent::Wheel && m_titleLabel->isEnabled() && adjustDelayFromWheel(event)) {
             return true;
         }
         adqt::widgets::detail::resetWidgetHoverOnLifecycle(m_titleLabel, event);
@@ -1254,8 +1235,16 @@ void ShortcutKeyRow::openShortcutConfigDialog() {
             });
 
     modal->setOwnerWindow(hostWindow);
-    modal->setWindowTitle(tr("Key configuration for \"%1\"")
-                              .arg(m_titleLabel != nullptr ? m_titleLabel->text() : QString()));
+    const auto setDialogTitle = [rowGuard, modal] {
+        if (!rowGuard)
+            return;
+        const auto title = rowGuard->m_titleLabel ? rowGuard->m_titleLabel->text() : QString();
+        modal->setWindowTitle(rowGuard->m_validationScope ==
+                                      ShortcutKeyRowConfig::ValidationScope::WindowsContextMenu
+                                  ? tr("Set access key for \"%1\"").arg(title)
+                                  : tr("Set shortcut for \"%1\"").arg(title));
+    };
+    setDialogTitle();
     modal->setCentered(true);
     modal->setPreferredWidth(SHORTCUT_CONFIG_MODAL_WIDTH);
     modal->setCloseOnMaskClick(false);
@@ -1281,12 +1270,9 @@ void ShortcutKeyRow::openShortcutConfigDialog() {
                 value.value<snow_shot::shortcuts::ShortcutBindingList>());
         }
     };
-    binding.retranslate = [contentGuard, rowGuard, modal] {
+    binding.retranslate = [contentGuard, rowGuard, modal, setDialogTitle] {
         if (rowGuard) {
-            modal->setWindowTitle(tr("Key configuration for \"%1\"")
-                                      .arg(rowGuard->m_titleLabel != nullptr
-                                               ? rowGuard->m_titleLabel->text()
-                                               : QString()));
+            setDialogTitle();
             modal->setAcceptText(tr("OK"));
             modal->setRejectText(tr("Cancel"));
         }
@@ -1369,8 +1355,10 @@ void ShortcutKeyRow::openShortcutConfigDialog() {
 }
 
 void ShortcutKeyRow::syncRegistrationStatus() {
-    const QString shortcutText = snow_shot::shortcuts::formatShortcutListDisplayText(
-        m_registrationState.shortcuts, shortcutPolicy(m_validationScope));
+    using Display = snow_shot::shortcuts::ShortcutDisplayService;
+    const QString shortcutText =
+        Display::instance().text(m_registrationState.shortcuts, shortcutPolicy(m_validationScope),
+                                 Display::Purpose::Settings);
     const auto status =
         m_showRegistrationStatus
             ? m_registrationState.status
@@ -1400,7 +1388,7 @@ void ShortcutKeyRow::syncRegistrationStatus() {
         statusName = tr("Registration failed");
         break;
     case snow_shot::presentation::GlobalShortcutStatus::Unset:
-        statusName = tr("Not configured");
+        statusName = tr("Not set");
         break;
     case snow_shot::presentation::GlobalShortcutStatus::Disabled:
         statusName = tr("Temporarily disabled");
@@ -1503,13 +1491,16 @@ QString ShortcutKeyRow::registrationTooltipText(bool withLinks) const {
         }
 
         QString reason;
+        QString line;
         switch (binding.failureReason) {
         case snow_shot::presentation::GlobalShortcutFailureReason::AlreadyInUse: {
             const QString title = binding.conflictingAction && m_conflictTitle
                                       ? m_conflictTitle(*binding.conflictingAction)
                                       : QString();
-            reason = title.isEmpty() ? tr("Already used by another application or action")
-                                     : tr("Assigned to %1").arg(title);
+            if (title.isEmpty())
+                reason = tr("Already used by another application or action");
+            else
+                line = QObject::tr("%1 is assigned to %2").arg(displayShortcut, title);
             break;
         }
         case snow_shot::presentation::GlobalShortcutFailureReason::InvalidShortcut:
@@ -1528,7 +1519,8 @@ QString ShortcutKeyRow::registrationTooltipText(bool withLinks) const {
             reason = tr("Registration did not complete");
             break;
         }
-        QString line = tr("%1: %2").arg(displayShortcut, reason);
+        if (line.isEmpty())
+            line = tr("%1: %2").arg(displayShortcut, reason);
         if (withLinks) {
             line = line.toHtmlEscaped();
             if (binding.conflictingAction && m_conflictTitle &&

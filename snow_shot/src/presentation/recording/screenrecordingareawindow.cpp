@@ -1,4 +1,5 @@
-#include "snow_shot/shortcuts/shortcutbinding.h"
+#include "snow_shot/platform/windowcaptureexclusion.h"
+#include "snow_shot/shortcuts/shortcutresolver.h"
 #include "snow_shot/presentation/windowcloseshortcut.h"
 #include "snow_shot/presentation/screenrecordingareawindow.h"
 #include "snow_shot/presentation/canvastexteditingpreferences.h"
@@ -26,8 +27,8 @@
 #endif
 #include "screenrecordingperfinstrumentation.h"
 
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 #include "snow_shot/presentation/crosshaircursor.h"
 
 #include <QEvent>
@@ -142,13 +143,19 @@ ScreenRecordingAreaWindow::ScreenRecordingAreaWindow(QWidget* parent)
       m_canvas(new SnowCanvasWidget(*m_canvasRuntime, this)) {
     snow_shot::presentation::configureCanvasCrosshairCursor(*m_canvas);
     snow_shot::presentation::bindCanvasTextEditingPreferences(*m_canvas);
-#ifdef Q_OS_MACOS
-    m_canvas->setCommandKeyResolver(
-        [](const QKeyEvent& event) { return snow_shot::shortcuts::commandKey(event); });
-#endif
     snow_shot::presentation::installWindowCloseShortcut(this, [this] { close(); });
     setAttribute(Qt::WA_TranslucentBackground, true);
     setAttribute(Qt::WA_NoSystemBackground, true);
+    snow_shot::platform::prepareWindowForCaptureExclusion(this, [this]() -> std::optional<QRegion> {
+        // Only follow mode guarantees a transparent interior. Children such as
+        // countdowns and warnings need the actual alpha of the composed frame.
+        if (!m_followCaptureActive || m_trimming || !childrenRegion().isEmpty() ||
+            !qFuzzyCompare(m_viewportScale, devicePixelRatioF()))
+            return std::nullopt;
+        const auto border = snow_shot::presentation::recording::screenRecordingAreaBorderGeometry(
+            m_frameRect, m_selectionRect, m_paddingWidth, m_viewportScale);
+        return border.physicalRegion(m_viewportScale) & QRect(QPoint(), size() * m_viewportScale);
+    });
     setMouseTracking(true);
     m_canvas->setMouseTracking(true);
     m_canvas->setObjectName(QStringLiteral("screenRecordingCanvas"));
@@ -156,7 +163,6 @@ ScreenRecordingAreaWindow::ScreenRecordingAreaWindow(QWidget* parent)
     m_canvas->setAttribute(Qt::WA_NoSystemBackground, true);
     m_canvas->setAttribute(Qt::WA_OpaquePaintEvent, false);
     m_canvas->setClearBackgroundEnabled(false);
-    m_canvas->setWheelZoomEnabled(false);
     m_canvas->setCanvasContentVisible(true);
     static_cast<void>(m_canvas->setCanvasTool(SnowCanvasTool::Select));
     m_canvas->installEventFilter(this);
@@ -593,7 +599,7 @@ void ScreenRecordingAreaWindow::layoutRegionDragHandle() {
                              .intersected(rect());
     const bool editable =
         regionEditingEnabled() && isVisible() && m_recordingRegion.isValid() && !bounds.isEmpty();
-    if (m_trimming || !editable) {
+    if (!editable) {
         if (m_regionDragHandle)
             m_regionDragHandle->hide();
         m_regionInputRouter.reset();
@@ -624,6 +630,11 @@ void ScreenRecordingAreaWindow::layoutRegionDragHandle() {
     m_regionDragHandle->raise();
     // Webcam controls take priority where the two controls overlap in a small region.
     layoutWebcamControl();
+    // Trim previews already accept input across the whole window.
+    if (m_trimming) {
+        m_regionInputRouter.reset();
+        return;
+    }
     if (!m_regionInputRouter) {
         m_regionInputRouter = std::make_unique<RecordingRegionInputRouter>(
             [this](const QPoint& point) { updateNativeMouseRouting(point); });

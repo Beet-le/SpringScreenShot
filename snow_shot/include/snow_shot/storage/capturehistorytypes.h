@@ -8,6 +8,7 @@
 
 #include <QByteArray>
 #include "snow_shot/image/screenshotselectionbordertype.h"
+#include "snow_shot/image/screenshotselectioneffect.h"
 
 #include <QColor>
 #include <QDateTime>
@@ -28,6 +29,7 @@ enum class CaptureHistorySource {
     PinnedToScreen,
     CurrentMonitor,
     FocusedWindow,
+    RepeatLastCapture,
     OpenedInImageEditing,
 };
 
@@ -45,6 +47,12 @@ struct PersistedSelection {
     int borderWidth = 0;
     QColor borderColor = QColor(Qt::white);
     int backgroundBlurPercent = 0;
+    QPoint shadowOffset = {};
+    QPoint borderOffset = {};
+
+    [[nodiscard]] QPoint effectOffset() const {
+        return borderType == ScreenshotSelectionBorderType::Border ? borderOffset : shadowOffset;
+    }
 
     [[nodiscard]] int effectWidth() const {
         return borderType == ScreenshotSelectionBorderType::Border ? borderWidth : shadowWidth;
@@ -53,17 +61,7 @@ struct PersistedSelection {
         return borderType == ScreenshotSelectionBorderType::Border ? borderColor : shadowColor;
     }
 
-    friend bool operator==(const PersistedSelection& first, const PersistedSelection& second) {
-        return first.rectangle == second.rectangle && first.cornerRadius == second.cornerRadius &&
-               first.shadowWidth == second.shadowWidth && first.shadowColor == second.shadowColor &&
-               first.lockAspectRatio == second.lockAspectRatio &&
-               first.lockDragAspectRatio == second.lockDragAspectRatio &&
-               first.region == second.region && first.layoutCompaction == second.layoutCompaction &&
-               first.backgroundOpacityPercent == second.backgroundOpacityPercent &&
-               first.backgroundBlurPercent == second.backgroundBlurPercent &&
-               first.borderType == second.borderType && first.borderWidth == second.borderWidth &&
-               first.borderColor == second.borderColor;
-    }
+    bool operator==(const PersistedSelection&) const = default;
 };
 
 struct CaptureHistoryDisplayDraft {
@@ -193,6 +191,29 @@ struct CaptureHistoryRecord {
                first.cursorAvailable == second.cursorAvailable;
     }
 };
+
+// Pending selections and persisted records share the same identity and desktop mapping.
+[[nodiscard]] inline CaptureHistoryRecord captureHistoryMetadata(const CaptureHistoryDraft& draft) {
+    CaptureHistoryRecord record;
+    record.contentKind = draft.contentKind;
+    record.id = draft.id;
+    record.createdUtc = draft.createdUtc;
+    record.canvasBounds = draft.canvasBounds;
+    record.selection = draft.selection;
+    record.source = draft.source;
+    record.scrolling = draft.scrolling;
+    record.desktopGeometry = draft.desktopGeometry;
+    record.cursorVisible = draft.cursorVisible;
+    record.cursorAvailable = draft.cursorAvailable;
+    record.canvasBytes = draft.canvasHistory.size();
+    return record;
+}
+
+[[nodiscard]] inline bool captureHistoryNewestFirst(const CaptureHistoryRecord& first,
+                                                    const CaptureHistoryRecord& second) {
+    return first.createdUtc != second.createdUtc ? first.createdUtc > second.createdUtc
+                                                 : first.id < second.id;
+}
 
 struct CaptureHistoryDisplayAsset {
     QString recordId;

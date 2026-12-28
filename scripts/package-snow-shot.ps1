@@ -8,12 +8,18 @@ param(
     [switch]$SkipBuild,
     [ValidateSet('standalone', 'store')][string]$DistributionChannel = 'standalone',
     [switch]$StageOnly,
-    [switch]$PrepareOcrRuntimeOnly
+    [switch]$PrepareOcrRuntimeOnly,
+    # Emit only the portable ZIP: skip the online/offline update archives, the NSIS
+    # installers, the mini edition and the MSIX payloads. Standalone x64 only.
+    [switch]$PortableOnly
 )
 
 $ErrorActionPreference = "Stop"
 $store = $DistributionChannel -eq 'store'
 if ($store -and $Architecture -ne 'x64') { throw 'The Snow Shot Store channel supports x64 only.' }
+if ($PortableOnly -and ($store -or $Architecture -ne 'x64' -or $StageOnly)) {
+    throw 'Portable-only packaging supports the standalone x64 channel only.'
+}
 if ($PrepareOcrRuntimeOnly) {
     & (Join-Path $PSScriptRoot 'prepare-snow-shot-ocr-runtime.ps1') -Architecture $Architecture -BuildDirectory $BuildDirectory -Parallelism $Parallelism -SkipBuild:$SkipBuild
     return
@@ -121,7 +127,7 @@ function Assert-SnowNativeStartup {
     }
 }
 
-if (-not $store -and -not $StageOnly) {
+if (-not $store -and -not $StageOnly -and -not $PortableOnly) {
     $nsisCommand = Get-Command makensis -ErrorAction SilentlyContinue
     if (-not $nsisCommand) {
         $nsisCandidates = @(
@@ -299,10 +305,10 @@ function Get-SnowShotExpectedFfmpegComponents {
     $expectedFfmpegComponents = [ordered]@{
         BSF = @("AAC_ADTSTOASC", "H264_MP4TOANNEXB", "HEVC_MP4TOANNEXB", "VP9_SUPERFRAME")
         DECODER = @("AAC", "APNG", "GIF", "H264", "HEVC", "PCM_F32LE", "PCM_S16LE", "PNG", "VP8", "WEBP", "WEBP_ANIM")
-        ENCODER = @("AAC", "APNG", "H264_MF", "H264_AMF", "H264_NVENC", "H264_QSV", "HEVC_MF", "HEVC_AMF", "HEVC_NVENC", "HEVC_QSV", "LIBWEBP_ANIM", "LIBX264", "LIBX265")
+        ENCODER = @("AAC", "H264_MF", "H264_AMF", "H264_NVENC", "H264_QSV", "HEVC_MF", "HEVC_AMF", "HEVC_NVENC", "HEVC_QSV", "LIBWEBP_ANIM", "LIBX264", "LIBX265")
         HWACCEL = @("H264_D3D11VA", "H264_D3D11VA2", "H264_DXVA2", "HEVC_D3D11VA", "HEVC_D3D11VA2", "HEVC_DXVA2")
         PARSER = @("AAC", "AC3", "GIF", "H264", "HEVC")
-        DEMUXER = @("APNG", "GIF", "MATROSKA", "MOV", "WEBP_ANIM")
+        DEMUXER = @("APNG", "GIF", "MOV", "WEBP_ANIM")
         MUXER = @("APNG", "GIF", "MOV", "MP4", "WEBP")
         PROTOCOL = @("FILE")
         # Buffer sources/sinks are intrinsic libavfilter API, absent from config_components.h.
@@ -480,7 +486,8 @@ foreach ($entry in $requiredCacheEntries) {
 }
 
 if (-not $SkipBuild) {
-    [string[]]$releaseTargets = if ($store) { @('snow_shot') } else { @('snow_shot', 'snow_shot_mini') }
+    [string[]]$releaseTargets = if ($store -or $PortableOnly) { @('snow_shot') }
+        else { @('snow_shot', 'snow_shot_mini') }
     & cmake --build $buildDirectory --config Release --target @releaseTargets --parallel $Parallelism
     if ($LASTEXITCODE -ne 0) {
         throw "Snow Shot release build failed."
@@ -513,7 +520,7 @@ if (-not $store) { $licenseManifests += $updaterCargoManifest }
     -VcpkgPrefix $staticVcpkgPrefix `
     -QtPrefix $qtPrefix `
     -CargoManifest $licenseManifests `
-    -CargoOptions @{ (Join-Path $repoRoot "snow_rust_ffi\Cargo.toml") = @('--features', 'selected-text,language-detection');
+    -CargoOptions @{ (Join-Path $repoRoot "snow_rust_ffi\Cargo.toml") = @('--features', 'full');
         # The runtime ships the raw-pixel worker without convenience dependencies.
         $ocrCargoManifest = @('--no-default-features', '--features',
         'crash-diagnostics,gpu') } `
@@ -724,6 +731,7 @@ $allowedSystemImports = @(
     "userenv.dll",
     "uxtheme.dll",
     "version.dll",
+    "wevtapi.dll",
     "windowscodecs.dll",
     "winhttp.dll",
     "winmm.dll",
@@ -1288,6 +1296,14 @@ $variantStages = [ordered]@{
     portable = Join-Path $artifactRoot "snow-shot-$packageVersion-portable-stage"
 }
 if ($store) { $variantStages = [ordered]@{ offline = Join-Path $artifactRoot "snow-shot-$packageVersion-store-stage" } }
+elseif ($PortableOnly) {
+    # The portable payload is audited against the offline OCR assets, so keep both
+    # stages and skip the online copy only the installers would consume.
+    $variantStages = [ordered]@{
+        offline = $variantStages.offline
+        portable = $variantStages.portable
+    }
+}
 $defaultOcrModel = @($ocrModels | Where-Object { $_.Type -eq $ocrDefaultModelType })[0]
 $defaultModelCache = Join-Path $artifactRoot "ocr-models-$($defaultOcrModel.Id)"
 foreach ($variant in $variantStages.Keys) {
@@ -1348,9 +1364,11 @@ if ($StageOnly) {
     return
 }
 
-$onlineAssetFiles = @(Get-ChildItem -LiteralPath (Join-Path $variantStages.online "bin\assets\ocr") -Recurse -File)
-if ($onlineAssetFiles.Count -ne 1 -or $onlineAssetFiles[0].Name -ne "asset-manifest.json") {
-    throw "The online installer stage must contain only the trusted OCR asset manifest."
+if (-not $PortableOnly) {
+    $onlineAssetFiles = @(Get-ChildItem -LiteralPath (Join-Path $variantStages.online "bin\assets\ocr") -Recurse -File)
+    if ($onlineAssetFiles.Count -ne 1 -or $onlineAssetFiles[0].Name -ne "asset-manifest.json") {
+        throw "The online installer stage must contain only the trusted OCR asset manifest."
+    }
 }
 $offlineAssetRoot = Join-Path $variantStages.offline "bin\assets\ocr"
 $expectedOfflineDirectories = @(
@@ -1402,9 +1420,11 @@ if (-not (Test-Path -LiteralPath $portableDataMarker -PathType Leaf) -or
 }
 
 $producedPackages = @()
-Assert-SnowNativeStartup -Stage $variantStages.online -Executable snow_shot -Updater snow-shot-updater -Version $packageVersion
+# Probe the portable stage when the installers are skipped so the startup check still runs.
+$nativeProbeStage = if ($PortableOnly) { $variantStages.portable } else { $variantStages.online }
+Assert-SnowNativeStartup -Stage $nativeProbeStage -Executable snow_shot -Updater snow-shot-updater -Version $packageVersion
 $nativeProbesPassed = $nativeTarget
-foreach ($variant in @('online', 'offline')) {
+foreach ($variant in @(if ($PortableOnly) { @() } else { @('online', 'offline') })) {
     $updateName = "snow-shot-$packageVersion-$ocrPlatform-$variant-update"
     $updatePath = Join-Path $buildDirectory "$updateName.zip"
     New-DeterministicZip -SourceDirectory $variantStages[$variant] -Destination $updatePath
@@ -1422,7 +1442,7 @@ foreach ($variant in @('online', 'offline')) {
 # NSIS still uses MAX_PATH for payload input, including long third-party license names.
 $nsisWorkDirectory = Join-Path $repoRoot "build\nsis-$Architecture"
 New-Item -ItemType Directory -Path $nsisWorkDirectory -Force | Out-Null
-foreach ($variant in @("online", "offline")) {
+foreach ($variant in @(if ($PortableOnly) { @() } else { @('online', 'offline') })) {
     $packageBaseName = "snow-shot-$packageVersion-$ocrPlatform-$variant"
     $variantConfig = Join-Path $buildDirectory "CPackConfig-$variant.cmake"
     $baseConfigPath = $cpackConfig.Replace('\', '/')
@@ -1556,10 +1576,12 @@ Write-Output "OCR runtime upload artifact: $runtimeArchivePath"
 Write-Output "OCR runtime checksum: $runtimeArchiveChecksum"
 Write-Output "OCR runtime manifest: $runtimeReleaseManifest"
 
-. (Join-Path $PSScriptRoot "package-snow-shot-mini.ps1")
+if (-not $PortableOnly) {
+    . (Join-Path $PSScriptRoot "package-snow-shot-mini.ps1")
+}
 
 # Store staging returns above; it must never invoke this release step recursively.
-if (-not $store -and -not $StageOnly -and $Architecture -eq 'x64') {
+if (-not $store -and -not $StageOnly -and -not $PortableOnly -and $Architecture -eq 'x64') {
     if ($packageVersion -ceq $packageVersionNumeric) {
         & (Join-Path $PSScriptRoot 'package-snow-shot-msix.ps1') -Architecture x64 `
             -OutputDirectory (Join-Path $repoRoot "artifacts/msix/$packageVersion") `

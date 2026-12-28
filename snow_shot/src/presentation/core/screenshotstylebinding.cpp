@@ -1,6 +1,6 @@
 #include "snow_shot/presentation/screenshotstylebinding.h"
 
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 #include "snow_shot/presentation/screenshottoolpalette.h"
 #include "snow_shot/presentation/screenshotcanvastoolstyles.h"
 #include "snow_shot/presentation/screenshotcanvastoolmapping.h"
@@ -111,11 +111,11 @@ ScreenshotStyleBinding::ScreenshotStyleBinding(ScreenshotToolPalette& palette,
         },
         clearPreview, [clearPreview] { static_cast<void>(clearPreview()); });
     connect(&canvas, &SnowCanvasWidget::textStylePreviewFinishedForExport, &palette,
-            &ScreenshotToolPalette::cancelNumericSliderEdits);
+            &ScreenshotToolPalette::cancelStylePreviews);
     connect(&canvas, &SnowCanvasWidget::styleToolbarStateChanged, this,
             [this, source = QPointer<ScreenshotToolPalette>(&palette)] {
                 if (m_previewInProgress && source)
-                    source->cancelNumericSliderEdits();
+                    source->cancelStylePreviews();
             });
     // Restore after tool handlers have synchronized the canvas and materialized its editors.
     connect(&palette, &ScreenshotToolPalette::watermarkActivated, this,
@@ -174,7 +174,7 @@ bool stepScreenshotStyle(ScreenshotToolPalette& palette, SnowCanvasWidget& canva
         return canvas.adjustAngleValue(direction * (fine ? 0.1 : 1.0) * std::numbers::pi / 180.0);
     }
     if (canvas.canvasTool() == SnowCanvasTool::Bracket &&
-        canvas.canvasBracketStyle().symbolType != SnowCanvasSymbolType::Bracket)
+        canvas.canvasStyleToolbarState().bracketStyle.symbolType != SnowCanvasSymbolType::Bracket)
         return canvas.stepSymbolWidth(direction);
     const auto activeTool = activeToolForCanvasTool(canvas.canvasTool());
     if (activeTool && strokeWidthWheelTarget(*activeTool))

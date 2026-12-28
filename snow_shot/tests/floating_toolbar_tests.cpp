@@ -13,6 +13,8 @@
 #include "snow_shot/storage/configurationstore.h"
 #include "snow_shot/storage/configurationschema.h"
 #include "snow_shot/storage/floatingtoolbarsettings.h"
+#include "snow_shot/shortcuts/shortcutdisplayservice.h"
+#include "widgets/tooltip.h"
 #include "widgets/button.h"
 #include "widgets/context_menu.h"
 #include "widgets/popover.h"
@@ -45,6 +47,7 @@
 #include <QDir>
 #include <QFile>
 #include <QUrl>
+#include <QWindow>
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
@@ -224,16 +227,17 @@ void verifySettings() {
     require(catalog.validationErrors().isEmpty(), "settings catalog validates");
     const auto* desktopTools = catalog.page(QStringLiteral("desktop-tools"));
     require(desktopTools != nullptr, "desktop tools settings page exists");
-    require(desktopTools->sections.size() == 3 &&
+    require(desktopTools->sections.size() == 4 &&
                 desktopTools->sections.at(0).id == QStringLiteral("tray") &&
-                desktopTools->sections.at(1).id == QStringLiteral("floating-toolbar") &&
-                desktopTools->sections.at(1).items.size() == 4 &&
-                desktopTools->sections.at(1).items.at(0).id ==
+                desktopTools->sections.at(1).id == QStringLiteral("image-editing-action-toolbar") &&
+                desktopTools->sections.at(2).id == QStringLiteral("floating-toolbar") &&
+                desktopTools->sections.at(2).items.size() == 4 &&
+                desktopTools->sections.at(2).items.at(0).id ==
                     QStringLiteral("floating-toolbar.enabled") &&
-                desktopTools->sections.at(1).items.at(1).id ==
+                desktopTools->sections.at(2).items.at(1).id ==
                     QStringLiteral("floating-toolbar.drop-behavior") &&
-                desktopTools->sections.at(2).id == QStringLiteral("wheel-menu"),
-            "the floating toolbar section stays between Tray and Wheel Menu");
+                desktopTools->sections.at(3).id == QStringLiteral("wheel-menu"),
+            "Image editing follows Tray and the floating toolbar precedes Wheel Menu");
 }
 void verifyHoverMovementWithoutEnter() {
     const storage::FloatingToolbarSettings stored;
@@ -270,6 +274,8 @@ void verifyHoverMovementWithoutEnter() {
         timer(controller, "floatingToolbarRevealTimer");
         auto* toolbar = window("floatingToolbarWindow");
         require(toolbar && toolbar->isVisible(), "the hover deadline must reveal the toolbar");
+        require(qAbs(toolbar->windowOpacity() - 1.0) < 0.005,
+                "the first reveal must create a fully opaque toolbar");
         stored.setEnabled(false);
         pump();
     }
@@ -334,8 +340,12 @@ void verifyOpacity() {
     timer(controller, "floatingToolbarRevealTimer");
     require(toolbar->isVisible(), "hover reveals the expanded toolbar");
     expectOpacity(toolbar, 1.0, "icon hover keeps the newly revealed toolbar opaque");
-    enter(toolbar);
+    auto* retreat = controller.findChild<QTimer*>(QStringLiteral("floatingToolbarRetreatTimer"));
     leave(icon);
+    require(retreat && retreat->isActive(), "leaving the icon schedules collapse");
+    expectOpacity(toolbar, 1.0, "crossing from the icon to the toolbar must not dim it");
+    enter(toolbar);
+    require(!retreat->isActive(), "entering the expanded toolbar cancels collapse");
     expectOpacity(icon, 1.0, "toolbar hover keeps the icon opaque after leaving the icon");
     expectOpacity(toolbar, 1.0, "expanded toolbar remains opaque on hover");
     stored.setOpacity(25);
@@ -346,20 +356,29 @@ void verifyOpacity() {
     leave(toolbar);
     expectOpacity(toolbar, 1.0, "returning to the icon keeps the expanded toolbar opaque");
     leave(icon);
-    expectOpacity(icon, 0.25, "leaving both surfaces restores idle icon opacity");
-    expectOpacity(toolbar, 0.25, "leaving both surfaces restores idle toolbar opacity");
+    require(retreat->isActive() && toolbar->isVisible(), "collapse waits for the retreat timer");
+    expectOpacity(icon, 1.0, "the icon stays opaque until collapse");
+    expectOpacity(toolbar, 1.0, "the expanded toolbar stays opaque until collapse");
+    const auto opacityCheck = QObject::connect(
+        toolbar->windowHandle(), &QWindow::opacityChanged, toolbar, [toolbar](qreal opacity) {
+            require(!toolbar->isVisible() || opacity == 1.0,
+                    "collapse must hide the toolbar before lowering its opacity");
+        });
+    timer(controller, "floatingToolbarRetreatTimer");
+    QObject::disconnect(opacityCheck);
+    require(!toolbar->isVisible(), "the retreat deadline hides the expanded toolbar");
+    expectOpacity(icon, 0.25, "collapse restores the configured idle icon opacity");
 
     QPointer<adqt::widgets::AdContextMenu> menu = context(icon);
     require(menu && menu->isVisible(), "toolbar context menu opens for opacity test");
     leave(icon);
-    leave(toolbar);
     expectOpacity(icon, 1.0, "context menu interaction keeps the icon opaque");
-    expectOpacity(toolbar, 1.0, "context menu interaction keeps the expanded toolbar opaque");
     menu->dismissPopup();
     pump();
     expectOpacity(icon, 0.25, "closing the context menu restores idle icon opacity");
-    expectOpacity(toolbar, 0.25, "closing the context menu restores idle toolbar opacity");
 
+    enter(icon);
+    timer(controller, "floatingToolbarRevealTimer");
     const auto popovers = toolbar->findChildren<adqt::widgets::AdPopover*>();
     require(!popovers.isEmpty(), "toolbar has a grouped tool popover for opacity test");
     auto* popover = popovers.front();
@@ -372,8 +391,8 @@ void verifyOpacity() {
     expectOpacity(toolbar, 1.0, "tool group popover interaction keeps the toolbar opaque");
     popover->hide();
     pump();
-    expectOpacity(icon, 0.25, "closing the tool group popover restores idle icon opacity");
-    expectOpacity(toolbar, 0.25, "closing the tool group popover restores idle toolbar opacity");
+    expectOpacity(icon, 1.0, "closing the popover keeps the icon opaque until collapse");
+    expectOpacity(toolbar, 1.0, "closing the popover keeps the toolbar opaque until collapse");
     enter(toolbar);
     const auto waitForHide = controller.beginCaptureActivity(QStringLiteral("opacity-test"));
 #ifdef Q_OS_WIN
@@ -387,6 +406,13 @@ void verifyOpacity() {
     pump();
     leave(icon);
     expectOpacity(icon, 0.25, "restored idle icon has no stale toolbar hover state");
+
+    enter(icon);
+    timer(controller, "floatingToolbarRevealTimer");
+    stored.setToolbarMode(true);
+    pump();
+    leave(toolbar);
+    expectOpacity(toolbar, 0.25, "toolbar mode does not inherit the icon's expanded state");
     stored.setEnabled(false);
     pump();
 }
@@ -748,6 +774,7 @@ void verifyCustomizedActions() {
                 "a group with every available action fits the screen");
         auto* item = content->findChild<adqt::widgets::AdButton*>(id);
         require(item && item->iconRef().isValid() && !item->toolTip().isEmpty() &&
+                    adqt::widgets::AdTooltip::widgetContent(item).shortcut.isEmpty() &&
                     item->accessibleName() == item->toolTip(),
                 "every configured tool has a labeled accessible icon in its group");
         item->click();
@@ -756,6 +783,25 @@ void verifyCustomizedActions() {
         for (auto* button : toolbar->findChildren<adqt::widgets::AdButton*>())
             repeats |= button->property("floatingToolbarAction").toString() == id;
         require(repeats, "each selected tool becomes the repeated main action");
+        if (id == u"screenshot") {
+            auto* trigger = popovers.front()->sourceWidget();
+            const storage::ShortcutSettings keys;
+            const auto original = keys.screenshot();
+            const auto shortcut = [trigger] {
+                return adqt::widgets::AdTooltip::widgetContent(trigger).shortcut;
+            };
+            require(trigger &&
+                        shortcut() == snow_shot::shortcuts::formatShortcutListDisplayText(original),
+                    "the floating action shows its configured global binding");
+            require(keys.setScreenshot({QStringLiteral("Ctrl+Alt+F10")}) && !shortcut().isEmpty() &&
+                        shortcut() ==
+                            snow_shot::shortcuts::formatShortcutListDisplayText(keys.screenshot()),
+                    "a visible floating toolbar follows rebinding");
+            require(keys.setScreenshot({}) && shortcut().isEmpty() &&
+                        trigger->toolTip() == trigger->accessibleName(),
+                    "removing the global shortcut restores the ordinary tooltip");
+            require(keys.setScreenshot(original), "restore the screenshot shortcut");
+        }
     }
     const auto snapshot = storage::ApplicationStorage::instance().configuration().snapshot();
     QTemporaryDir persisted;
@@ -809,7 +855,8 @@ void verifyOptionalActions() {
                 if (candidate->property("floatingToolbarAction").toString() == id)
                     button = candidate;
             require(
-                button && button->iconRef().isValid() && button->toolTip() == label &&
+                button && button->iconRef().isValid() &&
+                    adqt::widgets::AdTooltip::widgetContent(button).text == label &&
                     button->accessibleName() == label,
                 "optional buttons have translated tooltips, accessible names and feature icons");
             requested.clear();
@@ -1412,10 +1459,14 @@ void verifyIconActivation() {
         FloatingTranslator translator;
         QApplication::installTranslator(&translator);
         pump();
+        const auto content = adqt::widgets::AdTooltip::widgetContent(icon);
+        const QString shortcut = toolbarMode ? snow_shot::shortcuts::formatShortcutListDisplayText(
+                                                   storage::ShortcutSettings().screenshot())
+                                             : QString();
         require(icon->accessibleName() == (opensToolbar
                                                ? QStringLiteral("Translated show toolbar")
                                                : QStringLiteral("Translated screenshot")) &&
-                    icon->toolTip() == icon->accessibleName(),
+                    content.text == icon->accessibleName() && content.shortcut == shortcut,
                 "snowflake action name and tooltip retranslate in either mode");
         QApplication::removeTranslator(&translator);
         pump();

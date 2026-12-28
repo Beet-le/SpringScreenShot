@@ -288,8 +288,6 @@ void liveAndPersistedTranslationImports() {
     config.screen = QGuiApplication::primaryScreen();
     require(config.screen, "translation import fixture needs an offscreen screen");
     config.canvasSourceRect = QRectF(0, 0, 100, 60);
-    config.contentCanvasRect = config.canvasSourceRect;
-    config.surfaceCanvasRect = config.canvasSourceRect;
     config.imageSource = ScreenshotImageSource::fromImage(image, config.canvasSourceRect);
     config.initialWindowSize = image.size();
     config.nativeGeometry = QRect(QPoint(40, 40), image.size());
@@ -496,7 +494,7 @@ void quickServicePickerDiscoversModelsWithoutATranslationJob(bool imageMode) {
         if (imageMode) {
             auto* presentation = ScreenshotRecognitionWindowTestAccess::ocrPresentation(*view);
             require(presentation && presentation->lines[0].text == QStringLiteral("Server") &&
-                        presentation->lines[0].translationStreaming,
+                        presentation->lines[0].translationStreaming(),
                     "the shared OCR layer displays incremental translated text");
         }
         if (imageMode && rejectFirst) {

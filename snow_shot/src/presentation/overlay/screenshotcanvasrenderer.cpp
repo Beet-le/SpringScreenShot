@@ -1,4 +1,4 @@
-#include "snow_draw_engine_qt/snow_canvas_image.h"
+#include "snow_draw_qt/snow_canvas_image.h"
 #include "snow_shot/presentation/screenshotcanvasrenderer.h"
 #include "snow_shot/presentation/screenshotimagerendering.h"
 #include "../pinned/livewindowframerenderer_p.h"
@@ -8,9 +8,10 @@
 #include "snow_shot/presentation/screenshotocrtextlayer.h"
 #include "snow_shot/presentation/screenshotocrtextlayout.h"
 #include "snow_shot/presentation/screenshotselectionbackground.h"
+#include "snow_shot/presentation/screenshotselectiongeometry.h"
 #include "snow_shot/presentation/screenshotselectionshadowrenderer.h"
 
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 #include "theme/theme_manager.h"
 #include "widgets/checkerboard.h"
 
@@ -58,6 +59,14 @@
 #include <memory>
 #include <utility>
 #include <vector>
+
+namespace {
+bool fitsOcrRasterCoordinates(const QRectF& bounds) {
+    constexpr qreal limit = std::numeric_limits<int>::max() / 4.0;
+    return std::abs(bounds.left()) <= limit && std::abs(bounds.top()) <= limit &&
+           std::abs(bounds.right()) <= limit && std::abs(bounds.bottom()) <= limit;
+}
+} // namespace
 
 // Keep glyph rasters local to the recognition surface. Qt's graphics-item device cache shares
 // QPixmapCache with the rest of the application and evicts dense pages while they are being drawn.
@@ -498,13 +507,7 @@ class ScreenshotOcrSelectionPreviewItem final : public QGraphicsItem {
                 ++m_cache.previewHits;
             } else {
                 const QRectF physical = device.mapRect(quad.rasterBounds);
-                constexpr qreal coordinateLimit = std::numeric_limits<int>::max() / 4.0;
-                if (!std::isfinite(physical.left()) || !std::isfinite(physical.top()) ||
-                    !std::isfinite(physical.right()) || !std::isfinite(physical.bottom()) ||
-                    std::abs(physical.left()) > coordinateLimit ||
-                    std::abs(physical.top()) > coordinateLimit ||
-                    std::abs(physical.right()) > coordinateLimit ||
-                    std::abs(physical.bottom()) > coordinateLimit) {
+                if (!fitsOcrRasterCoordinates(physical)) {
                     m_uncached.push_back(index);
                     continue;
                 }
@@ -919,12 +922,7 @@ class ScreenshotOcrGraphicsTextItem final : public QGraphicsItem {
     ScreenshotOcrGraphicsTextItem(ScreenshotOcrGlyphRasterCache& cache, const QWidget& appearance)
         : m_cache(cache), m_appearance(appearance) {}
     ~ScreenshotOcrGraphicsTextItem() override {
-        for (auto& entry : m_rasters) {
-            m_cache.discard(entry);
-        }
-        for (auto& entry : m_backgroundRasters) {
-            m_cache.discard(entry);
-        }
+        discardRasters();
     }
     ScreenshotOcrTextLayout layout;
     bool selectionOnly = false;
@@ -939,6 +937,12 @@ class ScreenshotOcrGraphicsTextItem final : public QGraphicsItem {
             update();
         }
     }
+    void updateColors(const ScreenshotOcrLine& line, const QColor& defaultTextColor) {
+        if (layout.updateColors(line, defaultTextColor)) {
+            discardRasters();
+            update();
+        }
+    }
     [[nodiscard]] int cursorPositionAt(const QPointF& position) const {
         return layout.cursorPositionAt(position);
     }
@@ -948,12 +952,7 @@ class ScreenshotOcrGraphicsTextItem final : public QGraphicsItem {
     bool configure(const ScreenshotOcrLine& line, const QTransform& canvasToView,
                    const QColor& color, const ScreenshotOcrTextRange& selection,
                    QTransform* transform) {
-        for (auto& entry : m_rasters) {
-            m_cache.discard(entry);
-        }
-        for (auto& entry : m_backgroundRasters) {
-            m_cache.discard(entry);
-        }
+        discardRasters();
         prepareGeometryChange();
         const bool valid = configureScreenshotOcrTextLayout(
             layout, line, canvasToView, QApplication::font(), color, selection, transform);
@@ -984,6 +983,15 @@ class ScreenshotOcrGraphicsTextItem final : public QGraphicsItem {
     }
 
   private:
+    void discardRasters() {
+        for (auto& entry : m_rasters) {
+            m_cache.discard(entry);
+        }
+        for (auto& entry : m_backgroundRasters) {
+            m_cache.discard(entry);
+        }
+    }
+
     bool paintRaster(QPainter* painter, const QColor& highlight, const QColor& selectedText) {
         if (!m_cache.enabled || (!selectionOnly && !layout.glyphRasterCacheable()) ||
             painter->paintEngine()->type() != QPaintEngine::Raster || painter->opacity() != 1.0 ||
@@ -1000,13 +1008,7 @@ class ScreenshotOcrGraphicsTextItem final : public QGraphicsItem {
         }
         const QRectF bounds =
             device.mapRect(selectionOnly ? layout.boundingRect() : layout.glyphRasterBounds());
-        constexpr qreal coordinateLimit = std::numeric_limits<int>::max() / 4.0;
-        if (!device.isInvertible() || !std::isfinite(bounds.left()) ||
-            !std::isfinite(bounds.top()) || !std::isfinite(bounds.right()) ||
-            !std::isfinite(bounds.bottom()) || std::abs(bounds.left()) > coordinateLimit ||
-            std::abs(bounds.top()) > coordinateLimit ||
-            std::abs(bounds.right()) > coordinateLimit ||
-            std::abs(bounds.bottom()) > coordinateLimit) {
+        if (!device.isInvertible() || !fitsOcrRasterCoordinates(bounds)) {
             return false;
         }
         // QFixed truncates towards zero. Keep negative device baselines on the original
@@ -1189,35 +1191,6 @@ std::size_t regionPixelCount(const QRegion& region) {
 }
 #endif
 
-QPainterPath selectionShapePath(const QRectF& selection, int cornerRadius,
-                                const QTransform& canvasToViewTransform, qreal inset = 0.0) {
-    QRectF viewRect = canvasToViewTransform.mapRect(selection.normalized());
-    viewRect.adjust(inset, inset, -inset, -inset);
-
-    QPainterPath path;
-    if (!viewRect.isValid() || viewRect.isEmpty()) {
-        return path;
-    }
-
-    const qreal canvasRadius = std::min<qreal>(
-        std::max(0, cornerRadius), std::min(selection.width(), selection.height()) / 2.0);
-    if (canvasRadius <= 0.0) {
-        path.addRect(viewRect);
-        return path;
-    }
-
-    const qreal horizontalScale =
-        std::hypot(canvasToViewTransform.m11(), canvasToViewTransform.m12());
-    const qreal verticalScale =
-        std::hypot(canvasToViewTransform.m21(), canvasToViewTransform.m22());
-    const qreal horizontalRadius =
-        std::clamp(canvasRadius * horizontalScale - inset, 0.0, viewRect.width() / 2.0);
-    const qreal verticalRadius =
-        std::clamp(canvasRadius * verticalScale - inset, 0.0, viewRect.height() / 2.0);
-    path.addRoundedRect(viewRect, horizontalRadius, verticalRadius, Qt::AbsoluteSize);
-    return path;
-}
-
 bool rectFCovers(const QRectF& outer, const QRect& inner) {
     if (!inner.isValid() || inner.isEmpty() || !outer.isValid() || outer.isEmpty()) {
         return false;
@@ -1227,21 +1200,46 @@ bool rectFCovers(const QRectF& outer, const QRect& inner) {
            outer.right() >= innerBounds.right() && outer.bottom() >= innerBounds.bottom();
 }
 
+void fillRectangularFrame(QPainter& painter, const QRectF& outer, const QRectF& inner,
+                          const QColor& color) {
+    if (inner.isEmpty()) {
+        painter.fillRect(outer, color);
+        return;
+    }
+    if (painter.deviceTransform().type() > QTransform::TxScale) {
+        // Rasterize rotated or sheared joins once, even for translucent colors.
+        QPainterPath frame;
+        frame.addRect(outer);
+        frame.addRect(inner);
+        painter.fillPath(frame, color);
+        return;
+    }
+    const std::array strips{
+        QRectF(outer.left(), outer.top(), outer.width(), inner.top() - outer.top()),
+        QRectF(outer.left(), inner.bottom(), outer.width(), outer.bottom() - inner.bottom()),
+        QRectF(outer.left(), inner.top(), inner.left() - outer.left(), inner.height()),
+        QRectF(inner.right(), inner.top(), outer.right() - inner.right(), inner.height())};
+    for (const QRectF& strip : strips) {
+        if (!strip.isEmpty())
+            painter.fillRect(strip, color);
+    }
+}
+
+bool pixelAligned(const QRectF& pixels) {
+    const std::array edges{pixels.left(), pixels.top(), pixels.right(), pixels.bottom()};
+    return std::all_of(edges.begin(), edges.end(), [](qreal edge) {
+        return std::isfinite(edge) && std::abs(edge) < std::numeric_limits<int>::max() &&
+               std::abs(edge - std::round(edge)) <= 1e-8;
+    });
+}
+
 bool paintPixelAlignedRectangularMask(QPainter& painter, const QRectF& viewport,
                                       const QRectF& selection, const QColor& color) {
     const QTransform device = painter.deviceTransform();
     if (device.type() > QTransform::TxScale || device.m11() <= 0 || device.m22() <= 0 ||
         !viewport.contains(selection))
         return false;
-    const auto pixelAligned = [&](const QRectF& rect) {
-        const QRectF pixels = device.mapRect(rect);
-        const std::array edges{pixels.left(), pixels.top(), pixels.right(), pixels.bottom()};
-        return std::all_of(edges.begin(), edges.end(), [](qreal edge) {
-            return std::isfinite(edge) && std::abs(edge) < std::numeric_limits<int>::max() &&
-                   std::abs(edge - std::round(edge)) <= 1e-8;
-        });
-    };
-    if (!pixelAligned(viewport) || !pixelAligned(selection))
+    if (!pixelAligned(device.mapRect(viewport)) || !pixelAligned(device.mapRect(selection)))
         return false;
 
     // Adjacent antialiased strips would blend twice at fractional joins. Only
@@ -1249,18 +1247,7 @@ bool paintPixelAlignedRectangularMask(QPainter& painter, const QRectF& viewport,
     // odd-even rasterizer below, retaining its exact edge samples.
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing, false);
-    const std::array strips{
-        QRectF(viewport.left(), viewport.top(), viewport.width(), selection.top() - viewport.top()),
-        QRectF(viewport.left(), selection.bottom(), viewport.width(),
-               viewport.bottom() - selection.bottom()),
-        QRectF(viewport.left(), selection.top(), selection.left() - viewport.left(),
-               selection.height()),
-        QRectF(selection.right(), selection.top(), viewport.right() - selection.right(),
-               selection.height())};
-    for (const QRectF& strip : strips) {
-        if (!strip.isEmpty())
-            painter.fillRect(strip, color);
-    }
+    fillRectangularFrame(painter, viewport, selection, color);
     painter.restore();
     return true;
 }
@@ -1277,16 +1264,9 @@ bool hasSelectionBounds(const ScreenshotSelectionVisualState& state) {
     return state.present && state.bounds.isValid() && !state.bounds.isEmpty();
 }
 
-bool selectionEffectsPreviewVisible(const ScreenshotSelectionVisualState& state) {
-    return hasSelectionBounds(state) && (state.toolbarHovered || state.effectPreviewVisible) &&
-           (state.region || state.cornerRadius > 0 || state.effectWidth > 0);
-}
-
 QRectF selectionPreviewBounds(const ScreenshotSelectionVisualState& state,
                               const QTransform& canvasToViewTransform) {
-    const qreal padding = std::max(0, state.effectWidth);
-    return canvasToViewTransform.mapRect(
-        state.bounds.adjusted(-padding, -padding, padding, padding));
+    return canvasToViewTransform.mapRect(state.previewBounds());
 }
 
 QRectF mappedSelectionBounds(const ScreenshotSelectionVisualState& state,
@@ -1370,11 +1350,11 @@ QRegion selectionStateDecorationRegion(const ScreenshotSelectionVisualState& sta
     if (!selectionBounds.isValid() || selectionBounds.isEmpty()) {
         return {};
     }
-    const qreal scale = viewScale(canvasToViewTransform);
-    const qreal shadow =
-        selectionEffectsPreviewVisible(state) ? std::max(0, state.effectWidth) * scale : 0.0;
-    const qreal padding = shadow + kSelectionBorderUpdatePadding;
-    QRegion decoration(selectionBounds.adjusted(-padding, -padding, padding, padding)
+    const QRectF decorated = state.showsEffectsPreview()
+                                 ? selectionPreviewBounds(state, canvasToViewTransform)
+                                 : selectionBounds;
+    constexpr qreal padding = kSelectionBorderUpdatePadding;
+    QRegion decoration(decorated.adjusted(-padding, -padding, padding, padding)
                            .toAlignedRect()
                            .intersected(viewportRect));
     const QRect stableInterior =
@@ -1478,10 +1458,9 @@ QPoint monitorCenterGuideLinePosition(const QRect& viewportRect) {
 
 std::optional<QPoint> selectionCenterGuideLinePosition(const ScreenshotSelectionVisualState& state,
                                                        const QTransform& canvasToViewTransform) {
-    if (!state.present || state.bounds.isEmpty()) {
-        return std::nullopt;
-    }
-    return guideLinePixelPosition(canvasToViewTransform.map(state.bounds.center()));
+    if (const auto center = state.guideCenter())
+        return guideLinePixelPosition(canvasToViewTransform.map(*center));
+    return std::nullopt;
 }
 
 QRegion planCrosshairDamage(const QRect& viewportRect, const std::optional<QPoint>& previous,
@@ -1563,7 +1542,7 @@ QRegion shapedPreviewBackgroundPixels(const ScreenshotSelectionVisualState& stat
                                       const QRegion& selectedPixels,
                                       const QTransform& canvasToViewTransform,
                                       const QRect& viewportRect) {
-    if (!state.region || !selectionEffectsPreviewVisible(state))
+    if (!state.region || !state.showsEffectsPreview())
         return {};
     const QRect preview = selectionPreviewBounds(state, canvasToViewTransform)
                               .toAlignedRect()
@@ -1572,10 +1551,10 @@ QRegion shapedPreviewBackgroundPixels(const ScreenshotSelectionVisualState& stat
 }
 
 QRegion regionEdgeDamage(const QRegion& region, int padding, const QRect& viewportRect,
-                         int cornerRadius = 0) {
+                         int cornerRadius = 0, QMargins effect = {}) {
     QRegion edges;
     for (const QRect& rectangle : region) {
-        QRegion band(rectangle.adjusted(-padding, -padding, padding, padding));
+        QRegion band(rectangle.adjusted(-padding, -padding, padding, padding).marginsAdded(effect));
         const QRect interior = rectangle.adjusted(padding, padding, -padding, -padding);
         if (!interior.isEmpty()) {
             band -= QRegion(interior);
@@ -1589,12 +1568,23 @@ QRegion regionEdgeDamage(const QRegion& region, int padding, const QRect& viewpo
                 // selected region, so cover both sides of each vertex.
                 const int x = corner.x() + (corner.x() == rectangle.right() ? 1 : 0) - extent;
                 const int y = corner.y() + (corner.y() == rectangle.bottom() ? 1 : 0) - extent;
-                band += QRect(x, y, side, side);
+                band += QRect(x, y, side, side).marginsAdded(effect);
             }
         }
         edges += band;
     }
     return edges.intersected(viewportRect);
+}
+
+bool exposesEffectMargin(const QRegion& exposed, const QRectF& outer, const QRectF& content) {
+    // Include partially covered edges at fractional display scales.
+    const auto inner = interiorPixelRect(content.adjusted(2, 2, -2, -2));
+    for (const auto& rect : exposed) {
+        const QRect visible = rect.intersected(outer.toAlignedRect());
+        if (!visible.isEmpty() && (inner.isEmpty() || !inner.contains(visible)))
+            return true;
+    }
+    return false;
 }
 
 QRegion marqueeEdgeDamage(const QRectF& marquee, const QTransform& canvasToViewTransform,
@@ -1686,6 +1676,13 @@ QRegion planScreenshotSelectionDamage(const ScreenshotSelectionVisualState& prev
     if (previous == next || viewportRect.isEmpty()) {
         return {};
     }
+    if (previous.effectOffset != next.effectOffset && !previous.showsEffectsPreview() &&
+        !next.showsEffectsPreview()) {
+        auto unchanged = previous;
+        unchanged.effectOffset = next.effectOffset;
+        if (unchanged == next)
+            return {};
+    }
     if (!previous.snapGuides.isEmpty() || !next.snapGuides.isEmpty()) {
         auto before = previous;
         auto after = next;
@@ -1703,7 +1700,7 @@ QRegion planScreenshotSelectionDamage(const ScreenshotSelectionVisualState& prev
         previous.backgroundBlurPercent != next.backgroundBlurPercent) {
         QRegion damage;
         for (const auto* state : {&previous, &next}) {
-            if (state->backgroundOpacityPercent <= 0 || !selectionEffectsPreviewVisible(*state))
+            if (state->backgroundOpacityPercent <= 0 || !state->showsEffectsPreview())
                 continue;
             QRegion background(selectionPreviewBounds(*state, canvasToViewTransform)
                                    .toAlignedRect()
@@ -1792,23 +1789,37 @@ QRegion planScreenshotSelectionDamage(const ScreenshotSelectionVisualState& prev
                                    next.region->rectCount() <= 512 &&
                                    canvasToViewTransform.type() <= QTransform::TxScale;
         if (rasterRegions) {
-            const QRegion previousPixels =
-                mappedRegionPixels(*previous.region, canvasToViewTransform, viewportRect);
-            const QRegion nextPixels =
-                mappedRegionPixels(*next.region, canvasToViewTransform, viewportRect);
             const qreal scale = std::max(std::abs(canvasToViewTransform.m11()),
                                          std::abs(canvasToViewTransform.m22()));
             // Rounded contours differ from their integer region only in a band
             // around its edges. Include that band without repainting the gaps.
-            const int padding =
-                qCeil(scale *
-                      std::max(selectionEffectsPreviewVisible(previous) ? previous.effectWidth : 0,
-                               selectionEffectsPreviewVisible(next) ? next.effectWidth : 0)) +
-                3;
+            const auto margins = [&](const ScreenshotSelectionVisualState& state) -> QMargins {
+                if (!state.showsEffectsPreview())
+                    return {};
+                const auto insets =
+                    screenshotSelectionEffectInsets(state.effectWidth, state.effectOffset);
+                QMargins result(qCeil(insets.left() * scale), qCeil(insets.top() * scale),
+                                qCeil(insets.right() * scale), qCeil(insets.bottom() * scale));
+                if (canvasToViewTransform.m11() < 0)
+                    result = {result.right(), result.top(), result.left(), result.bottom()};
+                if (canvasToViewTransform.m22() < 0)
+                    result = {result.left(), result.bottom(), result.right(), result.top()};
+                return result;
+            };
+            const auto oldMargins = margins(previous);
+            const auto newMargins = margins(next);
+            // A contour outside this display can cast a visible effect into it.
+            const auto reach = oldMargins | newMargins;
+            const QRect sample = viewportRect.adjusted(-reach.right() - 3, -reach.bottom() - 3,
+                                                       reach.left() + 3, reach.top() + 3);
+            const QRegion previousPixels =
+                mappedRegionPixels(*previous.region, canvasToViewTransform, sample);
+            const QRegion nextPixels =
+                mappedRegionPixels(*next.region, canvasToViewTransform, sample);
             const int radius = qCeil(scale * std::max(previous.cornerRadius, next.cornerRadius));
             QRegion dirtyRegion = previousPixels.xored(nextPixels);
-            dirtyRegion += regionEdgeDamage(previousPixels, padding, viewportRect, radius);
-            dirtyRegion += regionEdgeDamage(nextPixels, padding, viewportRect, radius);
+            dirtyRegion += regionEdgeDamage(previousPixels, 3, viewportRect, radius, oldMargins);
+            dirtyRegion += regionEdgeDamage(nextPixels, 3, viewportRect, radius, newMargins);
             // Both preview triggers replace the mask in holes, gaps and shadow
             // padding. Those pixels can be far from every selected contour.
             dirtyRegion += shapedPreviewBackgroundPixels(previous, previousPixels,
@@ -1818,7 +1829,7 @@ QRegion planScreenshotSelectionDamage(const ScreenshotSelectionVisualState& prev
             // Integer coverage can overlap while the fractional preview clip
             // changes edge coverage, especially when shadow padding expands.
             for (const auto* state : {&previous, &next}) {
-                if (selectionEffectsPreviewVisible(*state))
+                if (state->showsEffectsPreview())
                     dirtyRegion += regionEdgeDamage(
                         QRegion(
                             selectionPreviewBounds(*state, canvasToViewTransform).toAlignedRect()),
@@ -1867,7 +1878,7 @@ QRegion planScreenshotSelectionDamage(const ScreenshotSelectionVisualState& prev
                                     .united(QRectF(next.confirmedRegion.boundingRect()));
         QRectF affectedView = canvasToViewTransform.mapRect(affected);
         for (const auto* state : {&previous, &next}) {
-            if (selectionEffectsPreviewVisible(*state))
+            if (state->showsEffectsPreview())
                 affectedView =
                     affectedView.united(selectionPreviewBounds(*state, canvasToViewTransform));
         }
@@ -1896,7 +1907,7 @@ QRegion planScreenshotSelectionDamage(const ScreenshotSelectionVisualState& prev
         (previous.toolbarHovered || next.toolbarHovered || previous.effectPreviewVisible ||
          next.effectPreviewVisible) &&
         (previous.borderType != next.borderType || previous.effectWidth != next.effectWidth ||
-         previous.effectColor != next.effectColor);
+         previous.effectColor != next.effectColor || previous.effectOffset != next.effectOffset);
     if (previous.bounds != next.bounds || previous.cornerRadius != next.cornerRadius ||
         previous.toolbarHovered != next.toolbarHovered ||
         previous.effectPreviewVisible != next.effectPreviewVisible || hoveredShadowChanged) {
@@ -1960,9 +1971,8 @@ bool pinnedResultUsesLinearFiltering(const SnowCanvasRenderContext& context,
     if (context.devicePixelRatio <= 0.0) {
         return false;
     }
-    const auto targetPixels = targetRect.size() * context.devicePixelRatio;
-    return targetPixels.toSize() != sourceSize &&
-           !snowCanvasUsesNearestNeighborForUpscaling(upscalingMode, sourceSize, targetPixels);
+    return pinnedImageUsesLinearFiltering(sourceSize, targetRect.size() * context.devicePixelRatio,
+                                          upscalingMode);
 }
 } // namespace
 
@@ -2012,23 +2022,29 @@ void ScreenshotOcrTextLayer::changeEvent(QEvent* event) {
     }
 }
 
+void ScreenshotOcrTextLayer::setTextColorChangedCallback(TextColorChanged callback) {
+    m_textColorChanged = std::move(callback);
+}
+
 void ScreenshotOcrTextLayer::refreshTextAppearance() {
     const QColor color = adqt::theme::ThemeManager::instance().resolveTheme(this).colorText;
     const QFont font = QApplication::font();
     if (color == m_textColor && font == m_layoutFont) {
         return;
     }
-    m_textColor = color;
+    const QColor previous = std::exchange(m_textColor, color);
     m_layoutFont = font;
-    if (!m_synchronized || m_presentation == nullptr) {
-        return;
+    if (m_synchronized && m_presentation) {
+        for (TextItem& item : m_textItems)
+            synchronizeTextItem(item, m_canvasToViewTransform);
+        m_textHighlightGeometryDirty = true;
+        updateTextHighlighting();
+        viewport()->update();
     }
-    for (TextItem& item : m_textItems) {
-        synchronizeTextItem(item, m_canvasToViewTransform);
+    if (m_presentation && previous != color) {
+        if (const auto changed = m_textColorChanged)
+            changed(previous, color);
     }
-    m_textHighlightGeometryDirty = true;
-    updateTextHighlighting();
-    viewport()->update();
 }
 
 #if defined(SNOW_SHOT_BENCH_INTERNALS)
@@ -2298,11 +2314,17 @@ void ScreenshotOcrTextLayer::updateLineTexts(const QVector<int>& lineIndices) {
     updateSelection();
 }
 
-void ScreenshotOcrTextLayer::updateTextColors() {
-    if (!m_synchronized)
+void ScreenshotOcrTextLayer::updateTextColors(const QVector<int>& lineIndices) {
+    if (!m_synchronized || !m_presentation)
         return;
-    for (TextItem& item : m_textItems)
-        synchronizeTextItem(item, m_canvasToViewTransform);
+    for (int index : lineIndices) {
+        if (index < 0 || static_cast<std::size_t>(index) >= m_textItems.size() ||
+            index >= m_presentation->lines.size())
+            continue;
+        auto* item = m_textItems[static_cast<std::size_t>(index)].graphicsText;
+        if (item && item->isVisible())
+            item->updateColors(m_presentation->lines.at(index), m_textColor);
+    }
     updateSelection();
 }
 
@@ -2340,7 +2362,7 @@ void ScreenshotOcrTextLayer::updateSelectionItem(TextItem& item) {
     const auto preview = m_presentation->lineSelectionPreview(item.lineIndex);
     const bool previewChanged = m_selectionPreview->setPreview(
         item.lineIndex,
-        item.graphicsText->isVisible() ? preview : ScreenshotOcrLineSelectionPreview::None);
+        item.viewQuad.isEmpty() ? ScreenshotOcrLineSelectionPreview::None : preview);
     // Preview transitions already invalidate the whole quad, including its fitted glyphs.
     // Avoid scheduling a second scene dirty update for the same pixels. Ordinary character
     // selection still schedules the glyph item because no preview damage covers that change.
@@ -2449,17 +2471,24 @@ void ScreenshotOcrTextLayer::synchronizeTextItem(TextItem& item,
 
     const ScreenshotOcrLine& line = m_presentation->lines.at(item.lineIndex);
     const QString& text = line.text;
-    item.viewQuad = canvasToViewTransform.map(line.quad);
+    const auto displayQuad = line.displayQuad();
+    item.viewQuad = canvasToViewTransform.map(displayQuad);
     item.selectionRevision = std::numeric_limits<quint64>::max();
-    m_selectionPreview->setQuad(item.lineIndex, item.viewQuad);
     if (text.isEmpty() || item.viewQuad.size() != 4 ||
         std::any_of(item.viewQuad.begin(), item.viewQuad.end(),
                     [](const QPointF& point) {
                         return !std::isfinite(point.x()) || !std::isfinite(point.y());
                     }) ||
         !item.viewQuad.boundingRect().intersects(sceneRect())) {
+        item.viewQuad.clear();
+    }
+    m_selectionPreview->setQuad(item.lineIndex, item.viewQuad);
+    // QGraphicsScene converts item bounds to integers before calling paint(). A huge
+    // line can still have a visible preview, whose damage is clipped to the viewport.
+    if (item.viewQuad.isEmpty() || !fitsOcrRasterCoordinates(item.viewQuad.boundingRect()) ||
+        !fitsOcrRasterCoordinates(displayQuad.boundingRect())) {
         item.graphicsText->hide();
-        m_selectionPreview->setPreview(item.lineIndex, ScreenshotOcrLineSelectionPreview::None);
+        updateSelectionItem(item);
         return;
     }
 
@@ -2473,6 +2502,7 @@ void ScreenshotOcrTextLayer::synchronizeTextItem(TextItem& item,
                                           ? m_presentation->textSelectionForLine(item.lineIndex)
                                           : ScreenshotOcrTextRange{},
                                       &transform)) {
+        item.viewQuad.clear();
         item.graphicsText->hide();
         m_selectionPreview->setPreview(item.lineIndex, ScreenshotOcrLineSelectionPreview::None);
         return;
@@ -2587,8 +2617,12 @@ void ScreenshotCanvasRenderer::setRenderMode(RenderMode mode) {
     if (m_renderMode == mode) {
         return;
     }
+    releaseEffectCaches();
     m_renderMode = mode;
-    if (mode != RenderMode::ScrollingCapture) {
+    if (mode == RenderMode::ScrollingCapture) {
+        m_scrollingViewport = m_selectionState.bounds;
+    } else {
+        m_scrollingViewport = {};
         m_scrollingResultPreviewImage = {};
         m_scrollingResultPreviewCanvasRect = {};
         m_scrollingCropGuides = {};
@@ -2603,6 +2637,16 @@ void ScreenshotCanvasRenderer::setRenderMode(RenderMode mode) {
 
 void ScreenshotCanvasRenderer::setImage(QImage image, const QRectF& canvasRect) {
     setImageSource(ScreenshotImageSource::fromImage(std::move(image), canvasRect));
+}
+
+void ScreenshotCanvasRenderer::setScrollingViewport(const QRectF& viewport) {
+    if (m_renderMode != RenderMode::ScrollingCapture || m_scrollingViewport == viewport)
+        return;
+    const auto previous = ScreenshotSelectionVisualState::rectangularViewport(m_scrollingViewport);
+    m_scrollingViewport = viewport;
+    const auto next = ScreenshotSelectionVisualState::rectangularViewport(viewport);
+    m_canvas.update(planScreenshotSelectionDamage(previous, next, m_canvas.rect(),
+                                                  m_canvas.canvasToViewTransform(), m_maskVisible));
 }
 
 void ScreenshotCanvasRenderer::setScrollingResultPreview(
@@ -2631,11 +2675,12 @@ void ScreenshotCanvasRenderer::setScrollingResultPreview(
         refreshBaseImageSources();
     }
     m_scrollingCropGuides = cropGuides;
-    invalidateCachedContent(originalChanged);
-    if (originalChanged)
+    if (originalChanged) {
+        invalidateCachedContent();
         m_canvas.updateBaseImageContent(damage);
-    else if (!damage.isEmpty())
-        m_canvas.update(damage);
+    } else {
+        updateBackdrop(damage);
+    }
 }
 
 void ScreenshotCanvasRenderer::clearScrollingResultPreview() {
@@ -2687,14 +2732,10 @@ void ScreenshotCanvasRenderer::setImageSource(ScreenshotImageSource source, cons
                                {}});
     } else {
         for (const auto& layer : m_samplingImageSource.layers) {
-            if (!layer.smartEraseSource)
-                continue;
-            // An empty coverage means the entire image canvas rect. Keep the
-            // same reconstruction key when a plain image gains a cursor layer.
-            const QRectF coverage = layer.destinationCanvasRect == layer.imageCanvasRect
-                                        ? QRectF{}
-                                        : layer.destinationCanvasRect;
-            baseSources.push_back({layer.image, layer.imageCanvasRect, coverage});
+            if (!layer.cleanImage.isNull())
+                baseSources.push_back({layer.cleanImage, layer.cleanCanvasRect, {}});
+            else if (layer.smartEraseSource)
+                baseSources.push_back({layer.image, layer.imageCanvasRect, layer.coverage()});
         }
     }
     if (m_imageSource.isMaterialized()) {
@@ -2716,17 +2757,19 @@ void ScreenshotCanvasRenderer::setImageSource(ScreenshotImageSource source, cons
     }
     QRegion repaint = sourceDamage;
     if (!sourceDamage.isEmpty() && m_renderMode == RenderMode::Standard &&
-        m_selectionState.backgroundBlurPercent > 0 &&
-        selectionEffectsPreviewVisible(m_selectionState)) {
+        m_selectionState.backgroundBlurPercent > 0 && m_selectionState.showsEffectsPreview()) {
         const auto transform = m_canvas.canvasToViewTransform();
         const qreal dpr = m_canvas.devicePixelRatioF();
         const auto blur = selectionBackgroundBlurParameters(m_selectionState.backgroundBlurPercent,
                                                             viewScale(transform) * dpr);
         const int padding = qCeil(snowCanvasRegionFilterSupportPixels(blur) / dpr);
         const auto preview = selectionPreviewBounds(m_selectionState, transform).toAlignedRect();
-        repaint += sourceDamage.boundingRect()
-                       .adjusted(-padding, -padding, padding, padding)
-                       .intersected(preview);
+        const auto blurred = sourceDamage.boundingRect()
+                                 .adjusted(-padding, -padding, padding, padding)
+                                 .intersected(preview);
+        // Compound selection previews are part of the input to annotation filters.
+        repaint += m_selectionState.region ? m_canvas.repaintRegionForBackdropChange(blurred)
+                                           : QRegion(blurred);
     }
     m_canvas.update(repaint);
 }
@@ -2791,25 +2834,13 @@ void ScreenshotCanvasRenderer::setPinnedViewportRect(const QRectF& rect) {
     m_canvas.update();
 }
 
-void ScreenshotCanvasRenderer::setPinnedResultSurface(const QRectF& contentCanvasRect,
-                                                      const QRectF& surfaceCanvasRect,
-                                                      const ScreenshotResultStyle& style) {
-    const auto normalizedStyle = ScreenshotResultCompositor::normalizedStyle(style);
-    const bool changed = m_pinnedContentCanvasRect != contentCanvasRect.normalized() ||
-                         m_pinnedSurfaceCanvasRect != surfaceCanvasRect.normalized() ||
-                         m_pinnedResultStyle.cornerRadius != normalizedStyle.cornerRadius ||
-                         m_pinnedResultStyle.borderType != normalizedStyle.borderType ||
-                         m_pinnedResultStyle.borderWidth != normalizedStyle.borderWidth ||
-                         m_pinnedResultStyle.borderColor != normalizedStyle.borderColor ||
-                         m_pinnedResultStyle.shadowWidth != normalizedStyle.shadowWidth ||
-                         m_pinnedResultStyle.shadowColor != normalizedStyle.shadowColor ||
-                         m_pinnedResultStyle.region != normalizedStyle.region ||
-                         m_pinnedResultStyle.regionScale != normalizedStyle.regionScale;
-    m_pinnedContentCanvasRect = contentCanvasRect.normalized();
-    m_pinnedSurfaceCanvasRect = surfaceCanvasRect.normalized();
-    m_pinnedResultStyle = normalizedStyle;
-    setRenderMode(RenderMode::PinnedResult);
-    if (changed) {
+void ScreenshotCanvasRenderer::setPinnedResultSurface(const QRectF& surfaceCanvasRect) {
+    const auto surface = surfaceCanvasRect.normalized();
+    const bool changed = m_pinnedSurfaceCanvasRect != surface;
+    m_pinnedSurfaceCanvasRect = surface;
+    if (m_renderMode != RenderMode::PinnedResult) {
+        setRenderMode(RenderMode::PinnedResult);
+    } else if (changed) {
         invalidateCachedContent();
         m_canvas.update();
     }
@@ -2855,7 +2886,7 @@ void ScreenshotCanvasRenderer::setSelectionBorderColor(const QColor& color) {
         return;
     }
     m_selectionBorderColor = next;
-    if (m_selectionState.present) {
+    if (hasSelection()) {
         m_canvas.update();
     }
 }
@@ -2963,9 +2994,11 @@ void ScreenshotCanvasRenderer::setSelection(const QRectF& selection, bool handle
     next.bounds = selection.normalized();
     next.present = next.bounds.isValid() && !next.bounds.isEmpty();
     next.handlesVisible = handlesVisible;
+    next.presentation = ScreenshotSelectionVisualState::Presentation::Editable;
     next.cornerRadius = next.present ? std::max(0, cornerRadius) : 0;
     next.borderType = ScreenshotSelectionBorderType::Shadow;
     next.effectWidth = next.present ? std::max(0, shadowWidth) : 0;
+    next.effectOffset = {};
     next.effectColor = shadowColor.isValid() ? shadowColor : QColor(0x33, 0x33, 0x33);
     applySelectionState(next);
 }
@@ -2987,6 +3020,7 @@ void ScreenshotCanvasRenderer::setSelectionRegion(const ScreenshotRegionGeometry
         QRectF(region.boundingRect()).united(QRectF(confirmed.boundingRect())).united(marquee);
     state.present = !state.bounds.isEmpty();
     state.handlesVisible = false;
+    state.presentation = ScreenshotSelectionVisualState::Presentation::Editable;
     applySelectionState(state);
 }
 
@@ -2996,6 +3030,8 @@ void ScreenshotCanvasRenderer::applySelectionState(const ScreenshotSelectionVisu
     next.present = next.present && next.bounds.isValid() && !next.bounds.isEmpty();
     next.cornerRadius = next.present ? std::max(0, next.cornerRadius) : 0;
     next.effectWidth = next.present ? std::max(0, next.effectWidth) : 0;
+    if (next.effectWidth == 0)
+        next.effectOffset = {};
     next.backgroundOpacityPercent = std::clamp(next.backgroundOpacityPercent, 0, 100);
     next.backgroundBlurPercent =
         next.backgroundOpacityPercent > 0 ? std::clamp(next.backgroundBlurPercent, 0, 100) : 0;
@@ -3007,6 +3043,10 @@ void ScreenshotCanvasRenderer::applySelectionState(const ScreenshotSelectionVisu
     }
     const ScreenshotSelectionVisualState previous = m_selectionState;
     m_selectionState = next;
+    if (m_renderMode == RenderMode::Standard && previous.showsEffectsPreview() &&
+        (!next.showsEffectsPreview() || previous.borderType != next.borderType ||
+         (previous.region && !next.region) || (previous.effectWidth && !next.effectWidth)))
+        releaseEffectCaches();
     const QTransform canvasToViewTransform = m_canvas.canvasToViewTransform();
     if (previous.backgroundBlurPercent != next.backgroundBlurPercent) {
         auto previousWithNextBlur = previous;
@@ -3035,7 +3075,7 @@ void ScreenshotCanvasRenderer::applySelectionState(const ScreenshotSelectionVisu
     if (m_renderMode == RenderMode::Standard) {
         QRegion backdropBounds;
         for (const auto* selection : {&previous, &std::as_const(next)}) {
-            if (selection->region && selectionEffectsPreviewVisible(*selection))
+            if (selection->region && selection->showsEffectsPreview())
                 backdropBounds +=
                     selectionPreviewBounds(*selection, canvasToViewTransform).toAlignedRect();
         }
@@ -3112,6 +3152,7 @@ void ScreenshotCanvasRenderer::clearSelection() {
     next.bounds = QRectF();
     next.present = false;
     next.handlesVisible = true;
+    next.presentation = ScreenshotSelectionVisualState::Presentation::Editable;
     next.cornerRadius = 0;
     next.borderType = ScreenshotSelectionBorderType::Shadow;
     next.effectWidth = 0;
@@ -3142,28 +3183,16 @@ void ScreenshotCanvasRenderer::setTextAnnotations(ScreenshotTextAnnotationRender
     m_textAnnotations = std::move(snapshot);
     if (m_textAnnotations.empty())
         m_textAnnotationPaintCache.clear();
-    if (damage.isEmpty())
-        return;
-    invalidateCachedContent(false);
     if (!damage.isEmpty())
-        m_canvas.update(m_canvas.canvasToViewTransform()
-                            .mapRect(damage)
-                            .adjusted(-2, -2, 2, 2)
-                            .toAlignedRect());
+        updateBackdrop(m_canvas.viewRectForCanvasRect(damage, 2));
 }
 
 void ScreenshotCanvasRenderer::setTextAnnotationsVisible(bool visible) {
     if (m_textAnnotationsVisible == visible)
         return;
     m_textAnnotationsVisible = visible;
-    if (m_textAnnotations.empty())
-        return;
-    invalidateCachedContent(false);
     if (!m_textAnnotations.bounds.isEmpty())
-        m_canvas.update(m_canvas.canvasToViewTransform()
-                            .mapRect(m_textAnnotations.bounds)
-                            .adjusted(-2, -2, 2, 2)
-                            .toAlignedRect());
+        updateBackdrop(m_canvas.viewRectForCanvasRect(m_textAnnotations.bounds, 2));
 }
 
 void ScreenshotCanvasRenderer::setOcrPresentation(
@@ -3171,8 +3200,6 @@ void ScreenshotCanvasRenderer::setOcrPresentation(
     const bool presentationChanged = m_ocrPresentation != presentation;
     const bool hadPresentation = m_ocrPresentation != nullptr;
     const bool modeChanged = m_ocrPresentationMode != mode;
-    const QRectF clearedFilteredCanvasRect = m_ocrFilteredCanvasRect;
-    const bool hadFilteredImage = !m_ocrFilteredImage.isNull();
     m_ocrPresentation = std::move(presentation);
     if (presentationChanged) {
         clearOcrFilteredImage();
@@ -3198,11 +3225,6 @@ void ScreenshotCanvasRenderer::setOcrPresentation(
     if (m_ocrPresentationMode == OcrPresentationMode::BackgroundAndText || modeChanged ||
         hadPresentation != (m_ocrPresentation != nullptr)) {
         m_canvas.update();
-    } else if (hadFilteredImage) {
-        const QRegion dirtyRegion = canvasImageDamageRegion(clearedFilteredCanvasRect);
-        if (!dirtyRegion.isEmpty()) {
-            m_canvas.update(dirtyRegion);
-        }
     }
 }
 
@@ -3241,19 +3263,14 @@ void ScreenshotCanvasRenderer::setOcrFilteredImage(QImage image, const QRectF& c
         m_ocrFilteredImage = {};
         m_ocrFilteredCanvasRect = {};
     }
-    invalidateCachedContent(false);
-    if (!dirtyRegion.isEmpty()) {
-        m_canvas.update(dirtyRegion);
-    }
+    updateBackdrop(dirtyRegion);
 }
 
 void ScreenshotCanvasRenderer::clearOcrFilteredImage() {
     if (m_ocrFilteredImage.isNull() && !m_ocrFilteredCanvasRect.isValid()) {
         return;
     }
-    m_ocrFilteredImage = {};
-    m_ocrFilteredCanvasRect = {};
-    invalidateCachedContent(false);
+    setOcrFilteredImage({}, {});
 }
 
 void ScreenshotCanvasRenderer::updateOcrSelection() {
@@ -3290,8 +3307,8 @@ void ScreenshotCanvasRenderer::clearOcrPresentation() {
 }
 
 void ScreenshotCanvasRenderer::reset() {
-    // Pinned/export snapshots can share geometry with the ending capture.
-    // Release only derived data, leaving those snapshots fully usable.
+    // Clear derived data while the shared selection is still attached. The canvas
+    // can be detached from its runtime and need not notify us when sources change.
     clearRenderState();
     setTextAnnotations({});
     m_textAnnotationsVisible = true;
@@ -3316,13 +3333,10 @@ void ScreenshotCanvasRenderer::reset() {
     m_scrollingResultPreviewImage = {};
     m_scrollingResultPreviewCanvasRect = {};
     m_scrollingCropGuides = {};
-    m_canvas.setBaseImageSources({});
     m_imageViewportPhysicalSize = QSize();
     m_pinnedViewportRect.reset();
     m_pinnedContentClip.reset();
-    m_pinnedContentCanvasRect = {};
     m_pinnedSurfaceCanvasRect = {};
-    m_pinnedResultStyle = {};
     m_pinnedImageUpscalingMode = Qt::SmoothTransformation;
     m_pinnedBackgroundColor = {};
     m_pinnedCheckerboardEnabled = false;
@@ -3344,6 +3358,7 @@ void ScreenshotCanvasRenderer::reset() {
     if (m_ocrTextLayer != nullptr) {
         m_ocrTextLayer->clearPresentation();
     }
+    m_canvas.setBaseImageSources({});
     if (hadCachedContent) {
         invalidateCachedContent();
     }
@@ -3352,7 +3367,9 @@ void ScreenshotCanvasRenderer::reset() {
     }
 }
 
-void ScreenshotCanvasRenderer::clearRenderState() {
+void ScreenshotCanvasRenderer::releaseEffectCaches() {
+    m_borderCache.reset();
+    m_regionShadowRenderer.reset();
     m_selectionBackgroundTiles.clear();
     m_selectionBackgroundBlurScratch.reset();
     m_selectionBackgroundCacheBlurPercent = 0;
@@ -3363,16 +3380,20 @@ void ScreenshotCanvasRenderer::clearRenderState() {
     m_selectionBackgroundCacheTransform = {};
     m_selectionBackgroundCacheViewport = {};
     m_selectionBackgroundCacheDpr = 0;
+}
+
+void ScreenshotCanvasRenderer::clearRenderState() {
+    releaseEffectCaches();
     if (m_selectionState.region)
         m_selectionState.region->clearDerivedCache();
     m_selectionState.confirmedRegion.clearDerivedCache();
-    if (m_pinnedResultStyle.region)
-        m_pinnedResultStyle.region->clearDerivedCache();
-    m_regionShadowRenderer.reset();
     m_outlineCache = {};
     m_maskCache = {};
     m_selectionViewGeometry = {};
-    ScreenshotSelectionShadowRenderer::resetCacheForCurrentThread();
+    // Overlay renderers share a thread cache, released once by the display pool.
+    // A standalone pin has no capture session to perform that final release.
+    if (m_renderMode == RenderMode::PinnedResult)
+        ScreenshotSelectionShadowRenderer::resetCacheForCurrentThread();
 }
 
 std::uint64_t ScreenshotCanvasRenderer::contentRevision() const {
@@ -3441,11 +3462,12 @@ bool ScreenshotCanvasRenderer::guideLinesVisible() const {
 }
 
 bool ScreenshotCanvasRenderer::hasSelection() const {
-    return m_selectionState.present;
+    return m_renderMode == RenderMode::ScrollingCapture ? !m_scrollingViewport.isEmpty()
+                                                        : m_selectionState.present;
 }
 
 bool ScreenshotCanvasRenderer::selectionHandlesVisible() const {
-    return m_selectionState.handlesVisible;
+    return m_renderMode != RenderMode::ScrollingCapture && m_selectionState.handlesVisible;
 }
 
 int ScreenshotCanvasRenderer::selectionCornerRadius() const {
@@ -3461,11 +3483,19 @@ bool ScreenshotCanvasRenderer::selectionToolbarHovered() const {
 }
 
 bool ScreenshotCanvasRenderer::selectionBorderVisible() const {
-    return m_selectionState.borderVisible;
+    return m_renderMode == RenderMode::ScrollingCapture ? hasSelection()
+                                                        : m_selectionState.borderVisible;
 }
 
 QRectF ScreenshotCanvasRenderer::selection() const {
-    return m_selectionState.bounds;
+    return m_renderMode == RenderMode::ScrollingCapture ? m_scrollingViewport
+                                                        : m_selectionState.bounds;
+}
+
+std::optional<QPointF> ScreenshotCanvasRenderer::selectionGuideCenter() const {
+    if (m_renderMode != RenderMode::Standard || m_selectionCenterGuideLineColor.alpha() == 0)
+        return std::nullopt;
+    return m_selectionState.guideCenter();
 }
 
 bool ScreenshotCanvasRenderer::coversWidgetRect(const QRect& widgetRect) const {
@@ -3532,6 +3562,14 @@ void ScreenshotCanvasRenderer::invalidateCachedContent(bool originalChanged) {
     }
 }
 
+void ScreenshotCanvasRenderer::updateBackdrop(const QRegion& damage) {
+    // These layers are painted before the scene. Refresh their filtered output while
+    // retaining the pristine background used by erasers and magnifiers.
+    invalidateCachedContent(false);
+    if (!damage.isEmpty())
+        m_canvas.update(m_canvas.repaintRegionForBackdropChange(damage));
+}
+
 ScreenshotOcrTextLayer* ScreenshotCanvasRenderer::ensureOcrTextLayer() {
     if (m_ocrTextLayer == nullptr) {
         m_ocrTextLayer = new ScreenshotOcrTextLayer(&m_canvas);
@@ -3559,21 +3597,9 @@ void ScreenshotCanvasRenderer::renderBeforeCanvas(QPainter& painter,
     }
     if (context.purpose == SnowCanvasRenderContext::Purpose::ContentSnapshot)
         return;
-    if (m_renderMode == RenderMode::PinnedResult && m_pinnedResultStyle.region) {
-        const auto content = context.canvasToViewTransform.mapRect(m_pinnedContentCanvasRect);
-        const qreal scale =
-            std::hypot(context.canvasToViewTransform.m11(), context.canvasToViewTransform.m12());
-        const auto path = screenshotSelectionPath(content, m_pinnedResultStyle.region,
-                                                  m_pinnedResultStyle.cornerRadius * scale,
-                                                  m_pinnedResultStyle.regionScale * scale);
-        ScreenshotResultCompositor::maskLiveSurface(
-            painter, pinnedViewportForContext(context).intersected(context.viewportRect), path);
-        paintPinnedRegionEffects(painter, context);
-    }
     if (m_renderMode == RenderMode::Standard && m_selectionState.region &&
-        selectionEffectsPreviewVisible(m_selectionState)) {
-        selectionViewGeometry(context, m_selectionState.cornerRadius,
-                              m_ocrPresentation == nullptr ? m_selectionState.cornerRadius : 0);
+        m_selectionState.showsEffectsPreview()) {
+        selectionViewGeometry(context);
         paintSelectionPreview(painter, context);
     }
 }
@@ -3994,11 +4020,9 @@ void ScreenshotCanvasRenderer::paintBackground(QPainter& painter,
                                  transformedFrameSize(image.size(), m_pinnedLiveTransform) !=
                                      m_imageViewportPhysicalSize);
         } else {
-            painter.setRenderHint(
-                QPainter::SmoothPixmapTransform,
-                image.size() != m_imageViewportPhysicalSize &&
-                    !snowCanvasUsesNearestNeighborForUpscaling(upscalingMode, image.size(),
-                                                               m_imageViewportPhysicalSize));
+            painter.setRenderHint(QPainter::SmoothPixmapTransform,
+                                  pinnedImageUsesLinearFiltering(
+                                      image.size(), m_imageViewportPhysicalSize, upscalingMode));
             paintExposedScreenshotImage(painter, targetRect, image, QRectF(image.rect()),
                                         context.exposedRegion);
         }
@@ -4066,60 +4090,59 @@ void ScreenshotCanvasRenderer::paintBackground(QPainter& painter,
 }
 
 ScreenshotCanvasRenderer::SelectionViewGeometry&
-ScreenshotCanvasRenderer::selectionViewGeometry(const SnowCanvasRenderContext& context,
-                                                int cornerRadius, int borderCornerRadius) {
+ScreenshotCanvasRenderer::selectionViewGeometry(const SnowCanvasRenderContext& context) {
+    const auto& state = m_selectionState;
+    const auto& transform = context.canvasToViewTransform;
+    const int borderCornerRadius = m_ocrPresentation ? 0 : state.cornerRadius;
     auto& geometry = m_selectionViewGeometry;
-    if (geometry.valid && geometry.canvasToViewTransform == context.canvasToViewTransform &&
-        geometry.viewportRect == context.viewportRect && geometry.cornerRadius == cornerRadius &&
+    if (geometry.valid && geometry.canvasToViewTransform == transform &&
+        geometry.viewportRect == context.viewportRect &&
         geometry.borderCornerRadius == borderCornerRadius) {
         return geometry;
     }
 
-    const bool shaped = m_selectionState.region.has_value();
     geometry = {};
 #if defined(SNOW_SHOT_BENCH_INTERNALS)
     ++g_selectionGeometryBuilds;
 #endif
-    geometry.canvasToViewTransform = context.canvasToViewTransform;
+    geometry.canvasToViewTransform = transform;
     geometry.viewportRect = context.viewportRect;
-    geometry.cornerRadius = cornerRadius;
     geometry.borderCornerRadius = borderCornerRadius;
-    geometry.rectangular = !shaped && m_selectionState.draftPath.isEmpty() && cornerRadius == 0 &&
-                           borderCornerRadius == 0;
-    geometry.effectiveRect = context.canvasToViewTransform.mapRect(m_selectionState.bounds);
-    geometry.outlineRect = geometry.effectiveRect.adjusted(0.5, 0.5, -0.5, -0.5);
-    geometry.effectivePath = geometry.rectangular ? QPainterPath{}
-                             : shaped ? context.canvasToViewTransform.map(screenshotRegionPath(
-                                            *m_selectionState.region, cornerRadius))
-                                      : selectionShapePath(m_selectionState.bounds, cornerRadius,
-                                                           context.canvasToViewTransform);
-    geometry.outlinePath =
-        geometry.rectangular ? QPainterPath{}
-        : shaped
-            ? context.canvasToViewTransform.map(screenshotRegionPath(
-                  m_selectionState.confirmedRegion.isEmpty() ? *m_selectionState.region
-                                                             : m_selectionState.confirmedRegion,
-                  borderCornerRadius))
-            : selectionShapePath(m_selectionState.bounds, borderCornerRadius,
-                                 context.canvasToViewTransform, 0.5);
-    geometry.draftPath = context.canvasToViewTransform.map(m_selectionState.draftPath);
-    geometry.maskPath = {};
-    if (!geometry.rectangular && geometry.effectivePath.fillRule() == Qt::OddEvenFill) {
+    geometry.rectangular = !state.region && state.draftPath.isEmpty() && state.cornerRadius == 0;
+    geometry.effectiveRect = transform.mapRect(state.bounds);
+    geometry.valid = true;
+    if (geometry.rectangular)
+        return geometry;
+
+    geometry.draftPath = transform.map(state.draftPath);
+    geometry.effectivePath =
+        transform.map(state.region ? screenshotRegionPath(*state.region, state.cornerRadius)
+                                   : screenshotSelectionPath(state.bounds, {}, state.cornerRadius));
+
+    // The stroke follows the mask opening except for pending region edits and square OCR outlines.
+    const bool matchesConfirmed = state.region && *state.region == state.confirmedRegion;
+    const bool pendingEdit = state.region && !matchesConfirmed && !state.confirmedRegion.isEmpty();
+    if (!pendingEdit && borderCornerRadius == state.cornerRadius) {
+        geometry.outlinePath = geometry.effectivePath;
+    } else if (state.region) {
+        const auto& outline = pendingEdit ? state.confirmedRegion : *state.region;
+        geometry.outlinePath = transform.map(screenshotRegionPath(outline, borderCornerRadius));
+    } else {
+        geometry.outlinePath.addRect(geometry.effectiveRect);
+    }
+
+    if (geometry.effectivePath.fillRule() == Qt::OddEvenFill) {
         geometry.maskPath.setFillRule(Qt::OddEvenFill);
         geometry.maskPath.addRect(
             QRectF(context.viewportRect).united(geometry.effectivePath.boundingRect()));
-        if (m_selectionState.present)
+        if (state.present)
             geometry.maskPath.addPath(geometry.effectivePath);
     }
-    // Cache the geometry decisions along with the paths. Cursor motion changes
-    // none of these inputs, including potentially large confirmed contours.
-    geometry.maskCacheEligible =
-        shaped && m_selectionState.present && !m_selectionState.stationaryRegions &&
-        m_selectionState.draftPath.isEmpty() && geometry.effectivePath.elementCount() > 32 &&
-        *m_selectionState.region == m_selectionState.confirmedRegion;
-    geometry.sharedDraftOutline = !m_selectionState.subtracting && !geometry.draftPath.isEmpty() &&
+    geometry.maskCacheEligible = matchesConfirmed && state.present && !state.stationaryRegions &&
+                                 state.draftPath.isEmpty() &&
+                                 geometry.effectivePath.elementCount() > 32;
+    geometry.sharedDraftOutline = !state.subtracting && !geometry.draftPath.isEmpty() &&
                                   geometry.draftPath == geometry.outlinePath;
-    geometry.valid = true;
     return geometry;
 }
 
@@ -4127,7 +4150,6 @@ void ScreenshotCanvasRenderer::paintSelectionPreview(QPainter& painter,
                                                      const SnowCanvasRenderContext& context) {
     const QRectF previewBounds =
         selectionPreviewBounds(m_selectionState, context.canvasToViewTransform);
-    const QRectF selectionView = context.canvasToViewTransform.mapRect(m_selectionState.bounds);
     painter.save();
     painter.setClipRect(previewBounds, Qt::IntersectClip);
     maskSelectionPreview(painter, context, previewBounds);
@@ -4138,52 +4160,26 @@ void ScreenshotCanvasRenderer::paintSelectionPreview(QPainter& painter,
                                     m_selectionState.region, m_selectionState.cornerRadius);
         painter.save();
         painter.setWorldTransform(context.canvasToViewTransform, true);
-        ScreenshotSelectionShadowRenderer::renderBorder(painter, path, m_selectionState.effectWidth,
-                                                        m_selectionState.effectColor);
+        ScreenshotSelectionShadowRenderer::renderBorder(
+            painter, path, m_selectionState.effectWidth, m_selectionState.effectColor,
+            m_selectionState.effectOffset, m_selectionState.region ? &m_borderCache : nullptr);
         painter.restore();
     } else if (m_selectionState.region) {
         m_regionShadowRenderer.render(painter, *m_selectionState.region,
                                       m_selectionState.cornerRadius, m_selectionState.effectWidth,
                                       m_selectionState.effectColor, context.canvasToViewTransform,
-                                      context.exposedRegion);
+                                      context.exposedRegion, m_selectionState.effectOffset);
     } else {
-        const qreal scale =
-            std::max<qreal>(1.0e-6, std::min(std::hypot(context.canvasToViewTransform.m11(),
-                                                        context.canvasToViewTransform.m12()),
-                                             std::hypot(context.canvasToViewTransform.m21(),
-                                                        context.canvasToViewTransform.m22())));
+        const qreal scale = viewScale(context.canvasToViewTransform);
         ScreenshotSelectionShadowRenderer::renderResultShadow(
-            painter, selectionView, m_selectionState.cornerRadius * scale,
+            painter, m_selectionViewGeometry.effectiveRect, m_selectionState.cornerRadius * scale,
             m_selectionState.effectWidth * scale, m_selectionState.effectColor,
-            context.devicePixelRatio);
+            context.devicePixelRatio, QPointF(m_selectionState.effectOffset) * scale);
     }
     if (m_selectionState.backgroundOpacityPercent > 0) {
         painter.setOpacity(m_selectionState.backgroundOpacityPercent / 100.0);
         paintSelectionBackground(painter, context, previewBounds);
         painter.setOpacity(1.0);
-    }
-    painter.restore();
-}
-
-void ScreenshotCanvasRenderer::paintPinnedRegionEffects(QPainter& painter,
-                                                        const SnowCanvasRenderContext& context) {
-    const auto& style = m_pinnedResultStyle;
-    if (style.effectWidth() <= 0)
-        return;
-    const auto path =
-        screenshotSelectionPath(QRectF(), style.region, style.cornerRadius, style.regionScale);
-    QTransform transform = context.canvasToViewTransform;
-    transform.translate(m_pinnedContentCanvasRect.x(), m_pinnedContentCanvasRect.y());
-    painter.save();
-    painter.setCompositionMode(QPainter::CompositionMode_DestinationOver);
-    if (style.borderType == ScreenshotSelectionBorderType::Border) {
-        painter.setWorldTransform(transform, true);
-        ScreenshotSelectionShadowRenderer::renderBorder(painter, path, style.borderWidth,
-                                                        style.borderColor);
-    } else {
-        m_regionShadowRenderer.render(
-            painter, ScreenshotRegionGeometry::fromPath(path, ScreenshotRegionType::Curve), 0,
-            style.shadowWidth, style.shadowColor, transform, context.exposedRegion);
     }
     painter.restore();
 }
@@ -4217,40 +4213,16 @@ void ScreenshotCanvasRenderer::renderAfterCanvas(QPainter& painter,
         }
         QPainterStateGuard viewportGuard(&painter);
         painter.setClipRect(viewport, Qt::IntersectClip);
-        const QRectF contentView = context.canvasToViewTransform.mapRect(m_pinnedContentCanvasRect);
-        if (m_pinnedResultStyle.region) {
-            // The capture mask and interior effects were painted before annotations.
-            // Trim document overflow to its bounding rectangle, then restore only
-            // the exterior effect margin that this trim erased.
-            QPainterPath contentBounds;
-            contentBounds.addRect(contentView);
-            ScreenshotResultCompositor::maskLiveSurface(painter, viewport, contentBounds);
-            QPainterPath margin;
-            margin.setFillRule(Qt::OddEvenFill);
-            margin.addRect(viewport.united(contentView));
-            margin.addRect(contentView);
-            painter.save();
-            painter.setClipPath(margin, Qt::IntersectClip);
-            paintPinnedRegionEffects(painter, context);
-            painter.restore();
-        } else {
-            ScreenshotResultCompositor::finishLiveSurface(
-                painter, viewport, contentView, m_pinnedResultStyle, context.devicePixelRatio,
-                std::hypot(context.canvasToViewTransform.m11(),
-                           context.canvasToViewTransform.m12()));
-        }
-        // Fill behind the composed image and annotations. The compositor has already
-        // cleared the exterior of rounded and shaped results, so an earlier fill
-        // would be removed along with those pixels.
+        // The bitmap includes all selection effects. Clip annotation overflow only
+        // when the image does not fill the viewport, e.g. after fractional scaling.
+        const QRectF surface = context.canvasToViewTransform.mapRect(m_pinnedSurfaceCanvasRect);
+        ScreenshotResultCompositor::clearOutsideImage(painter, viewport, surface);
         if (m_pinnedCheckerboardEnabled || m_pinnedBackgroundColor.isValid()) {
             painter.save();
             painter.setClipRegion(context.exposedRegion, Qt::IntersectClip);
             painter.setCompositionMode(QPainter::CompositionMode_DestinationOver);
             if (m_pinnedCheckerboardEnabled) {
-                const QRectF checkerBounds =
-                    m_pinnedBackgroundColor.isValid()
-                        ? context.canvasToViewTransform.mapRect(m_pinnedSurfaceCanvasRect)
-                        : viewport;
+                const QRectF checkerBounds = m_pinnedBackgroundColor.isValid() ? surface : viewport;
                 painter.fillRect(checkerBounds.intersected(viewport),
                                  adqt::widgets::themedCheckerboardBrush(&m_canvas));
             }
@@ -4271,26 +4243,105 @@ void ScreenshotCanvasRenderer::renderAfterCanvas(QPainter& painter,
         }
         return;
     }
+    if (m_renderMode == RenderMode::ScrollingCapture) {
+        paintCaptureViewport(painter, context);
+        return;
+    }
     if (!m_maskVisible && !m_selectionState.present && m_ocrPresentation == nullptr &&
         !guideLinesVisible()) {
         return;
     }
 
-    painter.save();
-    const int visibleCornerRadius =
-        m_renderMode == RenderMode::Standard ? m_selectionState.cornerRadius : 0;
-    const int selectionBorderCornerRadius = m_ocrPresentation == nullptr ? visibleCornerRadius : 0;
+    if (m_selectionState.isCaptureViewport()) {
+        paintCaptureViewport(painter, context);
+        paintSelectionGridGuide(painter, context);
+    } else {
+        paintEditableSelection(painter, context);
+    }
+    if (m_ocrVisible && m_ocrPresentation && m_ocrTextLayer &&
+        m_ocrPresentationMode == OcrPresentationMode::BackgroundAndText) {
+        m_ocrTextLayer->synchronize(context.canvasToViewTransform, context.viewportRect);
+    }
+}
+
+void ScreenshotCanvasRenderer::paintCaptureViewport(QPainter& painter,
+                                                    const SnowCanvasRenderContext& context) const {
+    const bool scrolling = m_renderMode == RenderMode::ScrollingCapture;
+    const bool showBorder =
+        selectionBorderVisible() && (scrolling || !m_selectionState.toolbarHovered);
+    const QPainterStateGuard guard(&painter);
+    const auto world = painter.worldTransform();
+    const auto device = painter.deviceTransform();
+    const QRectF capture = hasSelection() ? screenshotPixelRectForSelection(selection()) : QRect{};
+    QRectF viewport(context.viewportRect);
+    QRectF opening;
+    qreal dx = ScreenshotSelectionVisualState::captureBorderWidth;
+    qreal dy = dx;
+    if (device.type() <= QTransform::TxScale && device.isInvertible()) {
+        // Resolve a single opening for both layers. Camera zoom can cancel the device
+        // scale, leaving only floating-point noise at an otherwise integral edge.
+        const auto pixels = (context.canvasToViewTransform * device).mapRect(capture);
+        opening = pixelAligned(pixels) ? pixels.toRect() : screenshotPixelRectForSelection(pixels);
+        viewport = device.mapRect(viewport);
+        dx *= std::abs(device.m11());
+        dy *= std::abs(device.m22());
+        painter.setWorldTransform(device.inverted(), true);
+    } else {
+        opening = context.canvasToViewTransform.mapRect(capture);
+    }
+    if (m_maskVisible)
+        fillRectangularFrame(painter, viewport, opening.intersected(viewport), m_maskColor);
+    if (!scrolling && m_guideLinesVisible) {
+        const QPainterStateGuard guideGuard(&painter);
+        painter.setWorldTransform(world);
+        paintGuideLines(painter, context);
+    }
+    // Clip only the mask opening. Outlining the intersection would draw a display seam.
+    if (showBorder && !opening.isEmpty())
+        fillRectangularFrame(painter, opening.adjusted(-dx, -dy, dx, dy), opening,
+                             m_selectionBorderColor);
+}
+
+void ScreenshotCanvasRenderer::paintGuideLines(QPainter& painter,
+                                               const SnowCanvasRenderContext& context) const {
+    const QRectF viewport(context.viewportRect);
+    paintScreenshotGuideLines(painter, viewport, QPointF(m_guideLineCursorPosition),
+                              m_cursorGuideLineColor, m_monitorCenterGuideLineColor,
+                              &context.exposedRegion);
+    if (const auto center = selectionGuideCenter()) {
+        paintScreenshotGuideLineCrosshair(
+            painter, viewport, context.canvasToViewTransform.map(*center),
+            m_selectionCenterGuideLineColor, false, &context.exposedRegion);
+    }
+}
+
+void ScreenshotCanvasRenderer::paintSelectionGridGuide(
+    QPainter& painter, const SnowCanvasRenderContext& context) const {
+    if (m_selectionGridGuideBounds.isEmpty())
+        return;
+    // The canvas widget already clips its viewport to the paint event's region.
+    const bool viewportAlreadyClipped =
+        painter.device() == &m_canvas && context.viewportRect == m_canvas.rect();
+    paintScreenshotSelectionGridGuide(
+        painter, QRectF(context.viewportRect),
+        context.canvasToViewTransform.mapRect(m_selectionGridGuideBounds),
+        m_selectionGridGuideColor, &context.exposedRegion, viewportAlreadyClipped);
+}
+
+void ScreenshotCanvasRenderer::paintEditableSelection(QPainter& painter,
+                                                      const SnowCanvasRenderContext& context) {
+    const QPainterStateGuard guard(&painter);
+    const int visibleCornerRadius = m_selectionState.cornerRadius;
     const bool shaped = m_selectionState.region.has_value();
-    auto& geometry =
-        selectionViewGeometry(context, visibleCornerRadius, selectionBorderCornerRadius);
+    auto& geometry = selectionViewGeometry(context);
+    const auto& selectionView = geometry.effectiveRect;
     const auto& effectivePath = geometry.effectivePath;
     const auto& outlinePath = geometry.outlinePath;
-    if (visibleCornerRadius > 0 || shaped || !m_selectionState.draftPath.isEmpty()) {
+    if (!geometry.rectangular) {
         painter.setRenderHint(QPainter::Antialiasing, true);
     }
 
-    const bool effectsPreview =
-        m_renderMode == RenderMode::Standard && selectionEffectsPreviewVisible(m_selectionState);
+    const bool effectsPreview = m_selectionState.showsEffectsPreview();
     const QRectF previewBounds =
         selectionPreviewBounds(m_selectionState, context.canvasToViewTransform);
     painter.save();
@@ -4310,8 +4361,8 @@ void ScreenshotCanvasRenderer::renderAfterCanvas(QPainter& painter,
     if (m_maskVisible && !cachedMask) {
         const bool rectangularMask =
             geometry.rectangular && m_selectionState.present &&
-            paintPixelAlignedRectangularMask(painter, QRectF(context.viewportRect),
-                                             geometry.effectiveRect, m_maskColor);
+            paintPixelAlignedRectangularMask(painter, QRectF(context.viewportRect), selectionView,
+                                             m_maskColor);
         if (!rectangularMask && m_selectionState.present &&
             effectivePath.fillRule() == Qt::WindingFill) {
             ScreenshotResultCompositor::fillOutsideSelection(painter, context.viewportRect,
@@ -4321,7 +4372,7 @@ void ScreenshotCanvasRenderer::renderAfterCanvas(QPainter& painter,
                 geometry.maskPath.setFillRule(Qt::OddEvenFill);
                 geometry.maskPath.addRect(QRectF(context.viewportRect));
                 if (m_selectionState.present)
-                    geometry.maskPath.addRect(geometry.effectiveRect);
+                    geometry.maskPath.addRect(selectionView);
             }
             painter.fillPath(
                 m_selectionState.stationaryRegions
@@ -4331,21 +4382,11 @@ void ScreenshotCanvasRenderer::renderAfterCanvas(QPainter& painter,
         }
     }
     painter.restore();
-    if (m_renderMode == RenderMode::Standard && m_guideLinesVisible) {
-        const QRectF viewport(context.viewportRect);
-        paintScreenshotGuideLines(painter, viewport, QPointF(m_guideLineCursorPosition),
-                                  m_cursorGuideLineColor, m_monitorCenterGuideLineColor,
-                                  &context.exposedRegion);
-        if (m_selectionCenterGuideLineColor.alpha() > 0 && m_selectionState.present) {
-            paintScreenshotGuideLineCrosshair(
-                painter, viewport,
-                context.canvasToViewTransform.map(m_selectionState.bounds.center()),
-                m_selectionCenterGuideLineColor, false, &context.exposedRegion);
-        }
-    }
+    if (m_guideLinesVisible)
+        paintGuideLines(painter, context);
     const auto& draftViewPath = geometry.draftPath;
     const bool sharedDraftOutline = geometry.sharedDraftOutline;
-    if (m_renderMode == RenderMode::Standard && !m_selectionState.draftPath.isEmpty()) {
+    if (!m_selectionState.draftPath.isEmpty()) {
         const auto color =
             m_selectionState.subtracting ? m_selectionState.dangerColor : m_selectionBorderColor;
         QPen pen(color, kSelectionBorderWidth);
@@ -4359,15 +4400,14 @@ void ScreenshotCanvasRenderer::renderAfterCanvas(QPainter& painter,
             !m_outlineCache.draw(painter, draftViewPath, color, false, context.viewportRect))
             painter.drawPath(draftViewPath);
     }
-    const bool drawSelection = m_renderMode == RenderMode::Standard && m_selectionState.present;
+    const bool drawSelection = m_selectionState.present;
     const QColor selectionAccent = m_selectionBorderColor;
-    const QRectF selectionView =
-        drawSelection ? context.canvasToViewTransform.mapRect(m_selectionState.bounds) : QRectF();
     if (drawSelection) {
         if (effectsPreview) {
             if (!shaped) {
                 paintSelectionPreview(painter, context);
-            } else if (m_selectionState.effectWidth > 0) {
+            } else if (m_selectionState.effectWidth > 0 &&
+                       exposesEffectMargin(context.exposedRegion, previewBounds, selectionView)) {
                 // Annotations belong to the overall content bounds, not the
                 // added shadow margin. Restore only that margin after drawing.
                 painter.save();
@@ -4396,8 +4436,8 @@ void ScreenshotCanvasRenderer::renderAfterCanvas(QPainter& painter,
             // Cache in local physical-pixel coordinates. Integer-pixel moves
             // reuse the raster; fractional moves retain their exact sample phase.
             if (geometry.rectangular) {
-                if (geometry.outlineRect.isValid() && !geometry.outlineRect.isEmpty())
-                    painter.drawRect(geometry.outlineRect);
+                if (!selectionView.isEmpty())
+                    painter.drawRect(selectionView);
             } else if (!shaped || m_selectionState.stationaryRegions ||
                        (m_selectionState.confirmedRegion.isEmpty() && !sharedDraftOutline) ||
                        !m_outlineCache.draw(painter, outlinePath, selectionAccent, false,
@@ -4424,15 +4464,7 @@ void ScreenshotCanvasRenderer::renderAfterCanvas(QPainter& painter,
             }
         }
     }
-    if (m_renderMode == RenderMode::Standard && !m_selectionGridGuideBounds.isEmpty()) {
-        // The canvas widget already clips its viewport to the paint event's region.
-        const bool viewportAlreadyClipped =
-            painter.device() == &m_canvas && context.viewportRect == m_canvas.rect();
-        paintScreenshotSelectionGridGuide(
-            painter, QRectF(context.viewportRect),
-            context.canvasToViewTransform.mapRect(m_selectionGridGuideBounds),
-            m_selectionGridGuideColor, &context.exposedRegion, viewportAlreadyClipped);
-    }
+    paintSelectionGridGuide(painter, context);
     if (drawSelection) {
         const double minSide = std::min(selectionView.width(), selectionView.height());
         std::array<QPointF, 8> handles{};
@@ -4496,13 +4528,6 @@ void ScreenshotCanvasRenderer::renderAfterCanvas(QPainter& painter,
     }
     snowCanvasPaintSnapGuides(painter, m_selectionState.snapGuides, context.canvasToViewTransform,
                               context.exposedRegion);
-    if (m_ocrVisible && m_renderMode == RenderMode::Standard && m_ocrPresentation != nullptr &&
-        m_ocrPresentationMode == OcrPresentationMode::BackgroundAndText) {
-        if (m_ocrTextLayer != nullptr) {
-            m_ocrTextLayer->synchronize(context.canvasToViewTransform, context.viewportRect);
-        }
-    }
-    painter.restore();
 }
 
 void ScreenshotCanvasRenderer::setSelectionDraft(const QPainterPath& path,

@@ -81,6 +81,10 @@
             <translation>保留源文件</translation>
         </message>
         <message>
+            <source>Minimize</source>
+            <translation>最小化</translation>
+        </message>
+        <message>
             <source>Original recording:
 %1</source>
             <translation>原始录制文件：
@@ -125,6 +129,14 @@
             <translation>原始录制文件已更改或无法访问</translation>
         </message>
         <message>
+            <source>This file is in use by another export</source>
+            <translation>另一个导出任务正在使用此文件</translation>
+        </message>
+        <message>
+            <source>Unable to discard the source recording</source>
+            <translation>无法丢弃原始录制文件</translation>
+        </message>
+        <message>
             <source>Unable to export the recording with the selected preset</source>
             <translation>无法使用所选预设导出录屏</translation>
         </message>
@@ -139,6 +151,10 @@
         <message>
             <source>Use original recording</source>
             <translation>使用原始录制文件</translation>
+        </message>
+        <message>
+            <source>Waiting to render...</source>
+            <translation>等待渲染...</translation>
         </message>
     </context>
     <context>
@@ -199,8 +215,12 @@
             <translation>保存到文件</translation>
         </message>
         <message>
-            <source>Unable to export recording: %1</source>
-            <translation>无法导出录制：%1</translation>
+            <source>This file is in use by another export</source>
+            <translation>另一个导出任务正在使用此文件</translation>
+        </message>
+        <message>
+            <source>Unable to create an export file</source>
+            <translation>无法创建导出文件</translation>
         </message>
         <message>
             <source>Unable to preview recording: %1</source>
@@ -284,24 +304,20 @@
     <context>
         <name>ScreenRecordingController</name>
         <message>
-            <source>%1 access was denied.</source>
-            <translation>未获准访问%1。</translation>
+            <source>%1 access was denied</source>
+            <translation>未获准访问%1</translation>
         </message>
         <message>
-            <source>%1 could not start in time.</source>
-            <translation>等待%1启动超时。</translation>
+            <source>%1 could not start in time</source>
+            <translation>等待%1启动超时</translation>
         </message>
         <message>
-            <source>%1 is unavailable.</source>
-            <translation>%1不可用。</translation>
+            <source>%1 is unavailable</source>
+            <translation>%1不可用</translation>
         </message>
         <message>
-            <source>A recording was interrupted when Windows ended the session. Recover the saved recording or open its folder</source>
-            <translation>Windows 结束会话时中断了屏幕录制。您可以恢复已保存的录制内容或打开其文件夹</translation>
-        </message>
-        <message>
-            <source>Enable the microphone or system audio before starting an M4A recording.</source>
-            <translation>请先启用麦克风或系统音频，再开始录制 M4A。</translation>
+            <source>Enable the microphone or system audio before starting an M4A recording</source>
+            <translation>请先启用麦克风或系统音频，再开始录制 M4A</translation>
         </message>
         <message>
             <source>Keyboard recording failed: %1</source>
@@ -316,24 +332,12 @@
             <translation>无法预览动效：%1</translation>
         </message>
         <message>
-            <source>Open folder</source>
-            <translation>打开文件夹</translation>
-        </message>
-        <message>
-            <source>Recorded audio was saved to %1.</source>
-            <translation>已将录制的音频保存到 %1。</translation>
-        </message>
-        <message>
-            <source>Recover</source>
-            <translation>恢复</translation>
+            <source>Recorded audio was saved to %1</source>
+            <translation>已将录制的音频保存到 %1</translation>
         </message>
         <message>
             <source>Screen recording</source>
             <translation>屏幕录制</translation>
-        </message>
-        <message>
-            <source>Screen recording recovery</source>
-            <translation>屏幕录制恢复</translation>
         </message>
         <message>
             <source>System audio</source>
@@ -350,8 +354,12 @@ Keep this folder to recover the recording</source>
 请保留此文件夹，以便恢复录制内容</translation>
         </message>
         <message>
-            <source>The recording could not be finalized. Recoverable media was saved to %1.</source>
-            <translation>无法完成录制。可恢复的媒体文件已保存到 %1。</translation>
+            <source>The recording could not be finalized. Recoverable media was saved to %1</source>
+            <translation>无法完成录制。可恢复的媒体文件已保存到 %1</translation>
+        </message>
+        <message>
+            <source>The recording may include on-screen controls</source>
+            <translation>录制内容中可能会出现屏幕上的控件</translation>
         </message>
         <message>
             <source>The recording operation failed</source>
@@ -364,10 +372,6 @@ Keep this folder to recover the recording</source>
         <message>
             <source>Unable to create the recording directory</source>
             <translation>无法创建录制目录</translation>
-        </message>
-        <message>
-            <source>Unable to exclude toolbar controls from recording</source>
-            <translation>无法从录制中排除工具栏控件</translation>
         </message>
         <message>
             <source>Unknown recording error</source>

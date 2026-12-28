@@ -1,6 +1,6 @@
 #include "snow_shot/presentation/components/pinnedwindowmanagementpagewidget.h"
 #include "snow_shot/presentation/components/historypagecommon.h"
-#include "snow_draw_engine_qt/snow_canvas_image.h"
+#include "snow_draw_qt/snow_canvas_image.h"
 #include "../../test-support/virtualmemory.h"
 #include "legacy_thumbnail_test_support.h"
 #include "snow_shot/presentation/screenshotclipboardcontent.h"
@@ -29,6 +29,10 @@
 #include <QUuid>
 #include <QFile>
 #include <QDir>
+#include <QDataStream>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QApplication>
 #include <QClipboard>
 #include <QMimeData>
@@ -82,6 +86,8 @@ class Fixture final : public PinnedWindowManagementDataSource {
     bool deferPreviews = false;
     QHash<QString, quint64> deferredPreviews;
     int fullImageRequests = 0;
+    bool deferFullImage = false;
+    std::stop_token pendingImage;
     bool previewFailure = false;
     mutable int recordRequests = 0;
     QHash<QString, quint64> previewRevisions;
@@ -111,9 +117,13 @@ class Fixture final : public PinnedWindowManagementDataSource {
         image.fill(Qt::green);
         emit previewReady(id, requestId, image, image.size());
     }
-    void requestFullImage(const QString& id, quint64 requestId) override {
+    void requestFullImage(const QString& id, quint64 requestId, std::stop_token stop) override {
         ++fullImageRequests;
         lastFullImageId = id;
+        if (deferFullImage) {
+            pendingImage = stop;
+            return;
+        }
         QImage image(previewNaturalSizes.value(id, QSize(120, 60)), QImage::Format_RGB32);
         image.fill(Qt::green);
         emit fullImageReady(id, requestId, image);
@@ -187,12 +197,32 @@ void pinnedEntryDragsUseSelection(storage::HistoryViewMode mode) {
                          gesture = active;
                          requests.append(std::get<QStringList>(entries));
                      });
+    if (!grid) {
+        auto* details = row->findChild<QLabel*>(QStringLiteral("pinnedManagementGroup"));
+        auto* show =
+            row->findChild<adqt::widgets::AdButton*>(QStringLiteral("pinnedManagementEntryShow"));
+        auto* batch = page.findChild<adqt::widgets::AdButton*>(
+            QStringLiteral("pinnedManagementBatchActions"));
+        require(checkbox && details && show && batch,
+                "the pin list provides selection and Show controls");
+        history_grid_test::clickAt(details, details->rect().center());
+        require(checkbox->isChecked() && batch->isEnabled() && source.shownIds.isEmpty(),
+                "clicking pin details selects the record for batch actions");
+        require(row->cursor().shape() == Qt::PointingHandCursor &&
+                    details->cursor().shape() == checkbox->cursor().shape(),
+                "pin card padding and details use the checkbox's pointing hand");
+        history_grid_test::clickAt(show, show->rect().center());
+        require(source.shownIds == QStringList{source.items[0].id} && checkbox->isChecked(),
+                "Show acts on its pin without changing selection");
+        history_grid_test::clickAt(row, origin(row));
+        require(!checkbox->isChecked() && !batch->isEnabled(),
+                "clicking pin card padding deselects the record");
+    }
     mouse(row, QEvent::MouseButtonPress, origin(row));
     mouse(row, QEvent::MouseMove, origin(row) + QPoint(QApplication::startDragDistance() - 1, 0));
     mouse(row, QEvent::MouseButtonRelease, origin(row));
-    require(requests.isEmpty() && checkbox->isChecked() == grid,
-            "sub-threshold movement does not start a drag and Grid still selects on click");
-    checkbox->setChecked(true);
+    require(requests.isEmpty() && checkbox->isChecked(),
+            "sub-threshold movement selects a pin without starting a drag in either view");
 
     pagination->setCurrentPage(2);
     history_sticky_test::settleLayout();
@@ -590,6 +620,23 @@ void pinnedPreviewsShareWorkAndCancelSubscribers() {
     PinnedWindowManagementPageWidget page;
     auto* source = page.findChild<PinnedWindowManagementDataSource*>();
     require(source, "production thumbnail source exists");
+    QHash<quint64, QImage> fullImages;
+    QObject::connect(source, &PinnedWindowManagementDataSource::fullImageReady, &page,
+                     [&](const QString&, quint64 request, const QImage& image) {
+                         fullImages.insert(request, image);
+                     });
+    std::stop_source cancelled;
+    cancelled.request_stop();
+    source->requestFullImage(record.id, 1, cancelled.get_token());
+    std::stop_source pending;
+    source->requestFullImage(record.id, 2, pending.get_token());
+    source->requestFullImage(record.id, 3, {});
+    require(storage.pinnedFullImagePool().waitForDone(5000), "drain full-image decodes");
+    pending.request_stop();
+    QCoreApplication::processEvents();
+    require(fullImages.size() == 1 && fullImages.value(3) == record.image,
+            "only a live request may publish full-size pixels after decoding");
+
     auto& pool = storage.pinnedPreviewPool();
     require(pool.waitForDone(5000), "drain prior previews");
     QSemaphore started;
@@ -880,6 +927,90 @@ void activatePinnedMenuAction(QMenu* menu, QAction* action) {
     QApplication::sendEvent(menu, &enter);
     QCoreApplication::processEvents();
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+}
+
+void unopenedLegacyPinFileActions() {
+    QTemporaryDir directory;
+    const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QString original;
+    {
+        storage::PinnedWindowRepository seed(directory.path(), true, 30000);
+        storage::PinnedWindowRecord pin;
+        pin.id = id;
+        pin.image = QImage(64, 40, QImage::Format_RGB32);
+        pin.image.fill(Qt::green);
+        pin.nativeGeometry = pin.image.rect();
+        pin.canvasSourceRect = pin.contentCanvasRect = pin.surfaceCanvasRect =
+            QRectF(pin.image.rect());
+        pin.initialWindowSize = pin.image.size();
+        require(seed.upsert(pin).success && seed.flush().success && seed.imagePath(id),
+                "seed a pin for file actions");
+        original = *seed.imagePath(id);
+    }
+    const auto styleName = QStringLiteral("result_style.bin");
+    QFile style(QFileInfo(original).dir().filePath(styleName));
+    require(style.open(QIODevice::WriteOnly), "open the legacy style");
+    QDataStream stream(&style);
+    stream.setVersion(QDataStream::Qt_6_11);
+    stream << 12 << 0 << QColor(Qt::black);
+    require(stream.status() == QDataStream::Ok, "write a legacy rounded mask");
+    style.close();
+    QFile manifest(directory.filePath(QStringLiteral("pinned_windows_v2/index.json")));
+    require(manifest.open(QIODevice::ReadOnly), "open the legacy pin index");
+    auto index = QJsonDocument::fromJson(manifest.readAll()).object();
+    manifest.close();
+    auto item = index.value(QStringLiteral("records")).toArray().first().toObject();
+    auto payloads = item.value(QStringLiteral("payloads")).toObject();
+    payloads.insert(QStringLiteral("result_style"), styleName);
+    item.insert(QStringLiteral("payloads"), payloads);
+    index.insert(QStringLiteral("records"), QJsonArray{item});
+    const auto bytes = QJsonDocument(index).toJson();
+    require(manifest.open(QIODevice::WriteOnly | QIODevice::Truncate) &&
+                manifest.write(bytes) == bytes.size(),
+            "attach the old style descriptor");
+    manifest.close();
+
+    auto& app = storage::ApplicationStorage::instance();
+    require(app.initialize({directory.path(), directory.path(), 30000}).success,
+            "open the old pin in isolated storage");
+    const auto shutdown = qScopeGuard([&] { app.shutdown(); });
+    auto& pins = app.pinnedWindows();
+    PinnedWindowManagementPageWidget page;
+    page.resize(980, 600);
+    page.show();
+    QCoreApplication::processEvents();
+    auto* more =
+        page.findChild<adqt::widgets::AdButton*>(QStringLiteral("pinnedManagementEntryMore"));
+    require(more && pins.needsFileMigration(id) && !pins.imagePath(id) && !pins.revealPath(id),
+            "listing an unopened pin keeps its raw file private");
+    more->click();
+    QCoreApplication::processEvents();
+    auto* menu = page.findChild<adqt::widgets::AdContextMenu*>(
+        QStringLiteral("pinnedManagementEntryMoreMenu"));
+    auto* copy =
+        menu ? menu->findChild<QAction*>(QStringLiteral("pinnedManagementEntryCopyImagePath"))
+             : nullptr;
+    require(copy && copy->isEnabled(), "file actions are available for unopened legacy pins");
+    QSemaphore release;
+    auto& pool = app.pinnedFullImagePool();
+    pool.start([&] { release.acquire(); });
+    QApplication::clipboard()->setText(QStringLiteral("unchanged"));
+    activatePinnedMenuAction(menu, copy);
+    const bool deferred = QApplication::clipboard()->text() == QStringLiteral("unchanged") &&
+                          pins.needsFileMigration(id);
+    release.release();
+    require(pool.waitForDone(5000), "finish on-demand migration");
+    require(deferred, "copy waits for the background migration without exposing the original");
+    QCoreApplication::processEvents();
+    const auto path = pins.imagePath(id);
+    require(path && pins.revealPath(id) == path && *path != original &&
+                QApplication::clipboard()->text() == QDir::toNativeSeparators(*path) &&
+                !QFileInfo::exists(original) && !style.exists(),
+            "copy and reveal resolve the committed replacement without opening the pin");
+    const QImage image(*path);
+    require(!image.isNull() && image.pixelColor(0, 0).alpha() == 0 &&
+                image.pixelColor(32, 20) == Qt::green,
+            "the copied file contains the masked pixels");
 }
 
 void pinnedGridKeepsExtremeImagesSelectable() {
@@ -1736,9 +1867,14 @@ int main(int argc, char** argv) {
         require(viewer->rowCount() == 15, "pinned viewer includes records beyond the first page");
         viewer->openAt(9);
         viewer->activate(1);
+        require(viewer->currentRow() == 10 && !viewer->isVisible() && many.fullImageRequests == 0,
+                "pending navigation selects the next page without decoding hidden images");
+        page.resize(980, 640);
+        page.show();
         application.processEvents();
-        require(viewer->currentRow() == 10 && many.lastFullImageId == QStringLiteral("many-10"),
-                "pinned next control crosses page boundaries");
+        require(viewer->isVisible() && viewer->currentRow() == 10 && many.fullImageRequests == 1 &&
+                    many.lastFullImageId == QStringLiteral("many-10"),
+                "showing the page loads only the selected image across the page boundary");
         viewer->close();
         pagination->setCurrentPage(2);
         application.processEvents();
@@ -1842,7 +1978,19 @@ int main(int argc, char** argv) {
         application.processEvents();
         require(viewer->currentRow() == 0 && fixture.lastFullImageId == QStringLiteral("second"),
                 "previous preview returns to the original record");
+        fixture.deferFullImage = true;
+        viewer->activate(1);
+        application.processEvents();
+        require(fixture.pendingImage.stop_possible() && !fixture.pendingImage.stop_requested(),
+                "the active full-image request must be cancellable");
         viewer->close();
+        require(fixture.pendingImage.stop_requested(), "closing must cancel the full-image decode");
+        fixture.deferFullImage = false;
+        const int requests = fixture.fullImageRequests;
+        page.refresh();
+        application.processEvents();
+        require(fixture.fullImageRequests == requests,
+                "refreshing a closed viewer must not decode");
         require(page.findChild<QWidget*>(QStringLiteral("pinnedManagementPageContainer")) &&
                     page.findChild<QWidget*>(QStringLiteral("pinnedManagementSelectionBar")) &&
                     page.findChild<adqt::widgets::AdPagination*>(
@@ -2127,8 +2275,9 @@ int main(int argc, char** argv) {
             application.processEvents();
             QThread::msleep(1);
         }
-        require(viewer->isVisible() && previewSize == base.size(),
-                "clicking the thumbnail opens the full-resolution saved image");
+        require(viewer->isVisible() && previewSize == base.size() &&
+                    !imageRow->findChild<adqt::widgets::AdCheckbox*>()->isChecked(),
+                "clicking the thumbnail opens the full image without selecting the pin");
         viewer->close();
         imagePreview->setFocus();
         QKeyEvent previewKey(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
@@ -2246,7 +2395,7 @@ int main(int argc, char** argv) {
                     naturalSize == content->image.size() &&
                     thumbnail.pixelColor(0, 0) == content->image.pixelColor(0, 0),
                 "swatch thumbnails use the shared renderer and preserve fractional DPI");
-        source->requestFullImage(record.id, 1);
+        source->requestFullImage(record.id, 1, {});
         require(waitFor([&] { return !fullImage.isNull(); }) && fullImage == content->image,
                 "full swatch previews match the pinned raster");
         auto& theme = adqt::theme::ThemeManager::instance();
@@ -2317,5 +2466,6 @@ int main(int argc, char** argv) {
     }
     application.processEvents();
     storage::ApplicationStorage::instance().shutdown();
+    unopenedLegacyPinFileActions();
     return 0;
 }

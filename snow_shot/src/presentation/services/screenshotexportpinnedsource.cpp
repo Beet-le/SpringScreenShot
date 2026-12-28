@@ -7,8 +7,8 @@
 #include "snow_shot/presentation/screenshotselectioncomposition.h"
 #include "snow_shot/image/screenshotlayoutcompaction.h"
 
-#include "snow_draw_engine_qt/snow_canvas_image.h"
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_image.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
 
 #include <QList>
 #include <QColorSpace>
@@ -46,7 +46,7 @@ bool finiteRect(const QRectF& rect) {
 
 bool sharesNativePinnedBackground(const ScreenshotPinnedViewportExportSource& source,
                                   const QRectF& outputRect, const QSize& outputSize) {
-    return source.documentSession.isEmpty() && source.textAnnotations.empty() &&
+    return source.canvas.document.isEmpty() && source.textAnnotations.empty() &&
            !source.recognitionOverlay && source.presentationImage.isNull() &&
            outputRect == source.backgroundCanvasRect &&
            outputSize == source.backgroundImage.size() && outputRect.size() == QSizeF(outputSize) &&
@@ -64,14 +64,9 @@ std::optional<qint64> renderingBytes(const ScreenshotPinnedViewportExportSource&
                                       : plan.resultLayout.outputRect;
     const auto content =
         rasterBytes(plan.contentPixelRect ? plan.contentPixelRect->size() : plan.renderPixelSize);
-    const auto fullComposed = rasterBytes(plan.resultLayout.outputRect.size());
     const auto composed = rasterBytes(compositionRect.size());
     const auto output = rasterBytes(plan.outputSize());
-    const auto mask =
-        rasterBytes(plan.composeVisibleOnly && !style.region ? compositionRect.size()
-                                                             : plan.resultLayout.outputRect.size(),
-                    8);
-    if (!content || !fullComposed || !composed || !output || !mask)
+    if (!content || !composed || !output || !rasterBytes(plan.resultLayout.outputRect.size()))
         return std::nullopt;
     const auto colorSpace = source.backgroundImage.colorSpace();
     const bool sharesBackground =
@@ -89,7 +84,7 @@ std::optional<qint64> renderingBytes(const ScreenshotPinnedViewportExportSource&
         !addBytes(bytes,
                   std::max(qint64(8) * 1024 * 1024, qint64(plan.renderPixelSize.width()) * 4)))
         return std::nullopt;
-    const bool document = !source.documentSession.isEmpty();
+    const bool document = !source.canvas.document.isEmpty();
     // Drawing can coexist with a prepared backdrop and canvas compositor scratch.
     if (document)
         for (int index = 0; index < 3; ++index)
@@ -104,54 +99,14 @@ std::optional<qint64> renderingBytes(const ScreenshotPinnedViewportExportSource&
     }
     const bool composition = style.region || style.cornerRadius > 0 || style.effectWidth() > 0;
     if (composition) {
-        if (!addBytes(bytes, *composed))
+        const auto scratch = compositionScratchBytes(
+            plan.resultLayout, style, compositionRect.size(), plan.composeVisibleOnly);
+        if (!scratch || !addBytes(bytes, *composed) || !addBytes(bytes, *scratch))
             return std::nullopt;
-        if (style.region && style.borderType == ScreenshotSelectionBorderType::Shadow) {
-            if (style.effectWidth() > 0) {
-                // Region shadows use bounded cores with a finite blur halo. Sparse small
-                // regions may use one untiled raster of at most one million pixels.
-                const qint64 effect = plan.resultLayout.effectInsets.left();
-                const qint64 side = std::max(qint64(512), effect * 8) + effect * 2 + 4;
-                const auto size = plan.resultLayout.outputRect.size();
-                const qint64 pixels = std::min(
-                    *fullComposed / 4,
-                    std::max(qint64(1024) * 1024, std::min(side, qint64(size.width())) *
-                                                      std::min(side, qint64(size.height()))));
-                for (int index = 0; index < 3; ++index)
-                    if (!addBytes(bytes, pixels * 4))
-                        return std::nullopt;
-                if (!addBytes(bytes, qint64(size.width()) * 4))
-                    return std::nullopt;
-            } else if (!addBytes(bytes, *composed)) {
-                return std::nullopt;
-            }
-            if (!addBytes(bytes, *mask))
-                return std::nullopt;
-            // Export masks/shadows can stay cached while annotations are rendered.
-            if (document && !addBytes(bytes, std::min(qint64(16) * 1024 * 1024, *composed)))
-                return std::nullopt;
-        } else {
-            qint64 scratch = style.region || style.cornerRadius > 0 ? *mask : 0;
-            if (plan.composeVisibleOnly && style.region && style.effectWidth() > 0 &&
-                (!addBytes(scratch, *mask) || !addBytes(scratch, *output)))
-                return std::nullopt;
-            if (style.borderType == ScreenshotSelectionBorderType::Shadow &&
-                style.effectWidth() > 0) {
-                const qint64 radius = qRound(std::min(
-                    qreal(style.cornerRadius),
-                    std::min(plan.renderPixelSize.width(), plan.renderPixelSize.height()) / 2.0));
-                const qint64 side = 2 * (radius + style.effectWidth()) + 1;
-                if (side > std::numeric_limits<int>::max())
-                    return std::nullopt;
-                const auto asset =
-                    rasterBytes(QSize(static_cast<int>(side), static_cast<int>(side)));
-                if (!asset)
-                    return std::nullopt;
-                scratch = std::max(scratch, *asset);
-            }
-            if (!addBytes(bytes, scratch))
-                return std::nullopt;
-        }
+        // Export masks/shadows can stay cached while annotations are rendered.
+        if (document && style.region && style.borderType == ScreenshotSelectionBorderType::Shadow &&
+            !addBytes(bytes, std::min(qint64(16) * 1024 * 1024, *composed)))
+            return std::nullopt;
         if (document && style.region && source.outputOpacity < 1 && !addBytes(bytes, *composed))
             return std::nullopt;
     } else if (source.outputOpacity < 1 && !addBytes(bytes, *content)) {
@@ -185,7 +140,7 @@ QImage renderPinnedBackground(const ScreenshotPinnedViewportExportSource& source
                               const QRectF& outputRect, const QSize& outputSize,
                               const std::function<bool()>& cancelled) {
     // An unchanged native backdrop can be read directly by the canvas exporter.
-    if (!source.documentSession.isEmpty() && source.textAnnotations.empty() &&
+    if (!source.canvas.document.isEmpty() && source.textAnnotations.empty() &&
         !source.recognitionOverlay && source.presentationImage.isNull() &&
         outputRect == source.backgroundCanvasRect && outputSize == source.backgroundImage.size())
         return source.backgroundImage;
@@ -270,7 +225,7 @@ screenshotPinnedViewportRenderPlan(const ScreenshotPinnedViewportExportSource& s
             // Region annotations render over the composed capture and may sample its full
             // backdrop. Keep that ordering until the renderer can request composed halos.
             plan.composeVisibleOnly =
-                source.documentSession.isEmpty() || !source.resultStyle.region;
+                source.canvas.document.isEmpty() || !source.resultStyle.region;
         } else {
             plan.renderCanvasRect = visible;
             plan.renderPixelSize = output;
@@ -278,7 +233,7 @@ screenshotPinnedViewportRenderPlan(const ScreenshotPinnedViewportExportSource& s
             plan.outputPixelRect = plan.resultLayout.outputRect;
         }
     }
-    if (plan.composeVisibleOnly && source.documentSession.isEmpty() &&
+    if (plan.composeVisibleOnly && source.canvas.document.isEmpty() &&
         source.textAnnotations.empty() && !source.recognitionOverlay &&
         source.presentationImage.isNull() &&
         !sharesNativePinnedBackground(source, plan.renderCanvasRect, plan.renderPixelSize)) {
@@ -306,7 +261,7 @@ QImage renderPinnedDrawing(const ScreenshotPinnedViewportExportSource& source,
                            const std::function<bool()>& cancelled) {
     SnowCanvasRuntime runtime(
         SnowCanvasRuntimeConfig{snow_shot::presentation::screenshotCanvasStyleDefaults()});
-    if (!runtime.isValid() || !runtime.restoreDocumentSession(source.documentSession) ||
+    if (!runtime.isValid() || !runtime.restoreRenderSnapshot(source.canvas) ||
         (cancelled && cancelled()))
         return {};
     QSize pixelSize = plan.renderPixelSize;
@@ -365,7 +320,7 @@ QImage renderPinnedViewport(const ScreenshotPinnedViewportExportSource& source,
          donors.front().canvasRect != source.backgroundCanvasRect ||
          !donors.front().coverage.isEmpty());
     const bool needsBackground =
-        source.documentSession.isEmpty() || !source.documentToCanvas.isIdentity() ||
+        source.canvas.document.isEmpty() || !source.documentToCanvas.isIdentity() ||
         source.resultStyle.region || separateBackdrop || !source.presentationImage.isNull();
     QImage background;
     if (needsBackground) {
@@ -382,7 +337,7 @@ QImage renderPinnedViewport(const ScreenshotPinnedViewportExportSource& source,
             return {};
     }
     QImage content;
-    if (source.documentSession.isEmpty()) {
+    if (source.canvas.document.isEmpty()) {
         content = std::move(background);
     } else if (source.resultStyle.region) {
         auto composed = ScreenshotResultCompositor::compose(background, source.resultStyle);

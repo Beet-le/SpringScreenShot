@@ -2,7 +2,7 @@
 #define SNOW_SHOT_PRESENTATION_SCREENSHOTTOOLPALETTESTYLECOMPONENTS_H
 
 #include "screenshottoolpalettebuttons.h"
-#include "snow_draw_engine_qt/snow_canvas_types.h"
+#include "snow_draw_qt/snow_canvas_types.h"
 
 #include <QColor>
 #include <QMetaObject>
@@ -182,6 +182,9 @@ class ScreenshotToolPaletteColorEditor final : public ScreenshotToolPaletteStyle
                 const std::function<void(const QColor&)>& commitColor,
                 const std::function<void(const QColor&)>& previewColor);
     void update(const QColor& color, bool mixed);
+    [[nodiscard]] adqt::widgets::AdColorPicker* picker() const {
+        return m_picker;
+    }
     void updateRenderingStyle(SnowCanvasStrokeRenderingStyle style, bool mixed, bool enabled);
     void refreshMetrics(const ScreenshotToolPaletteButtonMetrics& metrics) override;
     [[nodiscard]] bool isInteracting() const override {
@@ -316,64 +319,6 @@ class ScreenshotToolPaletteFillEditor final : public ScreenshotToolPaletteStyleE
     std::shared_ptr<bool> m_handlingChange;
 };
 
-struct ScreenshotToolPaletteWidthColorEditorConfig {
-    QString accessibleName;
-    QString popupObjectName;
-    QString widthRowObjectName;
-    QString colorRowObjectName;
-    QVector<double> widthValues;
-    QVector<QColor> colorValues;
-    ScreenshotToolPaletteColorPresetSource presetSource =
-        ScreenshotToolPaletteColorPresetSource::Fixed;
-    std::function<ScreenshotToolPaletteTranslationText(double value)> widthTooltip;
-    std::function<ScreenshotToolPaletteTranslationText(const QColor& color)> colorTooltip;
-    bool observePopup = false;
-};
-
-// Combined width and color editor: a stroke-width preview trigger whose
-// picker popup carries a width preset row and a color preset row. Shared by
-// the rectangle-highlight and text stroke editors.
-class ScreenshotToolPaletteWidthColorEditor final
-    : public ScreenshotToolPaletteStyleEditorComponent {
-  public:
-    void build(QBoxLayout* layout, QWidget* parent, QObject* receiver,
-               const ScreenshotToolPaletteWidthColorEditorConfig& config, double initialWidth,
-               const QColor& initialColor, const std::function<void(double)>& setWidth,
-               const std::function<void(const QColor&)>& setColor,
-               const ScreenshotToolPaletteEditorServices& services,
-               const ScreenshotToolPaletteButtonMetrics& metrics);
-    void rebind(const ScreenshotToolPaletteWidthColorEditorConfig& config,
-                const std::function<void(double)>& setWidth,
-                const std::function<void(const QColor&)>& setColor);
-    void update(double width, const QColor& color, bool widthMixed, bool colorMixed);
-    void refreshMetrics(const ScreenshotToolPaletteButtonMetrics& metrics) override;
-    [[nodiscard]] bool isInteracting() const override {
-        return m_handlingChange != nullptr && *m_handlingChange;
-    }
-    void resetPopupMetrics(const ScreenshotToolPaletteButtonMetrics& metrics) override;
-    [[nodiscard]] adqt::widgets::AdColorPicker* picker() const {
-        return m_picker;
-    }
-    void release() override;
-
-  private:
-    void ensurePopupContent(const ScreenshotToolPaletteButtonMetrics& metrics);
-
-    adqt::widgets::AdColorPicker* m_picker = nullptr;
-    ColorPickerTrigger* m_trigger = nullptr;
-    QVector<adqt::widgets::AdButton*> m_widthButtons;
-    QVector<double> m_widthValues;
-    ScreenshotToolPaletteColorPresets m_colorButtons;
-    ScreenshotToolPaletteWidthColorEditorConfig m_config;
-    double m_currentWidth = 0.0;
-    QColor m_currentColor;
-    bool m_widthMixed = false;
-    bool m_colorMixed = false;
-    std::shared_ptr<std::function<void(double)>> m_setWidth;
-    std::shared_ptr<std::function<void(const QColor&)>> m_setColor;
-    std::shared_ptr<bool> m_handlingChange;
-};
-
 struct ScreenshotToolPaletteNumericPresetEditorConfig {
     ScreenshotToolPaletteNumericSliderConfig slider;
 
@@ -388,8 +333,7 @@ struct ScreenshotToolPaletteNumericPresetEditorConfig {
 
 // The shared size editor: a summary button plus value presets. Renders as a
 // stroke-width preview row or an S/M/L/XL icon row depending on the config.
-// Shared by the shape/arrow stroke widths and the pen-highlight/pen-filter
-// widths.
+// Used in the sub-toolbar and in outline popups.
 class ScreenshotToolPaletteNumericPresetEditor final
     : public ScreenshotToolPaletteStyleEditorComponent {
   public:
@@ -409,12 +353,77 @@ class ScreenshotToolPaletteNumericPresetEditor final
     }
 
   private:
+    friend class ScreenshotToolPaletteWidthColorEditor;
+
+    void buildInRow(QBoxLayout* layout, QWidget* parent, QObject* receiver,
+                    const ScreenshotToolPaletteNumericPresetEditorConfig& config,
+                    double initialValue, const std::function<void(double)>& setValue,
+                    const ScreenshotToolPaletteButtonMetrics& metrics);
+
     adqt::widgets::AdButton* m_summary = nullptr;
     QVector<adqt::widgets::AdButton*> m_presets;
     QVector<double> m_values;
     std::shared_ptr<std::function<void()>> m_cycleValue;
     std::shared_ptr<std::function<void(double)>> m_setValue;
-    bool m_strokePreview = false;
+};
+
+struct ScreenshotToolPaletteWidthColorEditorConfig {
+    const char* accessibleName = nullptr;
+    const char* widthPresetTooltip = nullptr;
+    QString popupObjectName;
+    QString widthRowObjectName;
+    QString colorRowObjectName;
+    QVector<double> widthValues;
+    QVector<QColor> colorValues;
+    ScreenshotToolPaletteColorPresetSource presetSource =
+        ScreenshotToolPaletteColorPresetSource::Fixed;
+    std::function<ScreenshotToolPaletteTranslationText(const QColor& color)> colorTooltip;
+    bool observePopup = false;
+};
+
+// Text, Arrow and Rectangle Highlight share an outlined T preview. The popup
+// edits the outline width and color, while the tool supplies the T's fill.
+class ScreenshotToolPaletteWidthColorEditor final
+    : public ScreenshotToolPaletteStyleEditorComponent {
+  public:
+    void build(QBoxLayout* layout, QWidget* parent, QObject* receiver,
+               const ScreenshotToolPaletteWidthColorEditorConfig& config, double initialWidth,
+               const QColor& initialColor, const std::function<void(double)>& setWidth,
+               const std::function<void(const QColor&)>& setColor,
+               const ScreenshotToolPaletteEditorServices& services,
+               const ScreenshotToolPaletteButtonMetrics& metrics);
+    void rebind(const ScreenshotToolPaletteWidthColorEditorConfig& config,
+                const std::function<void(double)>& setWidth,
+                const std::function<void(const QColor&)>& setColor);
+    void update(double width, const QColor& color, bool widthMixed, bool colorMixed);
+    void updatePreviewFill(const QColor& color, bool mixed);
+    void refreshMetrics(const ScreenshotToolPaletteButtonMetrics& metrics) override;
+    [[nodiscard]] bool isInteracting() const override {
+        return m_handlingChange != nullptr && *m_handlingChange;
+    }
+    void resetPopupMetrics(const ScreenshotToolPaletteButtonMetrics& metrics) override;
+    [[nodiscard]] adqt::widgets::AdColorPicker* picker() const {
+        return m_picker;
+    }
+    void release() override;
+
+  private:
+    void ensurePopupContent(const ScreenshotToolPaletteButtonMetrics& metrics);
+    ScreenshotToolPaletteNumericPresetEditorConfig widthPresetConfig() const;
+    void bindWidthWheel(QWidget* target);
+
+    adqt::widgets::AdColorPicker* m_picker = nullptr;
+    ColorPickerTrigger* m_trigger = nullptr;
+    ScreenshotToolPaletteNumericPresetEditor m_widthEditor;
+    ScreenshotToolPaletteColorPresets m_colorButtons;
+    ScreenshotToolPaletteWidthColorEditorConfig m_config;
+    double m_currentWidth = 0.0;
+    QColor m_currentColor;
+    bool m_widthMixed = false;
+    bool m_colorMixed = false;
+    std::function<void(double)> m_setWidth;
+    std::shared_ptr<std::function<void(const QColor&)>> m_setColor;
+    std::shared_ptr<bool> m_handlingChange;
 };
 
 struct ScreenshotToolPaletteFontEditorConfig {

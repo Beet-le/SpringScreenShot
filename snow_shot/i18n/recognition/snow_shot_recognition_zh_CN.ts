@@ -97,6 +97,10 @@
             <translation>条码识别失败</translation>
         </message>
         <message>
+            <source>Hardware acceleration failed. Text recognition will use the CPU until Snow Shot restarts</source>
+            <translation>硬件加速失败。重启 Snow Shot 前，文本识别将使用 CPU</translation>
+        </message>
+        <message>
             <source>Select an area to recognize</source>
             <translation>选择要识别的区域</translation>
         </message>
@@ -154,6 +158,10 @@
         <message>
             <source>Converting to Markdown</source>
             <translation>正在转换为 Markdown</translation>
+        </message>
+        <message>
+            <source>Could not render the translation image</source>
+            <translation>无法渲染翻译图片</translation>
         </message>
         <message>
             <source>Could not save the text recognition model</source>
@@ -278,6 +286,10 @@
         <message>
             <source>The selected recognition model is unavailable. Choose another model or retry</source>
             <translation>所选识别模型不可用。请选择其他模型或重试</translation>
+        </message>
+        <message>
+            <source>Translating text</source>
+            <translation>正在翻译文本</translation>
         </message>
         <message>
             <source>Translation failed</source>

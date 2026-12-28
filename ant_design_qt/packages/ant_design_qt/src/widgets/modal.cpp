@@ -849,6 +849,11 @@ class ModalOverlayWidget final : public QWidget {
       return true;
     }
     switch (msg->message) {
+      case WM_NCACTIVATE:
+        // Qt consumes this for frameless windows. Let Windows update the DWM shadow on
+        // blocked-owner clicks, but suppress native caption painting over our client area.
+        *result = DefWindowProcW(msg->hwnd, WM_NCACTIVATE, msg->wParam, -1);
+        return true;
       case WM_ENTERSIZEMOVE:
         setWindowInteractionActive(true);
         break;
@@ -2507,7 +2512,10 @@ void AdModal::ensureOverlay() {
 #endif
     overlay->setWindowTitle(windowTitle_.trimmed().isEmpty() ? tr("Modal")
                                                              : windowTitle_.trimmed());
-    overlay->setWindowIcon(windowIcon_);
+    // Leave QWidget's application icon inheritance in place until a window icon is supplied.
+    if (!windowIcon_.isNull()) {
+      overlay->setWindowIcon(windowIcon_);
+    }
     overlay->setWindowManagementButtons(windowMinimizeButtonVisible_,
                                         windowMaximizeButtonVisible_ && windowResizable_);
     overlay->setWindowModeModality(windowModality_, ownerWindow_);
@@ -3575,7 +3583,7 @@ AdModal::VisualStyle AdModal::resolveVisualStyle() const {
   const adqt::theme::ResolvedTheme resolved =
       themeManager.resolve(themeSourceWidget(), themeLogicalOwner());
   const adqt::theme::ThemeMapToken& map = resolved.values;
-  const adqt::theme::ThemeSeedToken& seed = resolved.config;
+  const adqt::theme::ThemeConfig& seed = resolved.config;
 
   const QWidget* referenceWidget = themeSourceWidget();
   const QFont baseFont = referenceWidget ? referenceWidget->font() : QApplication::font();

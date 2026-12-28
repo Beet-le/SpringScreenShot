@@ -1,8 +1,6 @@
 //! Bounded, cancellable preview. A single worker owns every decoder and audio device.
 use crate::ExportFormat;
-use crate::clip::{
-    ClipExportOptions, ClipExportOutcome, ClipExportPlan, ClipSource, ClipVolume, VideoReader,
-};
+use crate::clip::{ClipExportOutcome, ClipExportPlan, ClipSource, ClipVolume, VideoReader};
 use crate::error::{RecordingExportError, Result};
 use crate::tempo::RetimedAudioReader;
 use snow_core::cancellation::CancellationToken;
@@ -446,43 +444,11 @@ pub struct ClipExportTask {
     worker: Option<JoinHandle<()>>,
 }
 impl ClipExportTask {
-    pub fn start(
-        source: ClipSource,
-        range: snow_recording_model::TrimRange,
-        path: std::path::PathBuf,
-    ) -> Result<Self> {
-        Self::start_with_speed(source, range, path, PlaybackSpeed::default())
-    }
-
-    pub fn start_with_speed(
-        source: ClipSource,
-        range: snow_recording_model::TrimRange,
-        path: std::path::PathBuf,
-        speed: PlaybackSpeed,
-    ) -> Result<Self> {
-        Self::start_with_options(
-            source,
-            range,
-            path,
-            ClipExportOptions {
-                speed,
-                ..Default::default()
-            },
-        )
-    }
-
-    pub fn start_with_options(
-        source: ClipSource,
-        range: snow_recording_model::TrimRange,
-        path: std::path::PathBuf,
-        options: ClipExportOptions,
-    ) -> Result<Self> {
-        let plan = ClipExportPlan::new(Arc::new(source), range, &options)?;
-        Self::start_prepared(plan, path)
-    }
-
-    pub fn start_prepared(plan: ClipExportPlan, path: std::path::PathBuf) -> Result<Self> {
-        Self::spawn(move |token, progress| plan.materialize(&path, token, progress))
+    pub fn start_upgrade(plan: ClipExportPlan) -> Result<Self> {
+        Self::spawn(move |token, progress| {
+            plan.upgrade_original(token, progress)?;
+            Ok(ClipExportOutcome::ReusedSource)
+        })
     }
 
     pub fn start_delivery(
@@ -512,7 +478,7 @@ impl ClipExportTask {
         let progress = Arc::new(Mutex::new(ClipExportProgress::default()));
         let shared = Arc::clone(&progress);
         let worker = std::thread::Builder::new()
-            .name("snow-recording-trim-export".into())
+            .name("snow-recording-clip-export".into())
             .spawn(move || {
                 snow_core::qos::apply_current_thread();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -521,7 +487,9 @@ impl ClipExportTask {
                     })
                 }))
                 .unwrap_or_else(|_| {
-                    Err(RecordingExportError::Export("trim worker panicked".into()))
+                    Err(RecordingExportError::Export(
+                        "clip export worker panicked".into(),
+                    ))
                 });
                 let mut progress = shared.lock().unwrap_or_else(|e| e.into_inner());
                 match result {
@@ -567,10 +535,7 @@ impl Drop for ClipExportTask {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        ExportExecutionMode, ExportFormat, SoftwareH264Priority, StreamingEncoder,
-        StreamingEncoderConfig,
-    };
+    use crate::{ExportExecutionMode, ExportFormat, StreamingEncoder, StreamingEncoderConfig};
     use snow_recording_model::{VideoCodec, VideoEncodeConfig, VideoEncodingSpeed};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -608,7 +573,7 @@ mod tests {
             }
         }
         encoder.finish_at_duration_ms(1000).unwrap();
-        let source = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
         (directory, source)
     }
     fn playback_config(
@@ -623,9 +588,7 @@ mod tests {
             height: 24,
             fps: 10,
             codec: VideoCodec::H264,
-            prefer_hardware_h264: false,
             execution_mode: ExportExecutionMode::SoftwareOnly,
-            software_h264_priority: SoftwareH264Priority::X264First,
             video: VideoEncodeConfig {
                 quality: 90,
                 speed: VideoEncodingSpeed::UltraFast,
@@ -901,7 +864,7 @@ mod tests {
             .push(&config.audio[0].track_id, 0, &samples)
             .unwrap();
         encoder.finish(1_000_000, None).unwrap();
-        let source = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
         let audio = Arc::new(SinkState::default());
         let worker_audio = audio.clone();
         let playback = Playback::open_with(

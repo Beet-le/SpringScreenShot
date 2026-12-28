@@ -13,9 +13,9 @@
 #include <QFile>
 #include <QJsonDocument>
 
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
-#include "snow_draw_engine_qt/snow_canvas_image.h"
-#include "../../snow_draw_engine_qt/src/rendering/snow_canvas_export.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_image.h"
+#include "../../snow_draw_qt/src/rendering/snow_canvas_export.h"
 #include "../../test-support/virtualmemory.h"
 
 #include <QCoreApplication>
@@ -36,6 +36,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -1902,6 +1903,11 @@ void fileEncodingsCoalesceAndNormalizeOptions() {
     }
 }
 
+QByteArray readExportFile(const QString& path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+
 void automaticSaveRetriesANameTakenDuringEncoding() {
     QTemporaryDir output;
     require(output.isValid(), "create an automatic save destination");
@@ -1909,10 +1915,6 @@ void automaticSaveRetriesANameTakenDuringEncoding() {
         QFile file(path);
         return file.open(QIODevice::WriteOnly | QIODevice::NewOnly) &&
                file.write(contents.data(), contents.size()) == contents.size();
-    };
-    const auto read = [](const QString& path) {
-        QFile file(path);
-        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
     };
     const auto occupied = output.filePath(QStringLiteral("Race_1.png"));
     require(write(output.filePath(QStringLiteral("Race.png")), "existing"),
@@ -1935,10 +1937,10 @@ void automaticSaveRetriesANameTakenDuringEncoding() {
     auto saved = ScreenshotImageFileService::saveAutomatically(
         rows, {output.path()}, ScreenshotImageFileFormat::Png, QStringLiteral("Race"),
         QDateTime::currentDateTime(), {}, {}, {}, true);
-    require(placed && saved.succeeded() && read(occupied) == "batch export" &&
+    require(placed && saved.succeeded() && readExportFile(occupied) == "batch export" &&
                 saved.path == output.filePath(QStringLiteral("Race_2.png")) &&
                 QImage(saved.path).pixelColor(0, 0) == Qt::cyan && saved.reader &&
-                saved.reader->readAll() == read(saved.path),
+                saved.reader->readAll() == readExportFile(saved.path),
             "automatic save retries the filename with its completed bytes and retained reader");
 }
 
@@ -1951,35 +1953,54 @@ void stagedFilesPublishExclusivelyWithBoundedFallback() {
         require(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size(),
                 "create immutable staged fixture");
     }
-    for (const bool link : {true, false}) {
-        const auto destination =
-            directory.filePath(link ? QStringLiteral("linked") : QStringLiteral("copied"));
-        QString error;
-        require(screenshot_export_file_transfer::publishExclusive(source, destination, {}, &error,
-                                                                  link),
-                "exclusive staged publication succeeds");
-        QFile file(destination);
-        require(file.open(QIODevice::ReadOnly) && file.readAll() == bytes &&
-                    QFileInfo::exists(source),
-                "published bytes match and staging survives for companion rollback");
-        require(!screenshot_export_file_transfer::publishExclusive(source, destination, {}, &error,
-                                                                   link),
-                "existing destinations cannot be overwritten by either transfer path");
-        file.close();
-        require(file.remove(), "published fixture can be removed independently");
-        int checkpoints = 0;
-        bool visibleDuringCopy = false;
-        require(!screenshot_export_file_transfer::publishExclusive(
-                    source, destination,
-                    [&] {
-                        visibleDuringCopy |= QFileInfo::exists(destination);
-                        return ++checkpoints >= 4;
-                    },
-                    &error, false) &&
-                    !visibleDuringCopy && !QFileInfo::exists(destination),
-                "the destination is private throughout a cancellable fallback copy");
-        require(QFileInfo(source).size() == bytes.size(), "cancelled transfer preserves staging");
+    namespace transfer = screenshot_export_file_transfer;
+    const auto destination = directory.filePath(QStringLiteral("exported"));
+    const auto clipboard = directory.filePath(QStringLiteral("clipboard"));
+    const auto stagedFiles = [&] {
+        return QDir(directory.path())
+            .entryList({QStringLiteral(".snow-shot-*")}, QDir::Files | QDir::Hidden);
+    };
+    bool sawStaging = false;
+    bool visibleDuringCopy = false;
+    const auto interrupted = transfer::publishExclusive(source, destination, [&] {
+        visibleDuringCopy |= QFileInfo::exists(destination);
+        sawStaging |= !stagedFiles().isEmpty();
+        return sawStaging;
+    });
+    require(!interrupted.success && sawStaging && !visibleDuringCopy && stagedFiles().isEmpty() &&
+                !QFileInfo::exists(destination) && readExportFile(source) == bytes,
+            "cancellation removes only the staging file and never exposes partial content");
+
+    require(transfer::publishExclusive(source, destination, {}).success &&
+                readExportFile(destination) == bytes && stagedFiles().isEmpty(),
+            "publish an independent copy of the completed encoding");
+    QFile edited(destination);
+    require(edited.open(QIODevice::WriteOnly) && edited.write("edited") == 6,
+            "edit the user-visible file");
+    edited.close();
+    require(transfer::publishExclusive(source, destination, {}).conflict &&
+                readExportFile(destination) == QByteArrayLiteral("edited") &&
+                readExportFile(source) == bytes,
+            "editing the exported file leaves the cache intact and retry cannot overwrite it");
+
+    require(!transfer::publishClipboardFile(source, clipboard, [] { return true; }).success &&
+                !QFileInfo::exists(clipboard),
+            "a cancelled clipboard export creates no link");
+    require(transfer::publishClipboardFile(source, clipboard, {}).success &&
+                transfer::publishClipboardFile(source, clipboard, {}).conflict,
+            "clipboard publication claims its own filename exclusively");
+    std::error_code error;
+    const auto original = QFileInfo(source).filesystemFilePath();
+    const QFileInfo probe(directory.filePath(QStringLiteral("probe")));
+    std::filesystem::create_hard_link(original, probe.filesystemFilePath(), error);
+    if (!error) {
+        require(
+            std::filesystem::equivalent(original, QFileInfo(clipboard).filesystemFilePath(), error),
+            "clipboard publication reuses the encoding when the volume supports hard links");
+        require(QFile::remove(probe.filePath()), "remove test link");
     }
+    require(QFile::remove(source) && readExportFile(clipboard) == bytes,
+            "the clipboard file survives removal of the editor cache");
 }
 
 ScreenshotExportSource sharedEncodingSource(const QImage& image, bool loaded) {
@@ -3509,8 +3530,8 @@ void pinnedTextAnnotationsExportBelowOrdinaryDrawingAndInsideCrop() {
     QObject receiver;
     for (const bool drawing : {false, true}) {
         for (const bool crop : {false, true}) {
-            ScreenshotPinnedViewportExportSource source{drawing ? runtime.serializeDocumentSession()
-                                                                : QByteArray{},
+            ScreenshotPinnedViewportExportSource source{drawing ? runtime.captureRenderSnapshot()
+                                                                : SnowCanvasRenderSnapshot{},
                                                         background,
                                                         QRectF(0, 0, 80, 60),
                                                         background.size(),
@@ -3574,7 +3595,7 @@ void pinnedTextAnnotationsProjectAtOutputResolutionAndKeepDonorsPristine() {
             for (const bool annotated : {false, true}) {
                 for (const qreal scale : {0.5, 1.0, 2.0}) {
                     ScreenshotPinnedViewportExportSource source{
-                        drawing ? runtime.serializeDocumentSession() : QByteArray{},
+                        drawing ? runtime.captureRenderSnapshot() : SnowCanvasRenderSnapshot{},
                         background,
                         canvas,
                         QSize(qRound(canvas.width() * scale), qRound(canvas.height() * scale)),
@@ -3652,7 +3673,7 @@ void backgroundOverlaysPreserveFilteringAndCancellation() {
             prepared = renderScreenshotTextAnnotations(prepared, full, marks);
             const auto expected = runtime.renderToImage(full, size, {{background, full}}, prepared);
             ScreenshotPinnedViewportExportSource source{
-                runtime.serializeDocumentSession(), background, full, size, {}, {}, 1};
+                runtime.captureRenderSnapshot(), background, full, size, {}, {}, 1};
             source.textAnnotations = marks;
             snow_canvas_export::resetDiagnosticsForCurrentThread();
             const auto actual = renderScreenshotPinnedViewport(source);
@@ -3699,8 +3720,8 @@ void styledPinnedTextAnnotationsKeepTheirFullSourceOrigin() {
     for (const bool drawing : {false, true}) {
         SnowCanvasRuntime runtime;
         for (const bool shaped : {false, true}) {
-            ScreenshotPinnedViewportExportSource source{drawing ? runtime.serializeDocumentSession()
-                                                                : QByteArray{},
+            ScreenshotPinnedViewportExportSource source{drawing ? runtime.captureRenderSnapshot()
+                                                                : SnowCanvasRenderSnapshot{},
                                                         background,
                                                         QRectF(0, 0, 80, 60),
                                                         background.size(),
@@ -3741,8 +3762,8 @@ void styledPinnedTextAnnotationsKeepTheirFullSourceOrigin() {
 
 void pinnedViewportSourceRendersExpectedPixels() {
     SnowCanvasRuntime runtime;
-    const QByteArray session = runtime.serializeDocumentSession();
-    require(!session.isEmpty(), "runtime session could not be serialized");
+    const auto session = runtime.captureRenderSnapshot();
+    require(!session.document.isEmpty(), "runtime session could not be serialized");
     QImage background(QSize(64, 48), QImage::Format_ARGB32_Premultiplied);
     background.fill(QColor(12, 24, 36, 255));
     ScreenshotPinnedViewportExportSource source{
@@ -3790,7 +3811,7 @@ void pinnedRegionExportPreservesGapAnnotations() {
                 style = ScreenshotResultCompositor::scaledStyle(style, scale);
                 const QSize pixels(qRound(120 * scale), qRound(80 * scale));
                 ScreenshotExportArtifact artifact(
-                    ScreenshotExportSource::fromPinnedViewport({runtime.serializeDocumentSession(),
+                    ScreenshotExportSource::fromPinnedViewport({runtime.captureRenderSnapshot(),
                                                                 background,
                                                                 QRectF(100, -70, 120, 80),
                                                                 pixels,
@@ -4187,7 +4208,7 @@ void pinnedViewportExportsReleaseImportedSnapshots() {
             QImage background(64, 48, QImage::Format_ARGB32_Premultiplied);
             background.fill(Qt::green);
             ScreenshotPinnedViewportExportSource source{
-                serializedDocument ? runtime.serializeDocumentSession() : QByteArray{},
+                serializedDocument ? runtime.captureRenderSnapshot() : SnowCanvasRenderSnapshot{},
                 std::move(background),
                 QRectF(0, 0, 64, 48),
                 QSize(64, 48),

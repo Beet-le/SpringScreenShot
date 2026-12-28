@@ -2,7 +2,7 @@
 #include "snow_shot/presentation/screenshotencodingsettings.h"
 #include "snow_shot/presentation/screenshothidpiimagescaling.h"
 #include "snow_shot/runtime/runtimeactivitytracker.h"
-#include "snow_draw_engine_qt/snow_canvas_image.h"
+#include "snow_draw_qt/snow_canvas_image.h"
 
 #include "snowimageqtcodec.h"
 #include "screenshotexportmemory_p.h"
@@ -298,17 +298,20 @@ ScreenshotExportSource::fromArtifact(std::shared_ptr<ScreenshotExportArtifact> a
     ScreenshotExportSource source;
     source.m_clipboardPlacement = artifact->clipboardPlacement();
     source.m_clipboardAppearance = artifact->clipboardAppearance();
+    source.m_imagePinPlacement = artifact->imagePinPlacement();
     source.m_rowSourceLoader = [artifact = std::move(artifact)](QObject* receiver, auto complete) {
         return artifact->requestRowSource(receiver, std::move(complete));
     };
     return source;
 }
 
-ScreenshotExportSource ScreenshotExportSource::fromRowSourceLoader(RowSourceLoader loader,
-                                                                   qint64 maximumImagePixels) {
+ScreenshotExportSource
+ScreenshotExportSource::fromRowSourceLoader(RowSourceLoader loader, qint64 maximumImagePixels,
+                                            std::optional<ImagePinPlacement> pinPlacement) {
     ScreenshotExportSource source;
     source.m_rowSourceLoader = std::move(loader);
     source.m_maximumImagePixels = maximumImagePixels;
+    source.m_imagePinPlacement = std::move(pinPlacement);
     return source;
 }
 
@@ -1513,6 +1516,12 @@ void ScreenshotExportArtifact::completePng(int compressionLevel,
     }
 }
 
+std::optional<ScreenshotExportSource::ImagePinPlacement>
+ScreenshotExportArtifact::imagePinPlacement() const {
+    assertOwnerThread();
+    return m_impl->source.m_imagePinPlacement;
+}
+
 std::optional<ScreenshotClipboardPlacement> ScreenshotExportArtifact::clipboardPlacement() const {
     assertOwnerThread();
     QMutexLocker lock(&m_impl->mutex);
@@ -1741,8 +1750,10 @@ bool ScreenshotExportArtifact::requestPreparedFileWriter(QObject* receiver,
                                             source->rows.size, format, encoding, 0)
                                       : qint64{1024 * 1024};
             writer.write = [source = std::move(source), format, encoding,
-                            pdf](const QString& path, const std::function<bool()>& cancelled,
-                                 bool retainFile) {
+                            pdf](const QString& path, const QString& fileName,
+                                 const std::function<bool()>& cancelled, bool retainFile) mutable {
+                if (format == ScreenshotImageFileFormat::Pdf)
+                    pdf.title = QFileInfo(fileName).completeBaseName();
                 if (source->png.isValid())
                     return ScreenshotImageFileService::write(source->png, path, cancelled,
                                                              retainFile);
@@ -1799,8 +1810,9 @@ bool ScreenshotExportArtifact::requestSaveToPath(QObject* receiver, QString path
                         QStringLiteral("The screenshot save was cancelled"));
                 }
                 Q_UNUSED(keepAlive);
-                auto saved =
-                    write(path, [&] { return cancellation.isCancellationRequested(); }, retainFile);
+                auto saved = write(
+                    path, QFileInfo(path).fileName(),
+                    [&] { return cancellation.isCancellationRequested(); }, retainFile);
                 if (!saved.succeeded()) {
                     return ScreenshotExportTaskResult::failure(
                         cancellation.isCancellationRequested()

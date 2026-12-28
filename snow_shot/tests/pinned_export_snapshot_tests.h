@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "translation_image_copy_test_support.h"
 #include <cmath>
 
 namespace {
@@ -262,8 +263,8 @@ void pinnedAnimationAndTextScalingEffect() {
     original.text = QStringLiteral("Pin me");
     original.textStyle = snow_shot::storage::PinnedTextStyle{};
     original.textStyle->fontFamily = QApplication::font().family();
-    const auto text =
-        ScreenshotClipboardContentReader::renderOriginalText(original, 1.0, Qt::white);
+    const auto text = ScreenshotClipboardContentReader::renderOriginalText(
+        original, 1.0, {.baseColor = Qt::white});
     require(text && text->isFormattedText(), "prepare actual clipboard text for pinning");
     auto& textPin = fixture.add({20, 25}, text->image.size(), [&](auto& config) {
         config.imageSource = ScreenshotImageSource::fromImage(text->image, config.canvasSourceRect);
@@ -482,9 +483,11 @@ void pinnedDrawingExportProcessing() {
     for (const bool styled : {false, true}) {
         require(settings.setIgnoredExportImageProcessing({}), "start with the displayed rotation");
         auto& window = fixture.add({45, 65}, QSize(120, 80), [styled](auto& config) {
-            if (styled)
-                config.resultStyle.region =
-                    QRegion(0, 0, 120, 80).subtracted(QRect(30, 25, 20, 20));
+            if (styled) {
+                ScreenshotResultStyle style;
+                style.region = QRegion(0, 0, 120, 80).subtracted(QRect(30, 25, 20, 20));
+                composePinBackground(config, style);
+            }
         });
         ScreenshotLivePinnedWindowTestAccess::command(window, QStringLiteral("rotate_clockwise"));
         require(
@@ -793,7 +796,7 @@ void pinnedCapturedPresentationReplacesDonor() {
                  R"({"version":1,"operations":[{"type":"rectangle","bounds":[10,10,12,12],"style":{"stroke":[0,255,0,255],"fill":[0,255,0,255]}}]})")
              .isEmpty(),
         "captured presentation fixture contains a drawing annotation");
-    source.documentSession = runtime.serializeDocumentSnapshot();
+    source.canvas = runtime.captureRenderSnapshot();
     const auto annotated = renderScreenshotPinnedViewport(source);
     require(!annotated.isNull() && annotated.pixelColor(45, 20).alpha() == 0,
             "drawing over a captured presentation preserves its transparent regions");
@@ -1224,9 +1227,7 @@ void pinnedTranslatedImageExportProcessing() {
     require(session && session->activateCachedTextTranslation(),
             "show the saved original-image translation using the pin's clipboard action");
     const auto copyPixels = [session] {
-        const auto data = session->recognitionClipboardMimeData();
-        require(data && data->hasImage(), "translation copy produces clipboard image data");
-        return qvariant_cast<QImage>(data->imageData());
+        return translation_tests::prepareClipboardImage(*session);
     };
     const auto baseCopy = copyPixels();
     require(baseCopy.size() == QSize(180, 320) && baseCopy.pixelColor(0, 0).alpha() == 153,

@@ -14,6 +14,7 @@
 #include <QPoint>
 #include <QRect>
 #include <QWidget>
+#include <QWindow>
 #include <QHash>
 #include <QAbstractNativeEventFilter>
 
@@ -33,38 +34,9 @@ namespace snow_shot::platform::windows {
 namespace {
 constexpr int SHADOW_BOTTOM_MARGIN = 1;
 constexpr int RESIZE_BORDER_WIDTH = 5;
-constexpr DWORD WINDOWS_10_2004_BUILD = 19041;
-
-using RtlGetVersionFn = LONG(WINAPI*)(PRTL_OSVERSIONINFOW);
 
 HWND toNativeHwnd(WId windowId) {
     return reinterpret_cast<HWND>(windowId); // NOLINT(performance-no-int-to-ptr)
-}
-
-bool supportsExcludeFromCapture() {
-    static const bool supported = []() {
-        const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-        if (ntdll == nullptr) {
-            return false;
-        }
-
-        const auto rtlGetVersion =
-            reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion"));
-        if (rtlGetVersion == nullptr) {
-            return false;
-        }
-
-        RTL_OSVERSIONINFOW version{};
-        version.dwOSVersionInfoSize = sizeof(version);
-        if (rtlGetVersion(&version) != 0) {
-            return false;
-        }
-
-        return version.dwMajorVersion > 10 ||
-               (version.dwMajorVersion == 10 && version.dwMinorVersion == 0 &&
-                version.dwBuildNumber >= WINDOWS_10_2004_BUILD);
-    }();
-    return supported;
 }
 
 bool adjustClientRectForMaximizedWindow(const MSG* msg, qintptr* result) {
@@ -238,18 +210,10 @@ void bringWindowToForeground(QWidget* window) {
     SetForegroundWindow(hwnd);
 }
 
-bool supportsWindowCaptureExclusion() {
-    return supportsExcludeFromCapture();
-}
-
 bool setWindowExcludedFromCapture(QWidget* window, bool excluded) {
     if (window == nullptr || QGuiApplication::platformName() != QStringLiteral("windows")) {
         return false;
     }
-    if (excluded && !supportsExcludeFromCapture()) {
-        return false;
-    }
-
     window = window->window();
     const DWORD affinity = excluded ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE;
     const auto version = QOperatingSystemVersion::current();
@@ -509,6 +473,16 @@ bool handleNativeWindowEvent(QWidget* titleBar, void* message, qintptr* result) 
 } // namespace snow_shot::platform::windows
 
 namespace snow_shot::platform {
+bool disableWindowTransitionsForCapture(QWidget* window) {
+    if (!window || !window->isWindow() || !window->internalWinId() ||
+        QGuiApplication::platformName() != QStringLiteral("windows"))
+        return false;
+    const HWND hwnd = windows::toNativeHwnd(window->internalWinId());
+    const BOOL disabled = TRUE;
+    return SUCCEEDED(
+        DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disabled, sizeof(disabled)));
+}
+
 bool setWindowExcludedFromCapture(QWidget* window, bool excluded) {
     return windows::setWindowExcludedFromCapture(window, excluded);
 }

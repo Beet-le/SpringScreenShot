@@ -28,7 +28,7 @@ struct ScreenshotScrollingCaptureControllerContext {
     // When enabled the overlay and the screenshot toolbar stay capturable, so
     // they appear in the stitched scrolling screenshot.
     std::function<bool()> captureUiInScrollingScreenshot = []() { return false; };
-    std::function<void(snow_shot::CaptureFailure::Kind)> captureFailed = {};
+    std::function<void(const snow_shot::CaptureFailure&)> captureFailed = {};
     std::function<bool()> presentationSuppressed = [] { return false; };
     // Uses the stitcher's default limit when omitted.
     std::optional<std::uint64_t> maxOutputPixels = std::nullopt;
@@ -59,10 +59,12 @@ class ScreenshotScrollingCaptureController final : public QObject {
     // Keep the capture source paused while the editor loads, including after snapshot acquisition.
     void setImageEditingPaused(bool paused);
     void setAutoScroll(bool enabled);
+    void setAutoScrollReversed(bool reversed);
     void setAutoScrollIntervalMs(int milliseconds);
     [[nodiscard]] QJsonObject state() const;
     [[nodiscard]] bool setTrimRange(int start, int end);
     [[nodiscard]] bool moveSelection(QPoint offset);
+    [[nodiscard]] bool canScrollOnce() const;
     // Acknowledges native input dispatch; capture continues asynchronously.
     [[nodiscard]] QJsonObject scrollOnce(const QString& direction, QString* error);
     [[nodiscard]] bool beginSelectionMove(ScreenshotScrollingRecognitionMode axis,
@@ -83,6 +85,7 @@ class ScreenshotScrollingCaptureController final : public QObject {
 
   signals:
     void stateChanged();
+    void viewportMoved();
 
   private:
     friend class ScreenshotControllerTestAccess;

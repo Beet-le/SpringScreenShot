@@ -2,7 +2,9 @@
 #define SNOW_SHOT_PRESENTATION_SCREENSHOTTOOLPALETTEBUTTONS_H
 
 #include "icon_core.h"
-#include "snow_draw_engine_qt/snow_canvas_types.h"
+#include "snow_shot/presentation/components/colorswatchbutton.h"
+#include "snow_shot/presentation/screenshotwheelinput.h"
+#include "snow_draw_qt/snow_canvas_types.h"
 #include "widgets/button.h"
 
 #include <QColor>
@@ -16,6 +18,7 @@
 
 #include <functional>
 #include <optional>
+#include <variant>
 
 class QAbstractButton;
 class QPaintEvent;
@@ -25,7 +28,6 @@ class QLabel;
 class QObject;
 class QStandardItem;
 class QWidget;
-class QWheelEvent;
 
 namespace adqt::widgets {
 class AdPopover;
@@ -64,6 +66,10 @@ struct ScreenshotToolPaletteSliderEditor {
     int baseSliderWidth = 0;
 };
 
+// Relative commands apply signed steps to a model that may be ahead of presentation.
+using PaletteSliderWheel =
+    std::variant<snow_shot::presentation::WheelStepPolicy, std::function<void(int)>>;
+
 struct ScreenshotToolPaletteSliderEditorConfig {
     QString iconObjectName;
     QString sliderObjectName;
@@ -73,6 +79,8 @@ struct ScreenshotToolPaletteSliderEditorConfig {
     int initialValue = 0;
     int baseIconSize = 0;
     int baseSliderWidth = 96;
+    PaletteSliderWheel wheel = snow_shot::presentation::WheelStepPolicy::additive(1);
+    bool wheelIncludesIcon = false;
 };
 
 inline constexpr int kScreenshotToolPaletteSelectWidth = 128;
@@ -85,7 +93,6 @@ struct ScreenshotToolPaletteSelectEditor {
 struct ScreenshotToolPaletteSelectEditorConfig {
     QString objectName;
     QString accessibleName;
-    QString tooltip;
     QString placeholder;
     int baseWidth = kScreenshotToolPaletteSelectWidth;
     bool searchEnabled = false;
@@ -172,6 +179,11 @@ createScreenshotToolPaletteSliderEditor(QBoxLayout* layout, QWidget* parent,
                                         const ScreenshotToolPaletteSliderEditorConfig& config,
                                         const ScreenshotToolPaletteButtonMetrics& metrics);
 
+[[nodiscard]] ScreenshotToolPaletteSliderEditor
+rebindScreenshotToolPaletteSliderEditor(QWidget* root,
+                                        const ScreenshotToolPaletteSliderEditorConfig& config,
+                                        const ScreenshotToolPaletteButtonMetrics& metrics);
+
 void configureScreenshotToolPaletteSliderEditor(ScreenshotToolPaletteSliderEditor& editor,
                                                 const ScreenshotToolPaletteButtonMetrics& metrics);
 
@@ -206,19 +218,22 @@ class StrokeWidthPreviewButton final : public StylePreviewButton {
     }
     void setActiveStrokeWidth(bool active);
     void setMixed(bool mixed);
-    void setTextFallbackEnabled(bool enabled);
+    void setSummary(bool enabled);
     void setPhysicalScale(qreal scale);
     void commitControlScale(const adqt::widgets::AdControlScaleContext& context) override;
 
   protected:
+    void changeEvent(QEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
 
   private:
+    void updateAccessibleWidth();
+
     double m_strokeWidth;
     qreal m_physicalScale = 1.0;
     bool m_active = false;
     bool m_mixed = false;
-    bool m_textFallbackEnabled = false;
+    bool m_summary = false;
 };
 
 class NumericValuePreviewButton final : public StylePreviewButton {
@@ -253,35 +268,6 @@ class NumericValuePreviewButton final : public StylePreviewButton {
     bool m_strokeWidthPreviewEnabled = false;
 };
 
-class ColorSwatchButton : public adqt::widgets::AdButton {
-  public:
-    explicit ColorSwatchButton(QWidget* parent = nullptr);
-
-    void setSwatchColor(const QColor& color);
-    void setSwatchBorderVisible(bool visible);
-    void setPhysicalScale(qreal scale);
-    void commitControlScale(const adqt::widgets::AdControlScaleContext& context) override;
-    [[nodiscard]] QColor swatchColor() const;
-
-  protected:
-    void paintEvent(QPaintEvent* event) override;
-
-    [[nodiscard]] qreal swatchPhysicalScale() const;
-
-  private:
-    QColor m_color;
-    qreal m_physicalScale = 1.0;
-    bool m_swatchBorderVisible = true;
-};
-
-class ColorPickerSamplerButton final : public ColorSwatchButton {
-  public:
-    explicit ColorPickerSamplerButton(QWidget* parent = nullptr);
-
-  protected:
-    void paintEvent(QPaintEvent* event) override;
-};
-
 class IconValuePreviewTrigger final : public StylePreviewButton {
   public:
     explicit IconValuePreviewTrigger(QWidget* parent = nullptr);
@@ -306,11 +292,13 @@ class IconValuePreviewTrigger final : public StylePreviewButton {
 // Only the preview content varies between editors.
 class ColorPickerTrigger final : public ColorSwatchButton {
   public:
-    enum class Preview { Swatch, Stroke, Fill, Width };
+    enum class Preview { Swatch, Stroke, Fill, Outline };
     explicit ColorPickerTrigger(Preview preview, QWidget* parent = nullptr);
 
     void setStrokeStyle(SnowCanvasStrokeStyle style);
     void setStrokeWidth(double width);
+    void setPreviewFillColor(const QColor& color);
+    void setNoFill(bool noFill);
     void setMixed(bool mixed);
 
   protected:
@@ -320,7 +308,9 @@ class ColorPickerTrigger final : public ColorSwatchButton {
     void updateAccessibleValue();
     Preview m_preview;
     SnowCanvasStrokeStyle m_strokeStyle = SnowCanvasStrokeStyle::Solid;
+    QColor m_previewFillColor;
     double m_strokeWidth = 2.0;
+    bool m_noFill = false;
     bool m_mixed = false;
 };
 
@@ -398,6 +388,9 @@ struct ScreenshotToolPaletteNumericSliderRowConfig {
     double minimum = 0;
     double maximum = 0;
     double step = 1;
+    PaletteSliderWheel wheel = snow_shot::presentation::WheelStepPolicy::ticks(1);
+    // Compact font and symbol sliders only show the first 83 px of the model range.
+    std::optional<double> wheelMaximum;
     QString objectName;
     std::function<double()> readValue;
     std::function<QString(double)> tooltipFormatter;
@@ -405,14 +398,15 @@ struct ScreenshotToolPaletteNumericSliderRowConfig {
     std::function<bool()> finishPreview;
     std::function<void()> cancelPreview;
     std::function<void(double)> commit;
-    std::function<bool(QWidget*, QWheelEvent*)> wheel;
 };
 
 struct ScreenshotToolPaletteNumericSliderConfig : ScreenshotToolPaletteNumericSliderRowConfig {
     const char* labelContext = nullptr;
     bool keyboardEnabled = false;
+    bool wheelIncludesPresets = false;
     QPointer<QWidget> additionalEscapeWindow;
     std::optional<ScreenshotToolPaletteNumericSliderRowConfig> bottomRow;
+    std::function<QWidget*(QWidget*)> createFooter;
     std::function<void(bool)> hoverChanged;
     std::function<void(adqt::widgets::AdPopover*, bool)> popupInteractionChanged;
 };
@@ -427,8 +421,7 @@ void configureScreenshotToolPaletteTooltip(QWidget* trigger, const char* source)
 
 void configureScreenshotToolPaletteTooltip(QWidget* trigger,
                                            const ScreenshotToolPaletteTranslationText& text);
-
-void setScreenshotToolPaletteTooltipSource(QWidget* widget, const char* source);
+void clearScreenshotToolPaletteTooltipSources(QWidget* widget);
 
 void setScreenshotToolPaletteAccessibleNameSource(QWidget* widget, const char* source);
 
@@ -480,9 +473,6 @@ ColorSwatchButton*
 createScreenshotToolPaletteColorButton(QWidget* parent, const char* tooltip, const QColor& color,
                                        bool summary, bool swatchBorderVisible,
                                        const ScreenshotToolPaletteButtonMetrics& metrics);
-
-ColorPickerSamplerButton* createScreenshotToolPaletteColorPickerSamplerButton(QWidget* parent,
-                                                                              const QColor& color);
 
 adqt::widgets::AdButton*
 createScreenshotToolPaletteStyleActionButton(QWidget* parent, const char* tooltip,

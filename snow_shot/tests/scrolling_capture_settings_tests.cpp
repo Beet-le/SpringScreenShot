@@ -1,6 +1,7 @@
 #include "imagesplit_smart_reference.h"
 #include "presentation/capture/screenshotscrollingpipeline.h"
 #include "snow_shot/platform/screenshotnative.h"
+#include "snow_shot/platform/windowcaptureexclusion.h"
 #include "snow_shot/presentation/screenshotdisplaysession.h"
 #include "snow_shot/presentation/screenshotgeometry.h"
 #include "snow_shot/presentation/screenshotoverlaycoordinator.h"
@@ -13,8 +14,8 @@
 #include "snow_shot/presentation/windowshortcutmanager.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/settingsadapters.h"
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 #include "widgets/checkbox.h"
 #include "widgets/modal.h"
 
@@ -236,7 +237,8 @@ void firstOverlapUsesVisiblePanelsAndRenderedThumbnail() {
     OverlayEvents events;
     SnowCanvasRuntime runtime;
     snow_shot::presentation::WindowShortcutManager shortcuts;
-    ScreenshotOverlayWindow overlay(events, new SnowCanvasWidget);
+    SnowCanvasRuntime overlayRuntime;
+    ScreenshotOverlayWindow overlay(events, new SnowCanvasWidget(overlayRuntime));
     overlay.setCaptureGeometry(QRect(0, 0, 800, 700));
     overlay.show();
     CapturedDisplayModel display;
@@ -276,8 +278,8 @@ void firstOverlapUsesVisiblePanelsAndRenderedThumbnail() {
                        QImage::Format_RGBA8888);
         preview.fill(Qt::blue);
         const int extent = mode == Mode::Vertical ? cramped.height() : cramped.width();
-        overlay.updateScrollingThumbnail(preview, cramped.size(),
-                                         ScreenshotScrollingStitchChange::Initial, {0, extent});
+        overlay.updateScrollingThumbnail(
+            {cramped.size(), 0, ScreenshotScrollingPreviewPatch{preview}}, {0, extent});
         require(overlay.scrollingThumbnailWindow()->geometry() == planned,
                 "the predicted footprint must match the first rendered thumbnail");
         overlay.clearScrollingThumbnail();
@@ -314,6 +316,7 @@ QImage scrollingTexture(const QSize& size) {
 }
 
 void changedSettingsRecapture(ScreenshotScrollingRecognitionMode mode, bool autoScroll) {
+    const bool supportsExclusion = snow_shot::platform::supportsWindowCaptureExclusion();
     using namespace snow_shot::storage;
     const snow_shot::storage::ScreenshotSettings settings;
     require(settings.setCaptureUiInScrollingScreenshot(false), "seed excluded capture UI");
@@ -321,7 +324,8 @@ void changedSettingsRecapture(ScreenshotScrollingRecognitionMode mode, bool auto
     OverlayEvents events;
     SnowCanvasRuntime runtime;
     snow_shot::presentation::WindowShortcutManager shortcuts;
-    ScreenshotOverlayWindow overlay(events, new SnowCanvasWidget);
+    SnowCanvasRuntime overlayRuntime;
+    ScreenshotOverlayWindow overlay(events, new SnowCanvasWidget(overlayRuntime));
     overlay.setCaptureGeometry(QRect(0, 0, 400, 300));
     overlay.show();
     CapturedDisplayModel display;
@@ -350,7 +354,7 @@ void changedSettingsRecapture(ScreenshotScrollingRecognitionMode mode, bool auto
         coordinator,
         [] { return false; },
         [&] { return settings.captureUiInScrollingScreenshot(); },
-        [&](FailureKind kind) { failureKind = kind; },
+        [&](const snow_shot::CaptureFailure& failure) { failureKind = failure.kind; },
         [] { return true; },
         std::uint64_t{limitViewportExtent} * limitViewportExtent,
     });
@@ -375,10 +379,20 @@ void changedSettingsRecapture(ScreenshotScrollingRecognitionMode mode, bool auto
     coordinator.showToolbar();
     auto* checkbox = toolbar->palette()->findChild<adqt::widgets::AdCheckbox*>(
         QStringLiteral("screenshotScrollingCaptureInterface"));
-    require(checkbox && !checkbox->isChecked(),
-            "the checkbox must load the persisted exclusion setting");
     QCoreApplication::processEvents();
     until([] { return liveSources == 1; });
+    if (!supportsExclusion) {
+        capture.refreshToolbarExclusion();
+        require(!checkbox && requests.size() == 1 && requests.back().excludedIds.isEmpty() &&
+                    excludedWindows.isEmpty() && !settings.captureUiInScrollingScreenshot(),
+                "unsupported systems omit the checkbox and ignore the saved exclusion request");
+        capture.stop(false);
+        until([] { return liveSources == 0; });
+        require(failureKind == FailureKind::None, "unsupported exclusion is not a capture failure");
+        return;
+    }
+    require(checkbox && !checkbox->isChecked(),
+            "the checkbox must load the persisted exclusion setting");
     require(requests.size() == 1 && !requests.back().excludedIds.isEmpty(),
             "initial capture must exclude the interface");
     const auto initialIds = requests.back().excludedIds;
@@ -500,7 +514,8 @@ void detachedScrollingResultLoadsIntoImageSplitter(ScreenshotScrollingRecognitio
     OverlayEvents events;
     SnowCanvasRuntime runtime;
     WindowShortcutManager shortcuts;
-    ScreenshotOverlayWindow overlay(events, new SnowCanvasWidget);
+    SnowCanvasRuntime overlayRuntime;
+    ScreenshotOverlayWindow overlay(events, new SnowCanvasWidget(overlayRuntime));
     overlay.setCaptureGeometry(QRect(0, 0, 800, 700));
     overlay.show();
     CapturedDisplayModel display;
@@ -557,6 +572,23 @@ void detachedScrollingResultLoadsIntoImageSplitter(ScreenshotScrollingRecognitio
     until([&] { return overlay.scrollingThumbnailTrim() == grown; },
           "the session must publish both the appended and prepended trim adjustments");
     require(capture.setTrimRange(12, 438), "trim the stitched image before splitting");
+    // The thumbnail is 144 pixels long. Returning 25 source pixels into the canvas
+    // uncovers eight preview pixels beside the previously highlighted 128-pixel window.
+    auto* thumbnail = overlay.scrollingThumbnailWindow();
+    require(thumbnail != nullptr, "the stitched capture must have a thumbnail");
+    const auto brightness = [&] {
+        QImage rendered(thumbnail->size(), QImage::Format_ARGB32_Premultiplied);
+        thumbnail->render(&rendered);
+        return qGray(rendered.pixel(horizontal ? QPoint(132, 32) : QPoint(32, 12)));
+    };
+    const auto beforeMove = revision();
+    const int masked = brightness();
+    requests.back().source->push(original.copy(QRect((first + second) / 2, selection.size())));
+    until([&] { return brightness() > masked; },
+          "a covered frame must move the highlight through the controller and overlay");
+    require(revision() == beforeMove &&
+                overlay.scrollingThumbnailTrim() == ScreenshotScrollingTrimRange{12, 438},
+            "moving the viewport must preserve the export revision and trim");
     const QImage expected =
         original.copy(horizontal ? QRect(12, 0, 426, 400) : QRect(0, 12, 400, 426));
     ImageSplitWindow splitWindow;
@@ -619,6 +651,7 @@ ScrollingSourceFactory nativeScrollingSource(QRect selection, bool,
 
 namespace snow_shot::platform {
 bool snowTestSetWindowExcludedFromCapture(QWidget* window, bool excluded) {
+    require(supportsWindowCaptureExclusion(), "unsupported capture must skip all native calls");
     if (!excluded) {
         const std::lock_guard lock(exclusionMutex);
         require(

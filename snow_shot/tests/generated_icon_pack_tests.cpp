@@ -102,7 +102,7 @@ void everySnowShotEntryRenders() {
     const auto registered = icons::registerWith(renderer);
     require(registered.ok(), "Snow Shot pack registration should succeed");
     const adqt::icons::IconPack* staticPack = icons::pack().staticPack();
-    require(staticPack != nullptr && staticPack->entryCount == 238,
+    require(staticPack != nullptr && staticPack->entryCount == 245,
             "Snow Shot pack should contain all project-owned icon entries");
     require(adqt::icons::describeIcon(icons::outlined::FitToWindow()).key.name ==
                 QStringLiteral("fit-to-window"),
@@ -422,7 +422,7 @@ void projectIconColorsAndModelsArePreserved() {
                 logoMetadata.key.variant == QStringLiteral("brand") &&
                 logoMetadata.colorModel == adqt::icons::IconColorModel::Monochrome,
             "Snow Shot logo should be a project-owned hybrid monochrome reference");
-    const QImage logo = render(logoRef, QSize(190, 34)).toImage();
+    const QImage logo = render(logoRef, QSize(200, 34)).toImage();
     require(containsOpaqueColor(logo, brandPurple) && containsOpaqueColor(logo, primary),
             "Snow Shot logo should preserve its fixed purple mark and themed text slot");
 
@@ -503,18 +503,25 @@ void miniLogoPreservesTheWordmarkAndAddsRoundedVectorLettering() {
         const auto colors = adqt::icons::IconColors::primary(color);
         for (const qreal scale : {1.0, 2.0, 3.0}) {
             const QImage original =
-                render(icons::brand::SnowShotLogo(colors), QSize(95, 17), scale).toImage();
+                render(icons::brand::SnowShotLogo(colors), QSize(100, 17), scale).toImage();
             const QImage extended =
-                render(icons::brand::SnowShotMiniLogo(colors), QSize(137, 17), scale).toImage();
+                render(icons::brand::SnowShotMiniLogo(colors), QSize(142, 17), scale).toImage();
+            // The italic w ends at 51.64 and the S starts at 56.13 in the SVG view box.
+            for (int x = qRound(52 * scale); x < qRound(56 * scale); ++x) {
+                for (int y = 0; y < original.height(); ++y) {
+                    require(qAlpha(original.pixel(x, y)) == 0,
+                            "Snow and Shot must have a visible word space");
+                }
+            }
             require(extended.copy(original.rect()) == original,
                     "Mini must preserve the original Snow Shot artwork and its themed text");
         }
     }
     for (const qreal scale : {1.0, 1.25, 1.5, 1.75, 2.0, 3.0}) {
-        const QImage image = render(mini, QSize(113, 14), scale).toImage();
+        const QImage image = render(mini, QSize(117, 14), scale).toImage();
         int letterCount = 0;
         bool previousColumnHasInk = false;
-        for (int x = qRound(image.width() * 99.0 / 137.0); x < image.width(); ++x) {
+        for (int x = qRound(image.width() * 104.0 / 142.0); x < image.width(); ++x) {
             bool columnHasInk = false;
             for (int y = 0; y < image.height(); ++y) {
                 columnHasInk |= image.pixelColor(x, y).alpha() >= 80;
@@ -1182,7 +1189,8 @@ void cropIconsFollowAntDesign() {
     namespace icons = snow_shot::presentation::icons::custom::outlined;
     const std::array refs{icons::CropVertical(),   icons::CropHorizontal(),
                           icons::ExpandVertical(), icons::ExpandHorizontal(),
-                          icons::ApplyCrop(),      icons::CancelCrop()};
+                          icons::ApplyCrop(),      icons::CancelCrop(),
+                          icons::CropEffectSize()};
     QImage preview(240 * static_cast<int>(refs.size()), 160, QImage::Format_ARGB32_Premultiplied);
     QPainter painter(&preview);
     for (int row = 0; row < 2; ++row) {
@@ -1490,6 +1498,25 @@ void borderFillIconMatchesToolbarGeometry() {
 
 void distanceUnitIconsFollowThemeAtToolbarSizes() {
     namespace icons = snow_shot::presentation::icons::custom::outlined;
+    // The k ascender skews the bounds of km. Measure the visual center of the ink instead.
+    for (const auto& unit : {icons::DistanceUnitMm(), icons::DistanceUnitCm(),
+                             icons::DistanceUnitM(), icons::DistanceUnitKm()}) {
+        for (qreal dpr : {1.0, 1.25, 1.5, 2.0}) {
+            const QImage image = render(unit, QSize(18, 18), dpr).toImage();
+            qreal moment = 0;
+            int ink = 0;
+            for (int y = 0; y < image.height(); ++y) {
+                for (int x = 0; x < image.width(); ++x) {
+                    const int alpha = qAlpha(image.pixel(x, y));
+                    moment += (y + 0.5 - image.height() / 2.0) * alpha;
+                    ink += alpha;
+                }
+            }
+            require(ink > 0 && qAbs(moment) <= ink * image.height() / 128.0,
+                    "inline distance units should be optically centered vertically");
+        }
+    }
+
     const QList<adqt::icons::IconRef> refs{
         icons::DistanceUnitPx(), icons::DistanceUnitPt(), icons::DistanceUnitUm(),
         icons::DistanceUnitMm(), icons::DistanceUnitCm(), icons::DistanceUnitM(),

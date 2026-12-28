@@ -174,6 +174,8 @@ QString sourceKey(storage::CaptureHistorySource source) {
         return QStringLiteral("current-monitor");
     case storage::CaptureHistorySource::FocusedWindow:
         return QStringLiteral("focused-window");
+    case storage::CaptureHistorySource::RepeatLastCapture:
+        return QStringLiteral("repeat-last-capture");
     case storage::CaptureHistorySource::OpenedInImageEditing:
         return QStringLiteral("image-editing");
     }
@@ -832,6 +834,9 @@ class HistoryEntryWidget final : public HistoryEntryCard {
         case storage::CaptureHistorySource::FocusedWindow:
             m_sourceLabel->setText(HistoryEntryWidget::tr("Focused window"));
             break;
+        case storage::CaptureHistorySource::RepeatLastCapture:
+            m_sourceLabel->setText(HistoryEntryWidget::tr("Last screenshot selection"));
+            break;
         case storage::CaptureHistorySource::OpenedInImageEditing:
             m_sourceLabel->setText(HistoryEntryWidget::tr("Image editing"));
             break;
@@ -857,15 +862,6 @@ class HistoryEntryWidget final : public HistoryEntryCard {
     }
 
   protected:
-    void mouseDoubleClickEvent(QMouseEvent* event) override {
-        if (event != nullptr && event->button() == Qt::LeftButton) {
-            m_actionRequested(EntryActionId::Edit, nullptr);
-            event->accept();
-            return;
-        }
-        QFrame::mouseDoubleClickEvent(event);
-    }
-
     void mousePressEvent(QMouseEvent* event) override {
         if (event != nullptr && event->button() == Qt::MiddleButton) {
             if (m_copyButton->isEnabled() && m_copyButton->isVisible())
@@ -1906,7 +1902,8 @@ void ScreenshotHistoryPageWidget::retranslateUi() {
              sourceOption(QStringLiteral("image-editing"), tr("Image editing")),
              sourceOption(QStringLiteral("pinned"), tr("Pin to screen")),
              sourceOption(QStringLiteral("current-monitor"), tr("Current monitor")),
-             sourceOption(QStringLiteral("focused-window"), tr("Focused window"))});
+             sourceOption(QStringLiteral("focused-window"), tr("Focused window")),
+             sourceOption(QStringLiteral("repeat-last-capture"), tr("Last screenshot selection"))});
         m_sourceFilter->setCurrentValues(selectedSources);
     }
     m_dateRangeFilter->setRangePlaceholders(tr("Start date"), tr("End date"));

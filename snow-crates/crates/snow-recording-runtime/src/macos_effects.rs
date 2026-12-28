@@ -27,6 +27,7 @@ pub struct NativeEffectsConfig {
     pub clicks: bool,
     pub trail: bool,
     pub keyboard: Option<KeyboardOverlayConfig>,
+    pub reserve_playback_time: bool,
     pub keyboard_filter: KeyboardFilterConfig,
     pub show_keyboard: bool,
     pub record_mouse_clicks: bool,
@@ -45,6 +46,7 @@ impl Default for NativeEffectsConfig {
             clicks: false,
             trail: false,
             keyboard: None,
+            reserve_playback_time: false,
             show_keyboard: false,
             record_mouse_clicks: false,
             record_mouse_scrolling: false,
@@ -157,17 +159,18 @@ impl Effects {
         } else {
             None
         };
+        let reserve_timer = config.reserve_playback_time;
         let keyboard = config
             .keyboard
             .as_ref()
             .map(|config| {
                 let rasterizer = snow_recording_effects::keyboard_rasterizer::create(config)
                     .map_err(ScreenRecorderError::UnsupportedFeature)?;
-                Ok::<_, ScreenRecorderError>(
-                    KeyboardOverlay::new((output.width, output.height), rasterizer)
-                        .with_keycap_size(config.keycap_size)
-                        .with_icon_color(config.text_rgba),
-                )
+                KeyboardOverlay::new((output.width, output.height), rasterizer)
+                    .with_keycap_size(config.keycap_size)
+                    .with_icon_color(config.text_rgba)
+                    .reserve_playback_time(reserve_timer, config)
+                    .map_err(ScreenRecorderError::UnsupportedFeature)
             })
             .transpose()?;
         let mut effects = Self::with_sources(config, output, separate, input, cursor, keyboard);
@@ -267,8 +270,11 @@ impl Effects {
         let previous = self.sampled_cursor.replace(center).flatten();
         self.dirty |= self.config.highlight_rgba[3] != 0 && previous != center;
     }
-    pub fn highlight_tiles(&self) -> Vec<Tile> {
-        self.rendered.highlight.clone()
+    pub fn tiles(&self) -> &[Tile] {
+        &self.rendered.tiles
+    }
+    pub fn highlight_tiles(&self) -> &[Tile] {
+        &self.rendered.highlight
     }
     pub fn revision(&self) -> u64 {
         self.rendered.revision
@@ -279,7 +285,7 @@ impl Effects {
         transform: DesktopTransform,
         destination: PixelRect,
         through: Duration,
-    ) -> Result<(Vec<Tile>, Option<String>)> {
+    ) -> Result<bool> {
         let now = through.as_millis() as u64;
         let geometry = (transform, destination);
         if self.last_geometry != Some(geometry) {
@@ -290,7 +296,7 @@ impl Effects {
                     transform.source,
                     destination,
                 )
-                .map_err(|error| ScreenRecorderError::InvalidConfig(error.to_string()))?;
+                .map_err(ScreenRecorderError::InvalidConfig)?;
                 self.input_effects.reproject_pointer(reproject, reproject);
             }
             if self.mouse_positions.is_some() {
@@ -322,9 +328,8 @@ impl Effects {
             .input
             .as_ref()
             .map_or(InputStatus::Active, InputObserver::status);
-        let interruption = (status != self.status || generation != self.generation)
-            .then(|| format!("input observation: {status:?}; generation {generation}"));
-        if interruption.is_some() {
+        let interruption = status != self.status || generation != self.generation;
+        if interruption {
             self.reset(now);
         }
         self.generation = generation;
@@ -486,7 +491,7 @@ impl Effects {
             .input_effects
             .has_active_animation(&self.render_policy, now);
         if !self.dirty && !self.was_animating && !animating {
-            return Ok((self.rendered.tiles.clone(), interruption));
+            return Ok(interruption);
         }
         self.surface.clear();
         self.highlight.clear();
@@ -537,7 +542,7 @@ impl Effects {
             .update(self.surface.snapshot(), self.highlight.snapshot());
         self.was_animating = animating;
         self.dirty = false;
-        Ok((self.rendered.tiles.clone(), interruption))
+        Ok(interruption)
     }
 }
 fn draw_cursor(
@@ -651,10 +656,10 @@ mod tests {
             .unwrap();
         let mut moved = transform;
         moved.source.x += 50.0;
-        let (_, interruption) = effects
+        let interruption = effects
             .draw(&clock, moved, destination, Duration::from_millis(634))
             .unwrap();
-        assert!(interruption.is_none());
+        assert!(!interruption);
         assert!(effects.held_buttons[0]);
         let click = effects.input_effects.clicks.front().unwrap();
         assert_eq!((click.timestamp_ms, click.x, click.y), (600, 50, 64));
@@ -668,13 +673,10 @@ mod tests {
     fn inactive_configured_effects_reuse_pixels_and_expired_effects_clear_once() {
         let (mut effects, clock, transform, destination) = effects_fixture();
         for now in [0, 17, 34, 100, 500] {
-            assert!(
-                effects
-                    .draw(&clock, transform, destination, Duration::from_millis(now))
-                    .unwrap()
-                    .0
-                    .is_empty()
-            );
+            effects
+                .draw(&clock, transform, destination, Duration::from_millis(now))
+                .unwrap();
+            assert!(effects.tiles().is_empty());
             assert_eq!(effects.revision(), 0);
         }
         effects.input_effects.click(RenderClick {
@@ -683,32 +685,23 @@ mod tests {
             y: 64,
             button: ObservedMouseButton::Left,
         });
-        assert!(
-            !effects
-                .draw(&clock, transform, destination, Duration::from_millis(617))
-                .unwrap()
-                .0
-                .is_empty()
-        );
+        effects
+            .draw(&clock, transform, destination, Duration::from_millis(617))
+            .unwrap();
+        assert!(!effects.tiles().is_empty());
         let visible_revision = effects.revision();
         assert!(visible_revision > 0);
-        assert!(
-            effects
-                .draw(&clock, transform, destination, Duration::from_millis(2000))
-                .unwrap()
-                .0
-                .is_empty()
-        );
+        effects
+            .draw(&clock, transform, destination, Duration::from_millis(2000))
+            .unwrap();
+        assert!(effects.tiles().is_empty());
         let cleared_revision = effects.revision();
         assert_eq!(cleared_revision, visible_revision + 1);
         for now in [2017, 2034, 3000] {
-            assert!(
-                effects
-                    .draw(&clock, transform, destination, Duration::from_millis(now))
-                    .unwrap()
-                    .0
-                    .is_empty()
-            );
+            effects
+                .draw(&clock, transform, destination, Duration::from_millis(now))
+                .unwrap();
+            assert!(effects.tiles().is_empty());
             assert_eq!(effects.revision(), cleared_revision);
         }
     }
@@ -744,16 +737,16 @@ mod tests {
                 });
             }
             reference.dirty = true;
-            let actual = cached
+            cached
                 .draw(&clock, transform, destination, Duration::from_millis(now))
-                .unwrap()
-                .0;
-            let expected = reference
+                .unwrap();
+            reference
                 .draw(&clock, transform, destination, Duration::from_millis(now))
-                .unwrap()
-                .0;
+                .unwrap();
+            let actual = cached.tiles();
+            let expected = reference.tiles();
             assert_eq!(actual.len(), expected.len(), "{now}");
-            for (actual, expected) in actual.iter().zip(&expected) {
+            for (actual, expected) in actual.iter().zip(expected) {
                 assert_eq!((actual.x, actual.y), (expected.x, expected.y));
                 assert_eq!(actual.pixels, expected.pixels, "{now}");
             }
@@ -795,10 +788,11 @@ mod tests {
         let layers = |effects: &mut Effects| {
             effects
                 .draw(&clock, transform, destination, through)
-                .unwrap()
-                .0
-                .into_iter()
-                .map(|tile| (tile.x, tile.y, tile.pixels))
+                .unwrap();
+            effects
+                .tiles()
+                .iter()
+                .map(|tile| (tile.x, tile.y, tile.pixels.clone()))
                 .collect::<Vec<_>>()
         };
         let rendered = layers(&mut effects);
@@ -809,12 +803,9 @@ mod tests {
     }
 
     #[test]
-    fn desktop_trail_retains_the_offscreen_turn_in_live_and_editable_frames() {
-        use snow_recording_effects::{recorded::RecordedEffects, surface::TILE_SIZE};
-        use snow_recording_model::{RecordedInput, RecordedInputEvent, RenderConfig, RenderFrame};
-
+    fn desktop_trail_retains_the_offscreen_turn() {
+        use snow_recording_effects::surface::TILE_SIZE;
         let (mut live, clock, mut transform, _) = effects_fixture();
-        let size = (256, 128);
         transform.source.x = -128.25;
         transform.source.y = -55.5;
         transform.source.width = 128.0;
@@ -858,72 +849,15 @@ mod tests {
                 )
             }),
         ));
-        let mut replay = RecordedEffects::new(
-            RenderConfig {
-                output_width: size.0,
-                output_height: size.1,
-                output_fps: 60,
-                playback_overlay: snow_recording_model::PlaybackOverlay::None,
-                effects: snow_recording_model::EffectsConfig {
-                    show_cursor: false,
-                    mouse_trail_rgba: live.config.trail_rgba,
-                    mouse_trail_duration_ms: live.config.trail_duration_ms,
-                    ..Default::default()
-                },
-            },
-            size,
-            None,
-        )
-        .unwrap();
-        let mut sequence = 0;
-        let mut admit = |replay: &mut RecordedEffects, time, event| {
-            replay
-                .observe(&RecordedInputEvent {
-                    timestamp_ms: time,
-                    sequence,
-                    event,
-                })
-                .unwrap();
-            sequence += 1;
-        };
-        let view = |t: DesktopTransform| {
-            RecordedInput::DesktopPointerViewport(PointerViewport {
-                desktop: t.source,
-                content: crop,
-            })
-        };
-        admit(&mut replay, 0, view(transform));
-        for sample in samples {
-            admit(
-                &mut replay,
-                sample.at_ms,
-                RecordedInput::DesktopPointerSample(sample),
-            );
-        }
         for (i, now) in [90, 100, 600].into_iter().enumerate() {
             if i == 1 {
                 transform.source.x += 96.0;
-                admit(&mut replay, now, view(transform));
             }
-            let tiles = live
-                .draw(&clock, transform, crop, Duration::from_millis(now))
-                .unwrap()
-                .0;
-            let saved = replay
-                .render_tiles(RenderFrame {
-                    timestamp_ms: now,
-                    index: i as u64,
-                    pts: i as u64,
-                    progress: 0.0,
-                })
+            live.draw(&clock, transform, crop, Duration::from_millis(now))
                 .unwrap();
-            assert_eq!(tiles.len(), saved.len());
+            let tiles = live.tiles();
             let mut visible = Vec::new();
-            for (tile, saved) in tiles.iter().zip(saved) {
-                assert_eq!(
-                    (tile.x, tile.y, &tile.pixels),
-                    (saved.x, saved.y, &saved.pixels)
-                );
+            for tile in tiles {
                 for (offset, _) in tile
                     .pixels
                     .chunks_exact(4)

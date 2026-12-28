@@ -1,5 +1,5 @@
 #include "snow_shot/runtime/runtimeactivitytracker.h"
-#include "snow_draw_engine_qt/snow_canvas_image.h"
+#include "snow_draw_qt/snow_canvas_image.h"
 #include "snow_shot/platform/applicationqos.h"
 #include "screenshotscrollingpipeline.h"
 #include "screenshotscrollingdiagnostics.h"
@@ -7,7 +7,6 @@
 #include "../pinned/screenshotpintoperfinstrumentation.h"
 #include "snow_stitch_images.h"
 #include "../../image/snowimageexportlimits.h"
-#include "../../image/snowimageopacity.h"
 
 #include <QLoggingCategory>
 #include <QMetaObject>
@@ -58,8 +57,6 @@ struct ScrollPreviewLayout {
     int targetHeight = 0;
     int patchHeight = 0;
     int replacedRows = 0;
-    bool replaced = false;
-    bool valid = false;
 };
 
 struct ScrollCaptureResult {
@@ -197,14 +194,10 @@ void releaseStitchOwnedImage(void* image) {
 
 const char* unmatchedReasonName(SnowStitchUnmatchedReason reason) {
     switch (reason) {
-    case SNOW_STITCH_UNMATCHED_REASON_INSUFFICIENT_OVERLAP:
-        return "insufficient-overlap";
     case SNOW_STITCH_UNMATCHED_REASON_LOW_INFORMATION:
         return "low-information";
     case SNOW_STITCH_UNMATCHED_REASON_AMBIGUOUS:
         return "ambiguous";
-    case SNOW_STITCH_UNMATCHED_REASON_CONFLICTING_REFERENCES:
-        return "conflicting-references";
     case SNOW_STITCH_UNMATCHED_REASON_VERIFICATION_FAILED:
         return "verification-failed";
     case SNOW_STITCH_UNMATCHED_REASON_NONE:
@@ -259,7 +252,10 @@ class ScreenshotScrollingCaptureWorker final : public QObject {
             return result;
         }
 
+        const bool horizontal = m_mode == ScreenshotScrollingRecognitionMode::Horizontal;
+        const int captureExtent = horizontal ? sourceImage.width() : sourceImage.height();
         SnowStitchFrameOutcome outcome{};
+        std::uint32_t viewportStart = 0;
         int pushed = 0;
         {
             SNOW_SCROLL_SCOPE(result.trace, Stitch);
@@ -270,9 +266,9 @@ class ScreenshotScrollingCaptureWorker final : public QObject {
             const auto bytes = static_cast<std::size_t>(input->sizeInBytes());
             const auto width = static_cast<std::uint32_t>(input->width());
             const auto height = static_cast<std::uint32_t>(input->height());
-            pushed = snow_stitch_session_push_external_rgba(m_stitchSession, width, height, pixels,
-                                                            bytes, &releaseScrollSourceImage,
-                                                            input.release(), &outcome);
+            pushed = snow_stitch_session_push_external_rgba_with_viewport(
+                m_stitchSession, width, height, pixels, bytes, &releaseScrollSourceImage,
+                input.release(), &outcome, &viewportStart);
         }
         if (pushed == 0) {
             result.fatalError = true;
@@ -282,22 +278,30 @@ class ScreenshotScrollingCaptureWorker final : public QObject {
             return result;
         }
 
-        if (outcome.output_width != 0 && outcome.output_height != 0 &&
-            !image_codec::supportsExportRows(outcome.output_width, outcome.output_height)) {
+        result.event = outcome.event;
+        if (!image_codec::supportsExportRows(outcome.output_width, outcome.output_height)) {
             result.fatalError = true;
             result.failureKind = CaptureFailure::Kind::OutputTooLarge;
             return result;
         }
-        result.event = outcome.event;
-        result.sourceSize =
-            QSize(static_cast<int>(outcome.output_width), static_cast<int>(outcome.output_height));
-        result.addedRows = static_cast<int>(outcome.added_rows);
-        result.changed = outcome.event == SNOW_STITCH_FRAME_EVENT_INITIAL ||
-                         outcome.event == SNOW_STITCH_FRAME_EVENT_EXTENDED_BOTTOM ||
-                         outcome.event == SNOW_STITCH_FRAME_EVENT_EXTENDED_TOP ||
-                         outcome.event == SNOW_STITCH_FRAME_EVENT_EXTENDED_LEFT ||
-                         outcome.event == SNOW_STITCH_FRAME_EVENT_EXTENDED_RIGHT;
-        if (outcome.event == SNOW_STITCH_FRAME_EVENT_UNMATCHED) {
+        const QSize sourceSize(static_cast<int>(outcome.output_width),
+                               static_cast<int>(outcome.output_height));
+        SNOW_SCROLL_TRACE(result.trace, result.trace->outputHeight = sourceSize.height());
+
+        const auto outputExtent = horizontal ? outcome.output_width : outcome.output_height;
+        if (viewportStart > outputExtent ||
+            static_cast<std::uint32_t>(captureExtent) > outputExtent - viewportStart) {
+            qWarning("Invalid scrolling screenshot viewport bounds");
+            result.fatalError = true;
+            return result;
+        }
+
+        using Change = ScreenshotScrollingStitchChange;
+        Change change = Change::Replace;
+        switch (outcome.event) {
+        case SNOW_STITCH_FRAME_EVENT_DUPLICATE:
+            return result;
+        case SNOW_STITCH_FRAME_EVENT_UNMATCHED:
             qCDebug(snowShotScrollingCaptureLog,
                     "Scrolling screenshot frame was not verified: reason=%s "
                     "score=%.3f second=%.3f content=%.3f "
@@ -308,49 +312,55 @@ class ScreenshotScrollingCaptureWorker final : public QObject {
                     static_cast<double>(outcome.metrics.content_coverage),
                     static_cast<double>(outcome.metrics.inlier_ratio),
                     outcome.metrics.feature_support, outcome.metrics.reference_count);
-        }
-        if (!result.changed) {
             return result;
+        case SNOW_STITCH_FRAME_EVENT_COVERED:
+            result.preview = ScreenshotScrollingPreviewUpdate{
+                sourceSize, static_cast<int>(viewportStart), std::nullopt};
+            return result;
+        case SNOW_STITCH_FRAME_EVENT_INITIAL:
+            break;
+        case SNOW_STITCH_FRAME_EVENT_EXTENDED_BOTTOM:
+        case SNOW_STITCH_FRAME_EVENT_EXTENDED_RIGHT:
+            change = Change::Append;
+            break;
+        case SNOW_STITCH_FRAME_EVENT_EXTENDED_TOP:
+        case SNOW_STITCH_FRAME_EVENT_EXTENDED_LEFT:
+            change = Change::Prepend;
+            break;
         }
 
-        const std::uint32_t outputExtent = m_mode == ScreenshotScrollingRecognitionMode::Horizontal
-                                               ? outcome.output_width
-                                               : outcome.output_height;
-        if (outcome.output_width == 0 || outcome.output_height == 0 || outcome.delta_rows == 0 ||
-            outcome.delta_rows > outputExtent ||
-            outcome.delta_top > outputExtent - outcome.delta_rows) {
-            qWarning("Failed to read scrolling screenshot output: %s",
-                     snow_stitch_last_error_message());
-            result.changed = false;
+        if (outcome.delta_rows == 0 || outcome.delta_rows > outputExtent ||
+            outcome.delta_top > outputExtent - outcome.delta_rows ||
+            outcome.added_rows > outcome.delta_rows) {
+            qWarning("Invalid scrolling screenshot patch bounds");
             result.fatalError = true;
             return result;
         }
 
-        m_lastOutputSize = result.sourceSize;
-        ScrollPreviewLayout preview;
+        ScrollPreviewLayout layout;
         {
             SNOW_SCROLL_SCOPE(result.trace, PreviewLayout);
-            preview = previewLayout(static_cast<int>(outcome.delta_rows), result.sourceSize,
-                                    outcome.event, result.addedRows);
+            layout = previewLayout(static_cast<int>(outcome.delta_rows), sourceSize, change,
+                                   static_cast<int>(outcome.added_rows));
         }
-        if (!preview.valid) {
-            result.changed = false;
+        if (layout.patchHeight <= 0) {
             result.fatalError = true;
             return result;
         }
-        result.previewImage = renderPreviewPatch(static_cast<int>(outcome.delta_top),
-                                                 static_cast<int>(outcome.delta_rows),
-                                                 preview.patchHeight, result.trace);
-        if (result.previewImage.isNull()) {
+        QImage image = renderPreviewPatch(static_cast<int>(outcome.delta_top),
+                                          static_cast<int>(outcome.delta_rows), layout.patchHeight,
+                                          result.trace);
+        if (image.isNull()) {
             qWarning("Failed to render scrolling screenshot preview: %s",
                      snow_stitch_last_error_message());
-            result.changed = false;
             result.fatalError = true;
             return result;
         }
-        m_emittedPreviewHeight = preview.targetHeight;
-        result.replacedPreviewRows = preview.replacedRows;
-        result.previewReplaced = preview.replaced;
+        m_lastOutputSize = sourceSize;
+        m_emittedPreviewHeight = layout.targetHeight;
+        result.preview = ScreenshotScrollingPreviewUpdate{
+            sourceSize, static_cast<int>(viewportStart),
+            ScreenshotScrollingPreviewPatch{std::move(image), change, layout.replacedRows}};
         return result;
     }
 
@@ -448,7 +458,7 @@ class ScreenshotScrollingCaptureWorker final : public QObject {
     }
 
     ScrollPreviewLayout previewLayout(int deltaRows, const QSize& outputSize,
-                                      SnowStitchFrameEvent event, int addedRows) const {
+                                      ScreenshotScrollingStitchChange change, int addedRows) const {
         if (deltaRows <= 0 || outputSize.isEmpty()) {
             return {};
         }
@@ -462,31 +472,19 @@ class ScreenshotScrollingCaptureWorker final : public QObject {
         const qreal scale =
             static_cast<qreal>(previewCrossExtent) / static_cast<qreal>(outputCrossExtent);
         const int targetHeight = std::max(1, qCeil(static_cast<qreal>(outputExtent) * scale));
-        if (event == SNOW_STITCH_FRAME_EVENT_INITIAL || m_emittedPreviewHeight == 0) {
-            return {targetHeight, targetHeight, 0, true, true};
-        }
-
-        const bool append = event == SNOW_STITCH_FRAME_EVENT_EXTENDED_BOTTOM ||
-                            event == SNOW_STITCH_FRAME_EVENT_EXTENDED_RIGHT;
-        const bool prepend = event == SNOW_STITCH_FRAME_EVENT_EXTENDED_TOP ||
-                             event == SNOW_STITCH_FRAME_EVENT_EXTENDED_LEFT;
-        if (!append && !prepend) {
-            return {};
-        }
+        if (change == ScreenshotScrollingStitchChange::Replace)
+            return {targetHeight, targetHeight, 0};
 
         // Refresh the splice overlap and absorb all scale rounding into this
         // small edge patch so the retained preview tiles never drift in height.
-        const int overlapSourceRows = std::max(0, deltaRows - std::max(0, addedRows));
+        const int overlapSourceRows = deltaRows - addedRows;
         int replacedRows = 0;
         if (overlapSourceRows > 0) {
             replacedRows = std::clamp(qRound(static_cast<qreal>(overlapSourceRows) * scale), 1,
                                       m_emittedPreviewHeight);
         }
         const int patchHeight = targetHeight - (m_emittedPreviewHeight - replacedRows);
-        if (patchHeight <= 0) {
-            return {};
-        }
-        return {targetHeight, patchHeight, replacedRows, false, true};
+        return {targetHeight, patchHeight, replacedRows};
     }
 
     QImage renderPreviewPatch(int top, int rows, int targetHeight,
@@ -575,6 +573,7 @@ class ScreenshotScrollingCaptureProducer final : public QObject {
                AdaptiveScrollCadence::Config config) {
         reset(generation);
         m_viewport = viewport;
+        m_waitingForFirstFrame = true;
         m_cadence = AdaptiveScrollCadence(config);
         logScrollingEvent("scrolling.source_initializing", generation,
                           {{QStringLiteral("width"), viewport.width()},
@@ -621,7 +620,7 @@ class ScreenshotScrollingCaptureProducer final : public QObject {
         m_cadence.recordStitch(duration);
         const auto stats = m_source->stats();
         if (stats.captureLatencyNs) {
-            m_cadence.recordCapture(std::chrono::nanoseconds(stats.captureLatencyNs));
+            m_cadence.recordCaptureAverage(std::chrono::nanoseconds(stats.captureLatencyNs));
         }
         m_cadence.recordStreamPressure(stats.bufferedFrames, stats.droppedFrames);
         m_source->setTargetFps(static_cast<int>(std::lround(m_cadence.fps())));
@@ -705,7 +704,9 @@ class ScreenshotScrollingCaptureProducer final : public QObject {
                            source.image.format() == QImage::Format_RGBA8888 &&
                            source.image.bytesPerLine() == m_viewport.width() * 4;
         SNOW_SCROLL_TRACE(trace, trace->queueDepth = m_mailbox->pendingDepth());
-        if (!valid || source.duplicate) {
+        // Duplicates refer to the producer's history. The bounded queue may have
+        // dropped the original before the stitcher saw anything from this source.
+        if (!valid || (source.duplicate && !m_waitingForFirstFrame)) {
             if (!valid) {
                 if (++m_diagnostics.invalid == 1) {
                     logScrollingEvent(
@@ -724,6 +725,7 @@ class ScreenshotScrollingCaptureProducer final : public QObject {
             SNOW_SCROLL_TRACE(trace, trace->disposition = !valid ? "invalid" : "duplicate");
             return;
         }
+        m_waitingForFirstFrame = false;
         ++m_diagnostics.accepted;
         OwnedScrollFrame owned(std::move(source.image));
         owned.trace = trace;
@@ -745,6 +747,7 @@ class ScreenshotScrollingCaptureProducer final : public QObject {
     std::unique_ptr<ScrollingFrameSource> m_source;
     snow_shot::runtime::RuntimeActivityLease m_sourceActivity;
     QSize m_viewport;
+    bool m_waitingForFirstFrame = false;
     ScrollingCaptureDiagnostics m_diagnostics;
     quint64 m_generation = 0;
     AdaptiveScrollCadence m_cadence;
@@ -752,23 +755,6 @@ class ScreenshotScrollingCaptureProducer final : public QObject {
     std::thread m_consumer;
 };
 
-ScreenshotScrollingStitchChange stitchChange(int event) {
-    using Change = ScreenshotScrollingStitchChange;
-    switch (event) {
-    case SNOW_STITCH_FRAME_EVENT_INITIAL:
-        return Change::Initial;
-    case SNOW_STITCH_FRAME_EVENT_EXTENDED_BOTTOM:
-        return Change::AppendedDown;
-    case SNOW_STITCH_FRAME_EVENT_EXTENDED_TOP:
-        return Change::PrependedUp;
-    case SNOW_STITCH_FRAME_EVENT_EXTENDED_RIGHT:
-        return Change::AppendedRight;
-    case SNOW_STITCH_FRAME_EVENT_EXTENDED_LEFT:
-        return Change::PrependedLeft;
-    default:
-        return Change::Replaced;
-    }
-}
 } // namespace
 
 struct ScreenshotScrollingPipeline::Impl {
@@ -870,28 +856,32 @@ struct ScreenshotScrollingPipeline::Impl {
         const QPointer<QObject> delivery(deliveryContext.get());
         QMetaObject::invokeMethod(
             worker,
-            snow_shot::runtime::trackRuntimeWork([receiver, delivery, target = worker,
-                                                  value = next->generation, frame,
-                                                  trace]() mutable {
-                SNOW_SCROLL_TRACE(trace,
-                                  trace->record(scrolling_perf::Stage::WorkerDispatch,
-                                                scrolling_perf::now() - trace->dispatchedAt));
-                const auto started = ScrollClock::now();
-                auto result = target->process(value, frame->release(), trace);
-                result.processingDuration = ScrollClock::now() - started;
-                result.change = stitchChange(result.event);
-                SNOW_SCROLL_TRACE(trace, trace->completedAt = scrolling_perf::now());
-                if (!delivery)
-                    return;
-                QMetaObject::invokeMethod(
-                    delivery,
-                    snow_shot::runtime::trackRuntimeWork(
-                        [receiver, delivery, result = std::move(result)]() mutable {
-                            if (delivery)
-                                receiver->m_impl->handleFrame(std::move(result));
-                        }),
-                    Qt::QueuedConnection);
-            }),
+            snow_shot::runtime::trackRuntimeWork(
+                [receiver, delivery, target = worker, value = next->generation,
+                 revision = controlRevision, frame, trace]() mutable {
+                    SNOW_SCROLL_TRACE(trace,
+                                      trace->record(scrolling_perf::Stage::WorkerDispatch,
+                                                    scrolling_perf::now() - trace->dispatchedAt));
+                    const auto started = ScrollClock::now();
+                    auto result = target->process(value, frame->release(), trace);
+                    result.processingDuration = ScrollClock::now() - started;
+                    SNOW_SCROLL_TRACE(trace, trace->completedAt = scrolling_perf::now());
+                    if (!delivery)
+                        return;
+                    QMetaObject::invokeMethod(
+                        delivery,
+                        snow_shot::runtime::trackRuntimeWork(
+                            [receiver, delivery, revision, result = std::move(result)]() mutable {
+                                if (!delivery)
+                                    return;
+                                auto& impl = *receiver->m_impl;
+                                result.confirmsCurrentSource =
+                                    impl.active && impl.controlRevision == revision &&
+                                    result.event >= 0 && !result.fatalError;
+                                impl.handleFrame(std::move(result));
+                            }),
+                        Qt::QueuedConnection);
+                }),
             Qt::QueuedConnection);
     }
     void handleFrame(ScrollingPipelineFrame result) {
@@ -904,13 +894,14 @@ struct ScreenshotScrollingPipeline::Impl {
         // A dispatched frame already changed the stitcher. Publish its result even
         // while paused, so the preview and trim coordinates stay in sync.
         if (++processedFrames == 1 || result.fatalError) {
+            const QSize size = result.preview ? result.preview->sourceSize : QSize(0, 0);
             logScrollingEvent("scrolling.stitch_result", generation,
                               {{QStringLiteral("count"), processedFrames},
                                {QStringLiteral("code"), result.event},
-                               {QStringLiteral("changed"), result.changed},
+                               {QStringLiteral("changed"), result.preview && result.preview->patch},
                                {QStringLiteral("fatal"), result.fatalError},
-                               {QStringLiteral("width"), result.sourceSize.width()},
-                               {QStringLiteral("height"), result.sourceSize.height()}},
+                               {QStringLiteral("width"), size.width()},
+                               {QStringLiteral("height"), size.height()}},
                               result.fatalError ? QtWarningMsg : QtInfoMsg);
         }
         auto trace = result.trace;
@@ -919,7 +910,6 @@ struct ScreenshotScrollingPipeline::Impl {
                                                scrolling_perf::now() - trace->completedAt));
         SNOW_SCROLL_TRACE(trace, trace->disposition = result.fatalError ? "error" : "processed");
         SNOW_SCROLL_TRACE(trace, trace->event = result.event);
-        SNOW_SCROLL_TRACE(trace, trace->outputHeight = result.sourceSize.height());
         QMetaObject::invokeMethod(
             producer,
             snow_shot::runtime::trackRuntimeWork(
@@ -1256,7 +1246,7 @@ ScreenshotScrollingSnapshot::rowSource(std::function<bool()> cancellationRequest
     // encoders can omit an opaque channel, including for a trimmed snapshot.
     using Alpha = ScreenshotImageAlphaContent;
     const auto opacity = std::make_shared<std::atomic<Alpha>>(Alpha::Unknown);
-    source.classifyAlpha = [read = source.readRows, size = source.size,
+    source.classifyAlpha = [snapshot, size = source.size,
                             opacity](const std::function<bool()>& cancel) {
         const auto cached = opacity->load(std::memory_order_relaxed);
         if (cached != Alpha::Unknown)
@@ -1266,24 +1256,23 @@ ScreenshotScrollingSnapshot::rowSource(std::function<bool()> cancellationRequest
         const qsizetype stride = qsizetype(size.width()) * 4;
         const auto batch =
             int(std::min<qsizetype>(size.height(), std::max<qsizetype>(1, 1024 * 1024 / stride)));
-        QImage buffer(size.width(), batch, QImage::Format_RGBA8888);
-        if (buffer.isNull())
-            return Alpha::Unknown;
         auto alpha = Alpha::Opaque;
         for (int first = 0; first < size.height();) {
             const int count = std::min(batch, size.height() - first);
-            if ((cancel && cancel()) || !read(first, count, stride, buffer.bits(), count * stride))
+            std::uint8_t opaque = 0;
+            if ((cancel && cancel()) ||
+                !snow_stitch_snapshot_rows_opaque(
+                    static_cast<const SnowStitchSnapshot*>(snapshot.get()),
+                    static_cast<std::uint32_t>(first), static_cast<std::uint32_t>(count), &opaque))
                 return Alpha::Unknown;
-            const QImage rows(buffer.constBits(), size.width(), count, stride,
-                              QImage::Format_RGBA8888);
-            alpha = snow_shot::image_codec::detail::imageAlphaContent(rows);
-            if (alpha != Alpha::Opaque)
+            if (opaque == 0) {
+                alpha = Alpha::NonOpaque;
                 break;
+            }
             first += count;
         }
         // Publish only verified results so an interrupted scan can be retried by another export.
-        if (alpha != Alpha::Unknown)
-            opacity->store(alpha, std::memory_order_relaxed);
+        opacity->store(alpha, std::memory_order_relaxed);
         return alpha;
     };
     return source;

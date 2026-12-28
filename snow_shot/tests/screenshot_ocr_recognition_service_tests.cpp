@@ -198,7 +198,7 @@ void modelInitializationFailureIsReportedOnRequestsAndRetries() {
         "a later OCR request should retry and report the selected model initialization failure");
 }
 
-void oneEngineIsInitializedAfterReadyAndReused() {
+void workerReusesRecognitionEngineAfterGroupingFailure() {
     using namespace snow_shot::diagnostics;
     QTemporaryDir directory;
     DiagnosticsOptions logging;
@@ -208,7 +208,14 @@ void oneEngineIsInitializedAfterReadyAndReused() {
     auto& diagnostics = DiagnosticsService::instance();
     require(diagnostics.initialize(logging), "engine reuse diagnostics must initialize");
     {
-        ScreenshotOcrRecognitionService service(sourceRuntimeOptions());
+        auto options = sourceRuntimeOptions();
+        // A failed grouping operation must leave the recognition session usable.
+        options.paragraphModelPath = directory.filePath(QStringLiteral("invalid-paragraph.onnx"));
+        QFile invalid(options.paragraphModelPath);
+        require(invalid.open(QIODevice::WriteOnly) && invalid.write("invalid") == 7,
+                "create the invalid paragraph model");
+        invalid.close();
+        ScreenshotOcrRecognitionService service(options);
         QObject receiver;
         const QImage image = whiteImage();
         int completions = 0;
@@ -222,9 +229,17 @@ void oneEngineIsInitializedAfterReadyAndReused() {
                 ++completions;
             });
         });
-        require(waitUntil([&] { return completions == 2 && service.processId() == 0; },
-                          kRecognitionTimeoutMs),
-                "both requests must finish and release the engine");
+        const QPolygonF quad{{1, 1}, {7, 1}, {7, 3}, {1, 3}};
+        const auto paragraphToken = service.groupParagraphs(
+            {image, request.canvasRect, {quad, quad.translated(0, 3)}}, &receiver,
+            [&](auto result) {
+                require(!result.error.isEmpty(), "invalid paragraph model must fail grouping");
+                ++completions;
+            });
+        require(paragraphToken &&
+                    waitUntil([&] { return completions == 3 && service.processId() == 0; },
+                              kRecognitionTimeoutMs),
+                "recognition and grouping requests must finish and release the engine");
         require(diagnostics.flush(), "engine reuse diagnostics must flush");
         QFile log(diagnostics.status().currentFile);
         require(log.open(QIODevice::ReadOnly), "engine reuse log must be readable");
@@ -239,9 +254,10 @@ void oneEngineIsInitializedAfterReadyAndReused() {
             if (event == QStringLiteral("ocr.engine_ready")) {
                 ++initializations;
                 require(readyCount == 1, "process readiness must precede model loading");
-                require(fields.value(QStringLiteral("operation")) == QStringLiteral("0") &&
+                require(fields.value(QStringLiteral("operation")) == QStringLiteral("1") &&
+                            fields.value(QStringLiteral("backend")) == QStringLiteral("cpu") &&
                             fields.value(QStringLiteral("outcome")) == QStringLiteral("succeeded"),
-                        "the real engine must initialize for a session");
+                        "the runtime must log the session operation and selected CPU backend");
             }
             if (event == QStringLiteral("ocr.process_ready"))
                 ++readyCount;
@@ -252,7 +268,7 @@ void oneEngineIsInitializedAfterReadyAndReused() {
             }
         }
         require(starts == 1 && initializations == 1 && workers == 2 && readyCount == 1,
-                "one worker engine must serve both requests after successful readiness");
+                "the worker must reuse its recognition engine across independent grouping");
     }
     diagnostics.shutdown();
 }
@@ -342,6 +358,23 @@ void residentRuntimeRebuildsWarmSessions() {
     diagnostics.shutdown();
 }
 
+// Cleanup may remove and recreate the staging directory. Observe the actual
+// download phase even when the loopback proxy rejects the request immediately.
+struct ModelDownloadObserver final : QObject {
+    explicit ModelDownloadObserver(const ScreenshotOcrRecognitionService& service) {
+        for (auto* assets : service.findChildren<ScreenshotOcrAssets*>()) {
+            connect(assets, &ScreenshotOcrAssets::statusChanged, this,
+                    [this](const ScreenshotOcrAssetStatus& status) {
+                        if (status.phase == ScreenshotOcrAssetPhase::Downloading &&
+                            status.component == u"models")
+                            started = true;
+                    });
+        }
+    }
+
+    bool started = false;
+};
+
 void diskBackedEngineCompletesThroughTheQtWorker(bool managedRuntime = false) {
     QTemporaryDir cache;
     require(cache.isValid(), "an isolated OCR cache is required");
@@ -414,9 +447,9 @@ void diskBackedEngineCompletesThroughTheQtWorker(bool managedRuntime = false) {
         synchronized.modelType = ScreenshotOcrModelType::Medium;
         synchronized.residentProcess = true;
         service.setRuntimeConfiguration(synchronized, true);
+        ModelDownloadObserver deferredDownload(service);
         require(waitUntil([&] { return !service.storageBusy(); }, 5000) &&
-                    service.modelFilesReady() &&
-                    !QDir(cache.path()).exists(QStringLiteral(".staging")),
+                    service.modelFilesReady() && !deferredDownload.started,
                 "a synchronized unavailable model keeps the ready model without downloading");
         QObject fallbackReceiver;
         bool fallbackCompleted = false;
@@ -431,8 +464,7 @@ void diskBackedEngineCompletesThroughTheQtWorker(bool managedRuntime = false) {
             });
         require(fallback != 0 &&
                     service.reprioritize(fallback, ScreenshotOcrRequestPriority::Interactive) &&
-                    waitUntil([&] { return QDir(cache.path()).exists(QStringLiteral(".staging")); },
-                              5000),
+                    waitUntil([&] { return deferredDownload.started; }, 5000),
                 "promoting a prefetch starts preparation of the deferred model");
         require(waitUntil([&] { return fallbackCompleted; }, kRecognitionTimeoutMs),
                 "deferred model preparation preserves active recognition");
@@ -444,16 +476,15 @@ void diskBackedEngineCompletesThroughTheQtWorker(bool managedRuntime = false) {
         options.tryCachedFallbackAtStartup = true;
         ScreenshotOcrRecognitionService restarted(options);
         restarted.setRuntimeConfiguration(synchronized, true);
+        ModelDownloadObserver explicitDownload(restarted);
         require(waitUntil([&] { return restarted.modelFilesReady(); }, 5000) &&
                     restarted.runtimeConfiguration().modelType == ScreenshotOcrModelType::Medium &&
                     restarted.assetStatus().phase == ScreenshotOcrAssetPhase::ReadyOffline &&
-                    !QDir(restartedCache.path()).exists(QStringLiteral(".staging")),
+                    !explicitDownload.started,
                 "resident startup restores a cached fallback without replacing the preference");
         synchronized.modelHotStart = true;
         restarted.setRuntimeConfiguration(synchronized, false);
-        require(waitUntil(
-                    [&] { return QDir(restartedCache.path()).exists(QStringLiteral(".staging")); },
-                    5000),
+        require(waitUntil([&] { return explicitDownload.started; }, 5000),
                 "explicitly choosing the uncached model starts its download while OCR is idle");
     }
 }
@@ -500,7 +531,7 @@ void renderOnlyWorkRunsOnTheOcrWorkerWithoutAnEngine(qreal scale = 1, bool fill 
         request.colorSource = ScreenshotOcrColorSource{
             source, canvasRect, std::make_shared<ScreenshotOcrPresentation>(*display)};
         request.prepareVisualColors = true;
-        request.renderFilteredImage = true;
+        request.rendering = ScreenshotOcrRendering::TextAndBackground;
         request.backgroundFill = true;
     }
 
@@ -537,6 +568,34 @@ void renderOnlyWorkRunsOnTheOcrWorkerWithoutAnEngine(qreal scale = 1, bool fill 
             "the filtered image should be sized to match its canvas rect at source resolution");
     require(waitUntil([&]() { return service.liveWorkerCount() == 0; }, 1'000),
             "the render-only OCR worker should retire after its queue drains");
+}
+
+void transformedBlurUsesDisplayPixelsAndPublishesSourceGeometry() {
+    ScreenshotOcrRecognitionService service;
+    QObject receiver;
+    ScreenshotOcrRequest request;
+    request.image = QImage(160, 80, QImage::Format_RGB32);
+    request.image.fill(Qt::white);
+    request.canvasRect = QRectF(200, 100, 160, 80);
+    request.presentation = filterPresentation(request.canvasRect.toRect());
+    request.backgroundColor = Qt::white;
+    request.prepareVisualColors = true;
+    request.rendering = ScreenshotOcrRendering::TextAndBackground;
+    QImage original(80, 160, QImage::Format_RGB32);
+    original.fill(Qt::black);
+    const auto source = filterPresentation(original.rect());
+    request.colorSource = ScreenshotOcrColorSource{original, original.rect(), source};
+    const auto sourceQuad = source->lines.at(0).quad;
+    bool completed = false;
+    const auto token = service.render(std::move(request), &receiver, [&](auto result) {
+        require(result.presentation && result.presentation->lines.at(0).quad == sourceQuad &&
+                    result.presentation->lines.at(0).blurredBackground.contrastingTextColor(
+                        Qt::white) == Qt::black,
+                "blur contrast must sample the transformed display and return source coordinates");
+        completed = true;
+    });
+    require(token && waitUntil([&] { return completed; }, kRecognitionTimeoutMs),
+            "transformed blur preparation must complete");
 }
 
 void destructionStaysBoundedWhileRendersAreInFlight() {
@@ -590,7 +649,8 @@ void recognitionRenderIntentCanChangeWhileQueued() {
                                                      promotedCompleted = true;
                                                  });
     require(promotedToken != 0 &&
-                service.setRenderFilteredImage(promotedToken, true, QColor(Qt::white)),
+                service.setRendering(promotedToken, ScreenshotOcrRendering::TextAndBackground,
+                                     QColor(Qt::white)),
             "a queued prefetch should accept interactive render promotion");
     require(
         waitUntil([&]() { return blockerCompleted && promotedCompleted; }, kRecognitionTimeoutMs),
@@ -602,7 +662,7 @@ void recognitionRenderIntentCanChangeWhileQueued() {
     ScreenshotOcrRequest suppressedRequest;
     suppressedRequest.image = promotedImage;
     suppressedRequest.canvasRect = QRectF(QPointF(), QSizeF(promotedImage.size()));
-    suppressedRequest.renderFilteredImage = true;
+    suppressedRequest.rendering = ScreenshotOcrRendering::TextAndBackground;
     bool suppressedCompleted = false;
     ScreenshotOcrRecognitionResult suppressedOutput;
     const auto suppressedToken = service.recognize(std::move(suppressedRequest), &receiver,
@@ -610,7 +670,8 @@ void recognitionRenderIntentCanChangeWhileQueued() {
                                                        suppressedOutput = std::move(result);
                                                        suppressedCompleted = true;
                                                    });
-    require(suppressedToken != 0 && service.setRenderFilteredImage(suppressedToken, false),
+    require(suppressedToken != 0 &&
+                service.setRendering(suppressedToken, ScreenshotOcrRendering::None),
             "an abandoned recognition should accept render suppression");
     require(waitUntil([&]() { return suppressedCompleted; }, kRecognitionTimeoutMs),
             "render-suppressed recognition should still complete and remain cacheable");
@@ -979,6 +1040,7 @@ void actualOcrCrashAfterInference() {
 
 int runOcrLifecycleChild();
 void ocrProcessLifecycleTests();
+void ocrGpuRecoveryTests();
 
 void storageRelocationPreservesServiceIdentity() {
     QTemporaryDir root;
@@ -1181,6 +1243,10 @@ int main(int argc, char** argv) {
     }
     if (qEnvironmentVariableIsSet("SNOW_TEST_OCR_LIFECYCLE_CHILD"))
         return runOcrLifecycleChild();
+    if (application.arguments().contains(QStringLiteral("--gpu-recovery"))) {
+        ocrGpuRecoveryTests();
+        return 0;
+    }
     if (application.arguments().contains(QStringLiteral("--process-lifecycle"))) {
         ocrProcessLifecycleTests();
         return 0;
@@ -1202,11 +1268,12 @@ int main(int argc, char** argv) {
     renderOnlyWorkRunsOnTheOcrWorkerWithoutAnEngine();
     renderOnlyWorkRunsOnTheOcrWorkerWithoutAnEngine(2);
     renderOnlyWorkRunsOnTheOcrWorkerWithoutAnEngine(1, true);
+    transformedBlurUsesDisplayPixelsAndPublishesSourceGeometry();
     destructionStaysBoundedWhileRendersAreInFlight();
     diskBackedEngineCompletesThroughTheQtWorker();
     residentRuntimeRebuildsWarmSessions();
     {
-        oneEngineIsInitializedAfterReadyAndReused();
+        workerReusesRecognitionEngineAfterGroupingFailure();
         recognitionRenderIntentCanChangeWhileQueued();
         concurrentRequestsCompleteExactlyOnce();
         recognitionRequestsKeepSubmissionOrder();

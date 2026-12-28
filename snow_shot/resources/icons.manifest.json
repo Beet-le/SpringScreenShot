@@ -46,6 +46,14 @@
       "fit": "contain"
     },
     {
+      "variant": "cursor",
+      "symbol": "WheelAdjustmentCursor",
+      "name": "wheel-adjustment-cursor",
+      "source": "../src/presentation/components/icons/resources/wheel-adjustment-cursor.svg",
+      "colorModel": "fullColor",
+      "fit": "contain"
+    },
+    {
       "variant": "outlined",
       "symbol": "ActualSize",
       "name": "actual-size",
@@ -447,9 +455,33 @@
     },
     {
       "variant": "outlined",
-      "symbol": "AutoScrollInterval",
-      "name": "auto-scroll-interval",
-      "source": "../src/presentation/components/icons/resources/auto-scroll-interval.svg",
+      "symbol": "AutoScrollIntervalDown",
+      "name": "auto-scroll-interval-down",
+      "source": "../src/presentation/components/icons/resources/auto-scroll-interval-down.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "AutoScrollIntervalLeft",
+      "name": "auto-scroll-interval-left",
+      "source": "../src/presentation/components/icons/resources/auto-scroll-interval-left.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "AutoScrollIntervalRight",
+      "name": "auto-scroll-interval-right",
+      "source": "../src/presentation/components/icons/resources/auto-scroll-interval-right.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "AutoScrollIntervalUp",
+      "name": "auto-scroll-interval-up",
+      "source": "../src/presentation/components/icons/resources/auto-scroll-interval-up.svg",
       "colorModel": "monochrome",
       "fit": "contain"
     },
@@ -506,6 +538,14 @@
       "symbol": "CreditsCoin",
       "name": "credits-coin",
       "source": "../src/presentation/components/icons/resources/credits-coin.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "CropEffectSize",
+      "name": "crop-effect-size",
+      "source": "../src/presentation/components/icons/resources/crop-effect-size.svg",
       "colorModel": "monochrome",
       "fit": "contain"
     },
@@ -682,6 +722,14 @@
       "symbol": "EraserTypeRectangle",
       "name": "eraser-type-rectangle",
       "source": "../src/presentation/components/icons/resources/eraser-type-rectangle.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "EraserTypeSmart",
+      "name": "eraser-type-smart",
+      "source": "../src/presentation/components/icons/resources/eraser-type-smart.svg",
       "colorModel": "monochrome",
       "fit": "contain"
     },
@@ -1386,6 +1434,14 @@
       "symbol": "ScreenshotRegionReduce",
       "name": "screenshot-region-reduce",
       "source": "../src/presentation/components/icons/resources/screenshot-region-reduce.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "ScreenshotRepeatLastCapture",
+      "name": "screenshot-repeat-last-capture",
+      "source": "../src/presentation/components/icons/resources/screenshot-repeat-last-capture.svg",
       "colorModel": "monochrome",
       "fit": "contain"
     },

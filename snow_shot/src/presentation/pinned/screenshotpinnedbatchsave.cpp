@@ -88,13 +88,13 @@ class ScreenshotPinnedBatchSaveSession final : public QObject {
         QString id;
         quint64 generation;
         [[nodiscard]] bool valid() const {
-            return window && !window->m_destroying && !window->m_closing &&
+            return window && !window->m_destroying && !window->isClosing() &&
                    window->persistenceId() == id && window->m_presentationGeneration == generation;
         }
     };
 
     [[nodiscard]] bool ownerValid() const {
-        return m_owner && !m_owner->m_destroying && !m_owner->m_closing &&
+        return m_owner && !m_owner->m_destroying && !m_owner->isClosing() &&
                m_owner->persistenceId() == m_ownerId &&
                m_owner->m_presentationGeneration == m_ownerGeneration;
     }
@@ -171,7 +171,8 @@ class ScreenshotPinnedBatchSaveSession final : public QObject {
         for (const auto& path : paths)
             suffixes.append(QFileInfo(path).fileName().mid(stem.size()));
         return {std::move(suffixes), std::numeric_limits<qint64>::max(),
-                [snapshot = std::move(snapshot)](const QString& path, const auto& cancel) {
+                [snapshot = std::move(snapshot)](const QString& path, const QString&,
+                                                 const auto& cancel) {
                     auto saved = ScreenshotRecognitionFileExport::saveToPath(
                         snapshot, path, false, [&] { return cancel.isCancellationRequested(); });
                     if (saved.succeeded())
@@ -180,7 +181,8 @@ class ScreenshotPinnedBatchSaveSession final : public QObject {
                         saved.wasCancelled ? ScreenshotExportFailureStage::Cancelled
                                            : ScreenshotExportFailureStage::File,
                         std::move(saved.error));
-                }};
+                },
+                ScreenshotBatchFileExport::File::Staging::Document};
     }
 #endif
 
@@ -235,7 +237,7 @@ bool ScreenshotPinnedWindow::batchSavePending() {
 }
 
 bool ScreenshotPinnedWindow::canStartBatchExport() const {
-    return !m_closing && !m_printPending && !property("saveDialogOpen").toBool() &&
+    return !isClosing() && !m_printPending && !property("saveDialogOpen").toBool() &&
            !batchSavePending();
 }
 
@@ -247,7 +249,7 @@ void ScreenshotPinnedWindow::savePinnedWindows(
 }
 
 void ScreenshotPinnedWindow::saveDisplayedPinnedWindowsToDirectory(const QString& directory) {
-    if (!m_closing && !batchSavePending())
+    if (!isClosing() && !batchSavePending())
         (new ScreenshotPinnedBatchSaveSession(this, displayedPinnedWindows()))->start(directory);
 }
 
@@ -260,7 +262,7 @@ void ScreenshotPinnedWindow::copyPinnedWindowFiles(
 }
 
 QString ScreenshotPinnedWindow::batchClipboardText() const {
-    if (m_closing || isLiveWindow())
+    if (isClosing() || isLiveWindow())
         return {};
     using snow_shot::presentation::originalOcrText;
     const auto* session = m_recognitionTargetReady ? m_recognitionSession.get() : nullptr;
@@ -291,7 +293,7 @@ bool ScreenshotPinnedWindow::hasBatchClipboardText(
 void ScreenshotPinnedWindow::copyPinnedWindowText(
     const QList<QPointer<ScreenshotPinnedWindow>>& targets) {
     auto* clipboard = QApplication::clipboard();
-    if (!clipboard || m_closing)
+    if (!clipboard || isClosing())
         return;
     QStringList parts;
     for (const auto& pin : targets) {

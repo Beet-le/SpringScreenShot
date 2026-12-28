@@ -1,27 +1,27 @@
 //! Execute a prepared clip export. Media-specific encoders own the frame and audio buffers.
-use super::options::ClipExportAction;
+use super::options::{ClipExportAction, EncodedVideo};
 use super::{
     ClipExportArtifact, ClipExportOutcome, ClipExportPlan, VideoReader, check_cancel, media_error,
 };
 use crate::error::{RecordingExportError as Error, Result};
-use crate::presets::{AppliedPreset, SourceVideoEncoding};
-use crate::{
-    ExportResult, ExportRuntimeReport, ExportStage, StreamingEncoder, StreamingEncoderConfig,
-    StreamingEncoderReport,
-};
+use crate::presets::SourceVideoEncoding;
+use crate::{StreamingEncoder, StreamingEncoderConfig, StreamingEncoderReport};
 use ffmpeg::{Rescale, Rounding};
 use ffmpeg_next as ffmpeg;
 use snow_core::cancellation::CancellationToken;
 use snow_memory::RasterBuffer;
-use snow_recording_model::{PlaybackSpeed, VideoEncodingSpeed};
+use snow_recording_effects::playback::{PlaybackRenderer, playback_content_key};
+use snow_recording_effects::surface::RgbaSurface;
+use snow_recording_model::FinalizedTimeline;
+use snow_recording_model::{PlaybackOverlay, PlaybackSpeed, VideoEncodingSpeed};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 
 struct OriginalVideoTiming {
     start: i64,
     end: i64,
     last_pts: i64,
+    pictures: i64,
     time_base: ffmpeg::Rational,
 }
 
@@ -34,7 +34,8 @@ impl OriginalVideoTiming {
             .ok_or_else(|| media_error("missing upgraded video track"))?;
         let start = stream.start_time();
         let time_base = stream.time_base();
-        Ok(start.rescale(time_base, self.time_base) == self.start
+        Ok(stream.frames() == self.pictures
+            && start.rescale(time_base, self.time_base) == self.start
             && start
                 .checked_add(stream.duration())
                 .is_some_and(|end| end.rescale(time_base, self.time_base) == self.end))
@@ -66,20 +67,21 @@ impl OriginalVideoTiming {
     }
 }
 
+impl EncodedVideo {
+    fn from_encoder(encoder: &StreamingEncoder) -> Self {
+        let (name, hardware) = encoder.opened_video_encoder();
+        Self {
+            name: name.to_owned(),
+            hardware,
+            applied_preset: encoder.applied_preset.clone(),
+        }
+    }
+}
+
 impl ClipExportPlan {
+    /// Publish the clip and report whether the file was copied or encoded.
     pub fn export(
         self,
-        destination: &Path,
-        token: &CancellationToken,
-        mut progress: impl FnMut(f32),
-    ) -> Result<()> {
-        self.materialize(destination, token, &mut progress)
-            .map(|_| ())
-    }
-
-    // Legacy exports promise a new file at destination even for source reuse.
-    pub(crate) fn materialize(
-        &self,
         destination: &Path,
         token: &CancellationToken,
         mut progress: impl FnMut(f32),
@@ -144,6 +146,9 @@ impl ClipExportPlan {
                 self.write_upgrade(config, *preset, replace, token, &mut progress)?
             }
             ClipExportAction::Render { .. } => {
+                if self.source.capture_file.is_some() {
+                    self.source.open_verified_capture()?;
+                }
                 // Keep in-progress media private. The final rename publishes it
                 // directly from the destination filesystem without copying it.
                 let staging =
@@ -152,34 +157,63 @@ impl ClipExportPlan {
                     .path()
                     .join("clip")
                     .with_extension(config.format.file_extension());
-                let ready = tempfile::TempPath::try_from_path(config.output_path.clone())?;
-                let mut staged = self.clone();
-                staged.config = config;
-                let (_, applied) = staged.render_output(token, |stage, done, total, _| {
-                    progress(if stage == ExportStage::Finalize {
-                        98.0
+                let mut report =
+                    |done: u64, total: u64| progress(98.0 * done as f32 / total.max(1) as f32);
+                let (ready, video) = if config.format == crate::ExportFormat::M4a {
+                    self.export_audio(&config, token, report)?;
+                    (config.output_path, None)
+                } else {
+                    // Unedited audio keeps its AAC packets, track offsets and disposition.
+                    let copy_audio = self.can_copy_audio();
+                    if copy_audio {
+                        config.audio.clear();
+                    }
+                    let video = self.export_file_video(config.clone(), token, &mut report)?;
+                    let ready = if copy_audio {
+                        let muxed = staging.path().join("complete.mp4");
+                        let duration = self.timing.duration_us().map_err(Error::InvalidConfig)?;
+                        crate::streaming::remux(
+                            &config.output_path,
+                            Some(&self.source.path),
+                            &muxed,
+                            (0, (1, 1_000_000).into()),
+                            (
+                                i64::try_from(duration)
+                                    .map_err(|_| media_error("recording duration overflow"))?,
+                                (1, 1_000_000).into(),
+                            ),
+                            None,
+                            Some(token),
+                        )?;
+                        muxed
                     } else {
-                        98.0 * done as f32 / total.max(1) as f32
-                    });
-                })?;
+                        config.output_path
+                    };
+                    (ready, Some(video))
+                };
+                let ready = tempfile::TempPath::try_from_path(ready)?;
+                if self.source.capture_file.is_some() {
+                    self.source.open_verified_capture()?;
+                }
                 token
                     .commit(|| publish_clip(ready, destination, replace))
                     .map_err(|_| Error::ExportCanceled)??;
-                self.written(applied)
+                self.written(video)
             }
         };
         progress(100.0);
         Ok(outcome)
     }
 
-    fn written(&self, applied_preset: Option<AppliedPreset>) -> ClipExportOutcome {
+    fn written(&self, video: Option<EncodedVideo>) -> ClipExportOutcome {
         ClipExportOutcome::Written(Arc::new(ClipExportArtifact {
             plan: self.clone(),
-            applied_preset,
+            video,
         }))
     }
 
-    /// Replace the capture only when the finalized, timeline-checked file is smaller.
+    /// Re-encode at the capture's configured quality and replace it only when
+    /// the finalized, timeline-checked file is smaller.
     /// The published recording remains playable through cancellation and retry.
     pub fn upgrade_original(
         &self,
@@ -256,79 +290,47 @@ impl ClipExportPlan {
             .original_video
             .as_ref()
             .expect("planned MP4 upgrade");
-        if original
-            .encoder
-            .as_ref()
-            .is_some_and(AppliedPreset::is_software)
-        {
-            video.prefer_hardware_h264 = false;
-            video.execution_mode = crate::ExportExecutionMode::SoftwareOnly;
-        }
-        let mut encoding = original.encoding(&video, original.bit_rate);
-        let search = original.searches_rates(preset, self.source.hdr);
-        let rates = super::compact::candidate_rates(encoding.target_rate, search);
-        let encode_share = if search { 0.8 } else { 1.0 };
-        for (attempt, &rate) in rates.iter().enumerate() {
-            check_cancel(token)?;
-            self.source.open_verified_capture()?;
-            let staging = crate::streaming::ClipStaging::create(destination_parent(&destination))?;
-            video.output_path = staging.path().join("video.mp4");
-            encoding.target_rate = rate;
-            let mut report =
-                |fraction: f32| progress(95.0 * (attempt as f32 + fraction) / rates.len() as f32);
-            let encoded =
-                self.export_original_video(&video, &encoding, preset, token, |done, total| {
-                    report(encode_share * done as f32 / total.max(1) as f32)
-                });
-            let (timing, applied) = match encoded {
-                Err(Error::Encode(_)) if attempt + 1 < rates.len() => continue,
-                result => result?,
-            };
-            self.source.open_verified_capture()?;
-            // Discard a failed trial before copying any audio into it.
-            if search
-                && !super::compact::meets_quality(
-                    &self.source,
-                    &video.output_path,
-                    token,
-                    |fraction| report(encode_share + (1.0 - encode_share) * fraction),
-                )?
-            {
-                continue;
-            }
-            let audio = (!self.config.audio.is_empty()).then_some(self.source.path.as_path());
-            let ready = timing.restore_movie_clock(&video.output_path, audio, token)?;
-            if ready.metadata()?.len() >= self.source.open_verified_capture()?.metadata()?.len() {
-                continue;
-            }
-            let ready = tempfile::TempPath::try_from_path(ready)?;
-            token
-                .commit(|| -> Result<()> {
-                    self.source.open_verified_capture()?;
-                    publish_clip(ready, &destination, replace)
-                })
-                .map_err(|_| Error::ExportCanceled)??;
-            return Ok(self.written(applied));
-        }
-        check_cancel(token)?;
         self.source.open_verified_capture()?;
-        Ok(ClipExportOutcome::ReusedSource)
+        let staging = crate::streaming::ClipStaging::create(destination_parent(&destination))?;
+        video.output_path = staging.path().join("video.mp4");
+        // Only apply a source bitrate budget when exporting a separate copy.
+        let encoding = if destination == self.source.path {
+            original.encoding()
+        } else {
+            original.compact_encoding(&video, original.bit_rate)
+        };
+        let (timing, encoded) =
+            self.export_original_video(&video, encoding, preset, token, |done, total| {
+                progress(95.0 * done as f32 / total.max(1) as f32)
+            })?;
+        self.source.open_verified_capture()?;
+        let audio = (!self.config.audio.is_empty()).then_some(self.source.path.as_path());
+        let ready = timing.restore_movie_clock(&video.output_path, audio, token)?;
+        if ready.metadata()?.len() >= self.source.open_verified_capture()?.metadata()?.len() {
+            check_cancel(token)?;
+            return Ok(ClipExportOutcome::ReusedSource);
+        }
+        let ready = tempfile::TempPath::try_from_path(ready)?;
+        token
+            .commit(|| -> Result<()> {
+                self.source.open_verified_capture()?;
+                publish_clip(ready, &destination, replace)
+            })
+            .map_err(|_| Error::ExportCanceled)??;
+        Ok(self.written(Some(encoded)))
     }
 
     fn export_original_video(
         &self,
         config: &StreamingEncoderConfig,
-        encoding: &SourceVideoEncoding,
+        encoding: SourceVideoEncoding,
         preset: VideoEncodingSpeed,
         token: &CancellationToken,
         mut progress: impl FnMut(u64, u64),
-    ) -> Result<(OriginalVideoTiming, Option<AppliedPreset>)> {
-        let source = self.source.as_ref();
-        let hdr_output = crate::preserves_hdr_output(source.hdr, config.format, config.codec);
+    ) -> Result<(OriginalVideoTiming, EncodedVideo)> {
         let cores = crate::codec::auto_thread_count_from_physical_cores();
-        let mut reader = VideoReader::open_with_decoder(source.clone(), |source, codec| {
-            offline_decoder_settings(codec, source.canvas(), source.hdr, cores)
-        })?;
+        let mut encoder = self.open_clip_encoder(config, Some(preset), Some(encoding))?;
+        let mut reader = self.open_export_reader(config, cores, &mut encoder)?;
         // Upgrading a capture preserves the video track's position on the movie clock.
         // Encode each decoded picture once, with its original spacing. Shift the staged
         // video back to its original start during remux, alongside the untouched audio.
@@ -336,15 +338,10 @@ impl ClipExportPlan {
             .input
             .stream(reader.stream)
             .ok_or_else(|| media_error("missing original video track"))?;
-        let mut encoder =
-            open_clip_encoder(config, Some(preset), Some(encoding.clone()), hdr_output)?;
-        let applied = encoder.applied_preset.clone();
-        let workers = crate::frame_converter::offline_conversion_threads(config, hdr_output, cores);
-        if workers > 1 {
-            encoder.configure_conversion_threads(workers)?;
-        }
+        let encoded = EncodedVideo::from_encoder(&encoder);
 
         let time_base = stream.time_base();
+        let expected_pictures = stream.frames();
         let start = stream.start_time();
         let duration = stream.duration();
         let end = start
@@ -365,10 +362,8 @@ impl ClipExportPlan {
         let mut pixels = RasterBuffer::new();
         let mut conversion = None;
         let mut yuv_frame = ffmpeg::frame::Video::empty();
-        let mut hdr_frame = hdr_output.then(|| {
-            ffmpeg::frame::Video::new(encoder.input_pixel_format(), config.width, config.height)
-        });
         let mut last_slot = None;
+        let mut pictures = 0;
         while let Some(timestamp) = reader.read_next(token)? {
             let relative = timestamp
                 .checked_sub(start)
@@ -384,15 +379,7 @@ impl ClipExportPlan {
                 ));
             }
             let decoded = reader.current_frame()?;
-            if let Some(hdr_frame) = &mut hdr_frame {
-                encode_hdr_frame(
-                    &mut encoder,
-                    &mut conversion,
-                    hdr_frame,
-                    decoded,
-                    slot as u64,
-                )?;
-            } else if !source.hdr && can_submit_sdr_yuv(decoded, encoder.input_pixel_format()) {
+            if can_submit_sdr_yuv(decoded, encoder.input_pixel_format()) {
                 encode_sdr_yuv_frame(
                     &mut encoder,
                     &mut conversion,
@@ -405,9 +392,15 @@ impl ClipExportPlan {
                 pixels = encoder.push_raster_rgba_frame_at_pts(slot as u64, pixels)?;
             }
             last_slot = Some(slot);
+            pictures += 1;
             progress((slot as u64 + 1).min(total), total);
         }
         let last_slot = last_slot.ok_or_else(|| media_error("recording has no decoded frames"))?;
+        if expected_pictures > 0 && pictures != expected_pictures {
+            return Err(media_error(
+                "decoded picture count differs from the original MP4",
+            ));
+        }
         encoder.finish_at_duration_us_with_end_pts_cancelable(
             duration_us,
             total.max(last_slot as u64 + 1),
@@ -418,68 +411,22 @@ impl ClipExportPlan {
                 start,
                 end,
                 last_pts: start + last_slot.rescale(frame_clock, time_base),
+                pictures,
                 time_base,
             },
-            applied,
+            encoded,
         ))
     }
 
-    pub(crate) fn render(
-        &self,
-        token: &CancellationToken,
-        progress: impl FnMut(ExportStage, u64, u64, Instant),
-    ) -> Result<ExportResult> {
-        self.render_output(token, progress)
-            .map(|(result, _)| result)
-    }
-
-    fn render_output(
-        &self,
-        token: &CancellationToken,
-        mut progress: impl FnMut(ExportStage, u64, u64, Instant),
-    ) -> Result<(ExportResult, Option<AppliedPreset>)> {
-        let config = &self.config;
-        check_cancel(token)?;
-        if let Ok(output) = config.output_path.canonicalize()
-            && output == self.source.path.canonicalize()?
-        {
-            return Err(Error::InvalidConfig(
-                "render destination must differ from the recording source".into(),
-            ));
-        }
-        let started = Instant::now();
-        let (report, applied) = if config.format == crate::ExportFormat::M4a {
-            progress(ExportStage::Plan, 0, 1, started);
-            (
-                self.export_audio(config, token, |done, total| {
-                    progress(ExportStage::AudioEncode, done, total, started)
-                })?,
-                None,
-            )
-        } else if let Some(metadata) = &self.source.metadata {
-            return crate::deferred::render_planned_video(self, metadata, token, progress);
-        } else {
-            progress(ExportStage::Plan, 0, 1, started);
-            self.export_file_video(config.clone(), token, |done, total| {
-                progress(ExportStage::VideoEncode, done, total, started)
-            })?
-        };
-        progress(ExportStage::Finalize, 1, 1, started);
-        Ok((
-            ExportResult {
-                output_path: config.output_path.clone(),
-                format: config.format,
-                duration_ms: self.timing.duration_us().map_err(Error::InvalidConfig)? / 1000,
-                runtime_report: ExportRuntimeReport {
-                    video_encoder: (!report.video_encoder.is_empty())
-                        .then_some(report.video_encoder),
-                    audio_encoder: report.audio_encoder,
-                    used_hardware_encode: report.used_hardware_video_encoder,
-                    ..Default::default()
-                },
-            },
-            applied,
-        ))
+    fn can_copy_audio(&self) -> bool {
+        self.source.config.format == crate::ExportFormat::Mp4
+            && self.config.format == crate::ExportFormat::Mp4
+            && !self.config.audio.is_empty()
+            && self.source.config.audio == self.config.audio
+            && self.range.start_us == 0
+            && self.range.end_us == self.source.duration_us
+            && self.speed == PlaybackSpeed::default()
+            && self.volume == super::ClipVolume::default()
     }
 
     fn export_file_video(
@@ -487,7 +434,7 @@ impl ClipExportPlan {
         mut config: StreamingEncoderConfig,
         token: &CancellationToken,
         mut progress: impl FnMut(u64, u64),
-    ) -> Result<(StreamingEncoderReport, Option<AppliedPreset>)> {
+    ) -> Result<EncodedVideo> {
         let source = self.source.as_ref();
         let range = self.range;
         let speed = self.speed;
@@ -529,48 +476,45 @@ impl ClipExportPlan {
                     .map_err(|_| Error::InvalidConfig("animation duration overflow".into()))?;
         }
         let cores = crate::codec::auto_thread_count_from_physical_cores();
-        let hdr_output = crate::preserves_hdr_output(source.hdr, config.format, config.codec);
         let source_encoding = self.trim_encoding(&config, token)?;
-        let direct_sdr = source_encoding.is_some() && !source.hdr;
-        let mut encoder =
-            open_clip_encoder(&config, self.render_preset(), source_encoding, hdr_output)?;
-        let mut reader = VideoReader::open_with_decoder(source.clone(), |source, codec| {
-            offline_decoder_settings(codec, source.canvas(), source.hdr, cores)
-        })?;
+        let mut encoder = self.open_clip_encoder(&config, self.render_preset(), source_encoding)?;
+        let mut reader = self.open_export_reader(&config, cores, &mut encoder)?;
         let mut audio = (!config.audio.is_empty())
             .then(|| crate::tempo::RetimedAudioReader::for_export(self))
             .transpose()?;
-        let workers =
-            crate::frame_converter::offline_conversion_threads(&config, hdr_output, cores);
-        if workers > 1 {
-            encoder.configure_conversion_threads(workers)?;
-        }
         let sparse_trim = unity && config.format == crate::ExportFormat::Mp4;
         if sparse_trim {
             encoder.set_frame_reuse(crate::VideoFrameReuse::Coalesce);
         }
-        let resize = ((config.width, config.height) != (source.config.width, source.config.height)
-            && !hdr_output)
-            .then(|| {
-                crate::resize::RecordingResizePlan::new(
-                    source.config.width,
-                    source.config.height,
-                    config.width,
-                    config.height,
-                )
-            });
+        let (source_width, source_height) = source.canvas();
+        let resize = ((config.width, config.height) != (source_width, source_height)).then(|| {
+            crate::resize::RecordingResizePlan::new(
+                source_width,
+                source_height,
+                config.width,
+                config.height,
+            )
+        });
         let resize_pool = resize.as_ref().and_then(|plan| plan.offline_pool(cores));
-        let prepared_sdr =
-            !unity && !config.format.is_animated_image() && !hdr_output && resize.is_none();
+        // A same-size trim or retime can reuse the decoded chroma grid at any preset.
+        let mp4 = source.config.format == crate::ExportFormat::Mp4
+            && config.format == crate::ExportFormat::Mp4;
+        let direct_sdr = mp4 && !self.playback_overlay.enabled() && resize.is_none();
+        let compose_yuv = mp4 && !direct_sdr;
+        let mut timer = super::yuv::Timer::default();
+        let prepared_sdr = !self.playback_overlay.enabled()
+            && !unity
+            && !config.format.is_animated_image()
+            && resize.is_none();
         let first = source.frame_at(range.start_us);
         let end = source.frame_at(range.end_us - 1) + 1;
         let mut pixels = RasterBuffer::new();
         let mut scaled = RasterBuffer::new();
+        let mut scaled_background_pts = None;
+        let mut yuv_background = None;
         let mut conversion = None;
         let mut yuv_frame = ffmpeg::frame::Video::empty();
-        let mut hdr_frame = hdr_output.then(|| {
-            ffmpeg::frame::Video::new(encoder.input_pixel_format(), config.width, config.height)
-        });
+        let mut spare_yuv = ffmpeg::frame::Video::empty();
         let mut previous_source = None;
         let mut previous_picture = None;
         let total = if variable_delays {
@@ -579,6 +523,30 @@ impl ClipExportPlan {
             timing
                 .frame_count_at(output_fps)
                 .map_err(Error::InvalidConfig)?
+        };
+        let output_size = (config.width, config.height);
+        // Keyboard rows are already in the recording. Draw the timer in the
+        // space reserved at capture and scale both together. Bar thickness
+        // is specified in final output pixels.
+        let resize_timer = resize.is_some()
+            && matches!(self.playback_overlay, PlaybackOverlay::PlaybackTime { .. });
+        let overlay_size = if resize_timer {
+            source.canvas()
+        } else {
+            output_size
+        };
+        let mut playback = if self.playback_overlay.enabled() {
+            Some((
+                PlaybackRenderer::from_font(
+                    self.playback_overlay,
+                    overlay_size,
+                    self.playback_font.clone(),
+                )
+                .map_err(Error::Export)?,
+                FinalizedTimeline::for_output(timing, output_fps).map_err(Error::InvalidConfig)?,
+            ))
+        } else {
+            None
         };
         for output_index in 0..total {
             check_cancel(token)?;
@@ -618,55 +586,130 @@ impl ClipExportPlan {
                 reader.read(at, token)?;
                 previous_source = Some(index);
             }
-            let picture = reader.current.as_ref().map(|(pts, _)| *pts);
+            let frame = playback
+                .as_ref()
+                .and_then(|(_, timeline)| timeline.frame(output_index));
+            let key = if let (Some(frame), Some((_, timeline))) = (frame, &playback) {
+                playback_content_key(self.playback_overlay, output_size.0, frame, Some(*timeline))
+                    .map_err(Error::Export)?
+            } else {
+                0
+            };
+            let (source_pts, decoded) = reader
+                .current
+                .as_ref()
+                .ok_or_else(|| media_error("no current frame"))?;
+            let source_pts = *source_pts;
+            let picture = (source_pts, key);
+            // Reuse requires the same source PTS. Lookahead only determines
+            // whether to save the clean resize before drawing a changing bar.
+            let hold_resize = resize.is_some()
+                && matches!(self.playback_overlay, PlaybackOverlay::ProgressBar { .. })
+                && output_index + 1 < total
+                && reader.next.as_ref().is_none_or(|(next, _)| {
+                    clock
+                        .at(output_index + 1, 1_000_000)
+                        .is_ok_and(|at| at < *next)
+                });
             // A decoded MP4 picture can span many output slots. The encoder owns its
             // last submitted image and can extend the hold without converting it again.
-            if !variable_delays && picture == previous_picture {
+            if !variable_delays && Some(picture) == previous_picture {
                 let keep_pts = !unity && config.format == crate::ExportFormat::Mp4;
                 encoder.repeat_video_frame_at_pts(pts, keep_pts)?;
-            } else if let Some(hdr_frame) = &mut hdr_frame {
-                encode_hdr_frame(
-                    &mut encoder,
-                    &mut conversion,
-                    hdr_frame,
-                    reader.current_frame()?,
-                    pts,
-                )?;
-            } else if direct_sdr
-                && can_submit_sdr_yuv(reader.current_frame()?, encoder.input_pixel_format())
+            } else if compose_yuv
+                && can_submit_sdr_yuv(decoded, encoder.input_pixel_format())
+                && super::yuv::can_edit(decoded, source.canvas())
             {
-                encode_sdr_yuv_frame(
-                    &mut encoder,
-                    &mut conversion,
-                    &mut yuv_frame,
-                    reader.current_frame()?,
-                    pts,
-                )?;
+                let target = encoder.input_pixel_format();
+                // The encoder retains the pending picture until its duration is known.
+                // Alternate destinations so the previous allocation can be reused.
+                // resize_yuv still checks writability for longer-lived codec references.
+                std::mem::swap(&mut yuv_frame, &mut spare_yuv);
+                if hold_resize && !matches!(&yuv_background, Some((at, _)) if *at == source_pts) {
+                    let mut clean = ffmpeg::frame::Video::empty();
+                    reader
+                        .scaler
+                        .resize_yuv(decoded, &mut clean, target, output_size)?;
+                    yuv_background = Some((source_pts, clean));
+                }
+                let background = match &yuv_background {
+                    Some((at, clean)) if *at == source_pts => clean,
+                    _ => decoded,
+                };
+                reader
+                    .scaler
+                    .resize_yuv(background, &mut yuv_frame, target, output_size)?;
+                if let PlaybackOverlay::ProgressBar { height, rgba } = self.playback_overlay {
+                    // For a progress bar the playback content key is its filled width.
+                    super::yuv::draw_bar(&mut yuv_frame, height, key as usize, rgba);
+                } else if let Some((renderer, timeline)) = playback.as_mut() {
+                    // The time key is elapsed whole seconds, including the final endpoint.
+                    let (badge, x, y) = renderer
+                        .time_badge(key * 1000, timeline.duration_ms())
+                        .map_err(Error::Export)?;
+                    timer.draw(&mut yuv_frame, key, badge, (x, y), resize.as_ref());
+                }
+                encoder.push_prepared_video_frame_ref_at_pts(pts, &yuv_frame)?;
+            } else if direct_sdr && can_submit_sdr_yuv(decoded, encoder.input_pixel_format()) {
+                encode_sdr_yuv_frame(&mut encoder, &mut conversion, &mut yuv_frame, decoded, pts)?;
             } else if prepared_sdr {
                 reader.prepare_rgba()?;
                 let frame = encoder.prepare_rgba_video_frame(&reader.converted)?;
                 encoder.push_prepared_video_frame_ref_at_pts(pts, &frame)?;
-            } else if let Some(resize) = &resize {
-                // A finalized file already contains the composited picture.
-                reader.prepare_rgba()?;
-                scaled.resize(config.width as usize * config.height as usize * 4, 0);
-                let row_bytes = source.config.width as usize * 4;
-                let len = row_bytes * source.config.height as usize;
-                let rgba = if reader.converted.stride(0) == row_bytes {
-                    &reader.converted.data(0)[..len]
-                } else {
-                    // Area filtering benefits from packed rows when the decoded frame is padded.
-                    pixels.resize(len, 0);
-                    reader.copy_prepared_rgba(&mut pixels);
-                    &pixels
-                };
-                resize.resize_with_pool(rgba, &mut scaled, resize_pool.as_ref());
-                scaled = encoder.push_raster_rgba_frame_at_pts(pts, scaled)?;
             } else {
-                reader.copy_rgba_buffer(&mut pixels)?;
-                pixels = encoder.push_raster_rgba_frame_at_pts(pts, pixels)?;
+                let mut draw_overlay = |pixels: &mut [u8]| -> Result<()> {
+                    if let (Some(frame), Some((renderer, timeline))) = (frame, &mut playback) {
+                        renderer
+                            .draw_to(
+                                &mut RgbaSurface {
+                                    pixels,
+                                    dimensions: overlay_size,
+                                },
+                                frame,
+                                Some(*timeline),
+                            )
+                            .map_err(Error::Export)?;
+                    }
+                    Ok(())
+                };
+                // The decoded background stays clean when the overlay is drawn
+                // on the output copy. A pre-resize timer paints the source itself.
+                let clean_background = !resize_timer
+                    && previous_picture.is_some_and(|(at, _)| at == source_pts)
+                    && reader.converted.width() != 0;
+                if !clean_background {
+                    reader.prepare_rgba()?;
+                }
+                let buffer = if let Some(resize) = &resize {
+                    scaled.resize_for_overwrite(config.width as usize * config.height as usize * 4);
+                    if scaled_background_pts == Some(source_pts) {
+                        scaled.copy_from_slice(&pixels);
+                    } else {
+                        let rgba = reader.packed_rgba(&mut pixels);
+                        if resize_timer {
+                            draw_overlay(rgba)?;
+                        }
+                        resize.resize_with_pool(rgba, &mut scaled, resize_pool.as_ref());
+                        // The packed input scratch is now free to cache the clean resize.
+                        scaled_background_pts = None;
+                        if hold_resize {
+                            pixels.resize_for_overwrite(scaled.len());
+                            pixels.copy_from_slice(&scaled);
+                            scaled_background_pts = Some(source_pts);
+                        }
+                    }
+                    &mut scaled
+                } else {
+                    pixels.resize_for_overwrite(source_width as usize * source_height as usize * 4);
+                    reader.copy_prepared_rgba(&mut pixels);
+                    &mut pixels
+                };
+                if !resize_timer {
+                    draw_overlay(buffer)?;
+                }
+                *buffer = encoder.push_raster_rgba_frame_at_pts(pts, std::mem::take(buffer))?;
             }
-            previous_picture = picture;
+            previous_picture = Some(picture);
             if let Some(audio) = &mut audio {
                 let audio_end = (u128::from(output_index + 1) * 48_000 / u128::from(config.fps))
                     .min(u128::from(audio.total_samples())) as u64;
@@ -683,13 +726,13 @@ impl ClipExportPlan {
                 self.volume,
             )?;
         }
-        let applied = encoder.applied_preset.clone();
-        let report = if variable_delays {
+        let encoded = EncodedVideo::from_encoder(&encoder);
+        if variable_delays {
             encoder.finish_at_duration_us_cancelable(output_duration_us, token)
         } else {
             encoder.finish_at_duration_us_with_end_pts_cancelable(output_duration_us, total, token)
         }?;
-        Ok((report, applied))
+        Ok(encoded)
     }
 
     fn export_audio(
@@ -736,28 +779,69 @@ impl ClipExportPlan {
             Some(token),
         )
     }
-}
 
-fn open_clip_encoder(
-    config: &StreamingEncoderConfig,
-    preset: Option<VideoEncodingSpeed>,
-    encoding: Option<SourceVideoEncoding>,
-    hdr_output: bool,
-) -> Result<StreamingEncoder> {
-    let mut builder = StreamingEncoder::builder(config.clone())
-        .offline_output_with_preset(preset)
-        .source_encoding(encoding)
-        .audio_input_channels(2);
-    if hdr_output {
-        builder = builder.hdr10_cpu_input();
+    fn open_export_reader(
+        &self,
+        config: &StreamingEncoderConfig,
+        cores: usize,
+        encoder: &mut StreamingEncoder,
+    ) -> Result<VideoReader> {
+        let (_, hardware) = encoder.opened_video_encoder();
+        let workers = crate::frame_converter::offline_conversion_threads(
+            config,
+            self.source.config.format,
+            self.source.canvas(),
+            cores,
+            hardware,
+        );
+        if workers.from_rgba > 1 {
+            encoder.configure_conversion_threads(workers.from_rgba)?;
+        }
+        VideoReader::open_with_decoder(
+            self.source.as_ref().clone(),
+            workers.source_scaler,
+            |source, codec| {
+                offline_decoder_settings(codec, source.canvas(), workers.software_decode)
+            },
+        )
     }
-    builder.create()
+
+    fn open_clip_encoder(
+        &self,
+        config: &StreamingEncoderConfig,
+        preset: Option<VideoEncodingSpeed>,
+        encoding: Option<SourceVideoEncoding>,
+    ) -> Result<StreamingEncoder> {
+        let builder = StreamingEncoder::builder(config.clone())
+            .offline_output_with_preset(preset)
+            .source_encoding(encoding)
+            .audio_input_channels(2);
+        // A resize or retime can discard the encoder preset without changing the source transfer.
+        #[cfg(target_os = "macos")]
+        let builder = if config.format == crate::ExportFormat::Mp4
+            && self
+                .source
+                .original_video
+                .as_ref()
+                .is_some_and(|video| video.srgb)
+        {
+            builder.srgb_input()
+        } else {
+            builder
+        };
+        builder.create()
+    }
 }
 
 fn can_submit_sdr_yuv(decoded: &ffmpeg::frame::Video, target: ffmpeg::format::Pixel) -> bool {
-    use ffmpeg::format::Pixel::{NV12, P010LE, YUV420P, YUV420P10LE};
-    matches!(decoded.format(), YUV420P | NV12 | YUV420P10LE | P010LE)
-        && matches!(target, YUV420P | NV12 | YUV420P10LE | P010LE)
+    use crate::frame_converter::is_supported_yuv420;
+    use ffmpeg::chroma::Location;
+    is_supported_yuv420(decoded.format())
+        && is_supported_yuv420(target)
+        && matches!(
+            decoded.chroma_location(),
+            Location::Left | Location::Unspecified
+        )
         && decoded.color_space() == ffmpeg::color::Space::BT709
         && decoded.color_range() != ffmpeg::color::Range::JPEG
 }
@@ -801,61 +885,25 @@ fn encode_sdr_yuv_frame(
     encoder.push_prepared_video_frame_ref_at_pts(pts, output)
 }
 
-fn encode_hdr_frame(
-    encoder: &mut StreamingEncoder,
-    conversion: &mut Option<ffmpeg::software::scaling::Context>,
-    output: &mut ffmpeg::frame::Video,
-    decoded: &ffmpeg::frame::Video,
-    pts: u64,
-) -> Result<()> {
-    if decoded.format() == output.format()
-        && decoded.width() == output.width()
-        && decoded.height() == output.height()
-        && decoded.color_range() != ffmpeg::color::Range::JPEG
-    {
-        return encoder.push_prepared_video_frame_ref_at_pts(pts, decoded);
-    }
-    if conversion.is_none() {
-        let mut scaler = ffmpeg::software::scaling::Context::get(
-            decoded.format(),
-            decoded.width(),
-            decoded.height(),
-            output.format(),
-            output.width(),
-            output.height(),
-            ffmpeg::software::scaling::Flags::BICUBIC,
-        )
-        .map_err(media_error)?;
-        crate::hdr::scaler_colors(&mut scaler, true, false)?;
-        *conversion = Some(scaler);
-    }
-    crate::codec::ensure_video_frame_writable(output)?;
-    conversion
-        .as_mut()
-        .unwrap()
-        .run(decoded, output)
-        .map_err(media_error)?;
-    crate::hdr::frame(output, true);
-    encoder.push_prepared_video_frame_ref_at_pts(pts, output)
-}
-
 fn offline_decoder_settings(
     codec: ffmpeg::codec::Id,
     (width, height): (u32, u32),
-    hdr: bool,
-    cores: usize,
+    software_workers: Option<u8>,
 ) -> (bool, u8) {
     let pixels = u64::from(width) * u64::from(height);
     // CPU export must read back hardware-decoded pictures. Use the actual
     // input codec and keep the source layouts where software decode won.
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        match (codec, hdr) {
-            (ffmpeg::codec::Id::H264, false) if pixels <= 4096 * 2160 => return (false, 2),
-            (ffmpeg::codec::Id::HEVC, false) if pixels <= 1920 * 1080 => return (false, 2),
-            (ffmpeg::codec::Id::HEVC, true) if pixels <= 4096 * 2160 && cores >= 6 => {
-                return (false, 4);
-            }
-            _ => {}
+    let software = match codec {
+        ffmpeg::codec::Id::H264 => pixels <= 4096 * 2160,
+        ffmpeg::codec::Id::HEVC => pixels <= 1920 * 1080,
+        _ => false,
+    };
+    if software {
+        if let Some(workers) = software_workers {
+            return (false, workers);
+        }
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            return (false, 2);
         }
     }
     (true, 2)
@@ -992,19 +1040,44 @@ mod tests {
     use ffmpeg_next::codec::Id;
 
     #[test]
-    fn offline_decoder_selection_bounds_hdr_and_preserves_large_sdr_hevc_policy() {
+    #[cfg(windows)]
+    fn parallel_mp4_export_uses_the_source_codec_to_avoid_readback() {
+        for workers in [2, 4] {
+            for (codec, size) in [
+                (Id::H264, (854, 480)),
+                (Id::HEVC, (854, 480)),
+                (Id::H264, (3840, 2160)),
+                (Id::HEVC, (1920, 1080)),
+            ] {
+                assert_eq!(
+                    offline_decoder_settings(codec, size, Some(workers)),
+                    (false, workers)
+                );
+            }
+            for (codec, size) in [
+                (Id::H264, (5120, 2880)),
+                (Id::HEVC, (3840, 2160)),
+                (Id::VP9, (1920, 1080)),
+            ] {
+                assert_eq!(
+                    offline_decoder_settings(codec, size, Some(workers)),
+                    (true, 2)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn offline_decoder_selection_preserves_large_hevc_policy() {
         let apple_silicon = cfg!(all(target_os = "macos", target_arch = "aarch64"));
-        for (codec, size, hdr, cores, expected) in [
-            (Id::H264, (3840, 2160), false, 10, (false, 2)),
-            (Id::HEVC, (1920, 1080), false, 10, (false, 2)),
-            (Id::HEVC, (3840, 2160), false, 10, (true, 2)),
-            (Id::HEVC, (3840, 2160), true, 10, (false, 4)),
-            (Id::HEVC, (3840, 2160), true, 4, (true, 2)),
-            (Id::HEVC, (5120, 2880), true, 10, (true, 2)),
-            (Id::VP9, (1920, 1080), false, 10, (true, 2)),
+        for (codec, size, expected) in [
+            (Id::H264, (3840, 2160), (false, 2)),
+            (Id::HEVC, (1920, 1080), (false, 2)),
+            (Id::HEVC, (3840, 2160), (true, 2)),
+            (Id::VP9, (1920, 1080), (true, 2)),
         ] {
             assert_eq!(
-                offline_decoder_settings(codec, size, hdr, cores),
+                offline_decoder_settings(codec, size, None),
                 if apple_silicon { expected } else { (true, 2) }
             );
         }

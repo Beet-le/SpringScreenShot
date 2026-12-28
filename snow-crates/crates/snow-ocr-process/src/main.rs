@@ -10,7 +10,7 @@ mod worker;
 use worker::{Work, WorkResult, worker_loop};
 
 use memmap2::Mmap;
-use protocol::{Decoder, Kind, put_f32, put_string, put_u8, put_u32, read_frame, write_frame};
+use protocol::{Decoder, Kind, Replies, put_f32, put_string, put_u8, put_u32, read_frame};
 mod engine;
 use engine::{Engine, InputImage, OcrLine, make_engine, make_engine_for_models};
 use std::{
@@ -103,71 +103,20 @@ fn worker_event(
     );
 }
 
-fn initialize_engine(
-    config: &Config,
-    thread_budget: usize,
-    previous: Option<Engine>,
-    acceleration: &acceleration::Acceleration,
-) -> Option<Engine> {
-    let started = Instant::now();
-    let gpu = config
-        .hardware_acceleration
-        .then(|| acceleration.snapshot())
-        .flatten();
-    let previous = previous.filter(|engine| engine.uses_gpu() == gpu.is_some());
-    let reused = previous.is_some();
-    let use_gpu = gpu.is_some();
-    let result = match previous {
-        Some(engine) => engine.recreate(),
-        None => make_engine(config, thread_budget, gpu),
-    }
-    .or_else(|error| {
-        if !use_gpu || !worker::gpu_failure(error.kind()) {
-            return Err(error);
-        }
-        acceleration.retire();
-        worker_event(
-            "ocr.gpu_fallback",
-            0,
-            "preparation",
-            "cpu",
-            "fallback",
-            0,
-            &error.to_string(),
-        );
-        make_engine(config, thread_budget, None)
-    })
-    .map_err(|e| e.to_string());
-    worker_event(
-        "ocr.engine_ready",
-        0,
-        if reused {
-            "request_reset"
-        } else {
-            "initialization"
-        },
-        result.as_ref().map_or("cpu", Engine::backend),
-        if result.is_ok() {
-            "succeeded"
-        } else {
-            "failed"
-        },
-        started.elapsed().as_millis(),
-        result.as_ref().err().map_or("", String::as_str),
-    );
-    result.ok()
-}
-
 fn session_config(payload: &[u8]) -> io::Result<Config> {
     let mut d = Decoder::new(payload);
-    // Preserve the protocol 8 field and ignore either historical resize value.
-    wire_boolean(d.u8()?)?;
+    if d.u8()? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "nonzero reserved OCR byte",
+        ));
+    }
     let text_detection_processing = TextDetectionProcessing::from_wire(d.u8()?)?;
     let hardware_acceleration = wire_boolean(d.u8()?)?;
     let detector_model = PathBuf::from(d.string()?);
     let recognizer_model = PathBuf::from(d.string()?);
-    // Protocol 8 retains the historical dictionary path field.
-    d.string()?;
+    // Snow Shot sends the dictionary path in protocol 8. The recognizer embeds its own.
+    let _dictionary_path = d.string()?;
     if !d.done() {
         return Err(io::Error::other("invalid OCR session configuration"));
     }
@@ -302,7 +251,7 @@ fn main() -> io::Result<()> {
     }
     diagnostics::initialize();
     let mut reader = BufReader::new(std::io::stdin());
-    let mut writer = BufWriter::new(std::io::stdout());
+    let replies = Arc::new(Replies::new(BufWriter::new(std::io::stdout())));
     let startup = match read_frame(&mut reader) {
         Ok(frame) => frame,
         Err(error) => {
@@ -323,10 +272,11 @@ fn main() -> io::Result<()> {
     let result_tx = event_tx.clone();
     let acceleration = acceleration::Acceleration::new();
     let worker_acceleration = acceleration.clone();
+    let worker_replies = replies.clone();
     let worker = thread::Builder::new()
         .name("snow-ocr-inference".into())
-        .spawn(move || worker_loop(work_rx, result_tx, worker_acceleration))?;
-    write_frame(&mut writer, Kind::Ready, 0, &ready_payload())?;
+        .spawn(move || worker_loop(work_rx, result_tx, worker_acceleration, &worker_replies))?;
+    replies.send(Kind::Ready, 0, &ready_payload())?;
     let command_tx = event_tx.clone();
     thread::spawn(move || read_commands(reader, command_tx));
     let mut shared: Option<(u64, SharedImage)> = None;
@@ -362,23 +312,15 @@ fn main() -> io::Result<()> {
                                 }
                             }
                         }
-                        write_frame(
-                            &mut writer,
-                            Kind::ParagraphsComplete,
-                            completion.id,
-                            &payload,
-                        )?;
+                        replies.send(Kind::ParagraphsComplete, completion.id, &payload)?;
                     }
                     WorkResult::Prepared(id, ok) => {
-                        write_frame(&mut writer, Kind::SessionReady, id, &[u8::from(ok)])?
+                        replies.send(Kind::SessionReady, id, &[u8::from(ok)])?
                     }
-                    WorkResult::Released(id) => {
-                        write_frame(&mut writer, Kind::SessionReleased, id, &[])?
-                    }
+                    WorkResult::Released(id) => replies.send(Kind::SessionReleased, id, &[])?,
                     WorkResult::Complete(completion) => {
                         active = None;
-                        write_frame(
-                            &mut writer,
+                        replies.send(
                             Kind::Complete,
                             completion.id,
                             &completion_payload(&completion),
@@ -391,7 +333,7 @@ fn main() -> io::Result<()> {
             Ok(Event::AccelerationReady) => {
                 // Disabled/stale discoveries never change the host's session generation.
                 if acceleration.snapshot().is_some() {
-                    write_frame(&mut writer, Kind::AccelerationReady, 0, &[])?;
+                    replies.send(Kind::AccelerationReady, 0, &[])?;
                 }
                 continue;
             }
@@ -450,14 +392,14 @@ fn main() -> io::Result<()> {
                     },
                 ));
                 last_sequence = 0;
-                write_frame(&mut writer, Kind::BufferAttached, frame.request_id, &[])?;
+                replies.send(Kind::BufferAttached, frame.request_id, &[])?;
             }
             Kind::DetachBuffer => {
                 if shared.as_ref().map(|(id, _)| *id) != Some(frame.request_id) {
                     return Err(io::Error::other("stale OCR buffer detach"));
                 }
                 shared = None;
-                write_frame(&mut writer, Kind::BufferDetached, frame.request_id, &[])?;
+                replies.send(Kind::BufferDetached, frame.request_id, &[])?;
             }
             Kind::Submit => {
                 let mut d = Decoder::new(&frame.payload);
@@ -488,7 +430,7 @@ fn main() -> io::Result<()> {
                 let mut ack = Vec::new();
                 ack.extend_from_slice(&generation.to_le_bytes());
                 ack.extend_from_slice(&sequence.to_le_bytes());
-                write_frame(&mut writer, Kind::ImageConsumed, frame.request_id, &ack)?;
+                replies.send(Kind::ImageConsumed, frame.request_id, &ack)?;
             }
             Kind::Recognize | Kind::GroupParagraphs => {
                 if active.is_some() {
@@ -554,7 +496,7 @@ fn main() -> io::Result<()> {
     drop(shared);
     drop(work_tx);
     let _ = worker.join();
-    write_frame(&mut writer, Kind::ShutdownAck, 0, &[])
+    replies.send(Kind::ShutdownAck, 0, &[])
 }
 
 #[cfg(test)]
@@ -567,7 +509,9 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let worker_sender = tx.clone();
         let mut commands = Vec::new();
-        super::write_frame(&mut commands, super::Kind::ReleaseSession, 17, &[]).unwrap();
+        super::Replies::new(&mut commands)
+            .send(super::Kind::ReleaseSession, 17, &[])
+            .unwrap();
         super::read_commands(std::io::Cursor::new(commands), tx);
         assert!(matches!(rx.recv().unwrap(), super::Event::Command(frame)
             if frame.kind == super::Kind::ReleaseSession && frame.request_id == 17));
@@ -582,7 +526,12 @@ mod tests {
         let (event_tx, event_rx) = std::sync::mpsc::channel();
         let command_sender = event_tx.clone();
         let worker = std::thread::spawn(move || {
-            super::worker_loop(work_rx, event_tx, crate::acceleration::Acceleration::new())
+            super::worker_loop(
+                work_rx,
+                event_tx,
+                crate::acceleration::Acceleration::new(),
+                &super::Replies::new(std::io::sink()),
+            )
         });
         work_tx.send(super::Work::Release(42)).unwrap();
         assert!(matches!(
@@ -597,34 +546,34 @@ mod tests {
         assert!(event_rx.recv().is_err());
     }
 
-    fn session_payload(
-        legacy_resize: u8,
-        text_detection_processing: u8,
-        reserved: &str,
-    ) -> Vec<u8> {
+    fn session_payload(text_detection_processing: u8, dictionary: &str) -> Vec<u8> {
         let mut payload = Vec::new();
-        put_u8(&mut payload, legacy_resize);
+        put_u8(&mut payload, 0);
         put_u8(&mut payload, text_detection_processing);
         put_u8(&mut payload, 0);
-        for path in ["det.onnx", "rec.onnx", reserved] {
+        for path in ["det.onnx", "rec.onnx", dictionary] {
             put_string(&mut payload, path);
         }
         payload
     }
 
     #[test]
-    fn session_config_ignores_legacy_resize_policy() {
-        let default = session_config(&session_payload(0, 0, "")).unwrap();
-        let legacy = session_config(&session_payload(1, 0, "")).unwrap();
-        assert!(default == legacy);
-        assert!(session_config(&session_payload(2, 0, "")).is_err());
+    fn session_config_rejects_nonzero_reserved_byte() {
+        let mut payload = session_payload(0, "");
+        for value in [1, 2, 255] {
+            payload[0] = value;
+            assert_eq!(
+                session_config(&payload).err().unwrap().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
     }
 
     #[test]
-    fn session_config_ignores_legacy_dictionary_path() {
-        let empty = session_config(&session_payload(0, 0, "")).unwrap();
-        let old = session_config(&session_payload(0, 0, "legacy.txt")).unwrap();
-        assert!(empty == old);
+    fn session_config_accepts_the_clients_optional_dictionary_path() {
+        let empty = session_config(&session_payload(0, "")).unwrap();
+        let supplied = session_config(&session_payload(0, "keys.txt")).unwrap();
+        assert!(empty == supplied);
     }
 
     #[test]
@@ -633,7 +582,7 @@ mod tests {
             (0, TextDetectionProcessing::AccuracyFirst),
             (1, TextDetectionProcessing::SpeedFirst),
         ] {
-            let mut payload = session_payload(0, wire, "");
+            let mut payload = session_payload(wire, "");
             let config = session_config(&payload).unwrap();
             assert_eq!(config.text_detection_processing, expected);
             assert_eq!(config.detector_model, PathBuf::from("det.onnx"));
@@ -648,7 +597,7 @@ mod tests {
 
     #[test]
     fn session_acceleration_is_explicit_and_strictly_boolean() {
-        let mut payload = session_payload(0, 0, "");
+        let mut payload = session_payload(0, "");
         assert!(!session_config(&payload).unwrap().hardware_acceleration);
         payload[2] = 1;
         assert!(session_config(&payload).unwrap().hardware_acceleration);
@@ -662,7 +611,7 @@ mod tests {
     #[test]
     fn session_config_rejects_missing_processing_and_truncated_paths() {
         for processing in [0, 1] {
-            let payload = session_payload(0, processing, "legacy.txt");
+            let payload = session_payload(processing, "keys.txt");
             for length in 0..payload.len() {
                 assert_eq!(
                     session_config(&payload[..length]).err().unwrap().kind(),

@@ -3,7 +3,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use snow_core::cancellation::CancellationToken;
+
 use crate::backend::CaptureBackendKind;
+use crate::capture_session::DesktopSnapshotContext;
 use crate::error::{CaptureError, CaptureResult, FirstFrameTimeoutKind};
 use crate::{CaptureTarget, CaptureWorkload};
 
@@ -195,33 +198,76 @@ impl FirstFrameDeadline {
     }
 }
 
+// A prepared capturer can retain an acquisition. Only the dispatch owns the
+// shared resources, and a layout retry starts a new dispatch with the same deadline.
+#[derive(Clone, Debug, Default)]
+enum AcquisitionMode {
+    #[default]
+    Reusable,
+    OneShot,
+    Desktop(std::sync::Weak<DesktopSnapshotContext>),
+}
+
 /// The deadline belongs to the target. Ownership of snapshot pixels belongs to
 /// one native source and is shared only with the worker serving that source.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Acquisition {
     deadline: Option<FirstFrameDeadline>,
     has_pixels: Option<Arc<AtomicBool>>,
-    one_shot: bool,
+    mode: AcquisitionMode,
+    stream_stop: Option<CancellationToken>,
 }
 
 impl Acquisition {
     pub(crate) fn new(deadline: Option<FirstFrameDeadline>) -> Self {
         Self {
             deadline,
-            has_pixels: None,
-            one_shot: false,
+            ..Self::default()
         }
+    }
+
+    /// Keep the stream's stop signal after the first-frame deadline is retired.
+    pub(crate) fn streaming(stop: &CancellationToken) -> Self {
+        Self {
+            stream_stop: Some(stop.clone()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn stream_stop(&self) -> Option<&CancellationToken> {
+        self.stream_stop.as_ref()
     }
 
     pub(crate) fn one_shot(deadline: FirstFrameDeadline) -> Self {
         Self {
-            one_shot: true,
+            mode: AcquisitionMode::OneShot,
+            ..Self::new(Some(deadline))
+        }
+    }
+
+    pub(crate) fn desktop_snapshot(
+        deadline: FirstFrameDeadline,
+        context: &Arc<DesktopSnapshotContext>,
+    ) -> Self {
+        Self {
+            mode: AcquisitionMode::Desktop(Arc::downgrade(context)),
             ..Self::new(Some(deadline))
         }
     }
 
     pub(crate) fn is_one_shot(&self) -> bool {
-        self.one_shot
+        !matches!(self.mode, AcquisitionMode::Reusable)
+    }
+
+    pub(crate) fn is_desktop_snapshot(&self) -> bool {
+        matches!(self.mode, AcquisitionMode::Desktop(_))
+    }
+
+    pub(crate) fn desktop_context(&self) -> Option<Arc<DesktopSnapshotContext>> {
+        match &self.mode {
+            AcquisitionMode::Desktop(context) => context.upgrade(),
+            _ => None,
+        }
     }
 
     pub(crate) fn deadline(&self) -> Option<&FirstFrameDeadline> {
@@ -230,7 +276,8 @@ impl Acquisition {
 
     pub(crate) fn source(&self, backend: CaptureBackendKind) -> CaptureResult<Self> {
         let Some(deadline) = &self.deadline else {
-            return Ok(Self::default());
+            // Reopened sources still need to observe the stream's stop signal.
+            return Ok(self.clone());
         };
         deadline.check()?;
         *deadline.0.backend.lock().unwrap() = backend;
@@ -238,7 +285,8 @@ impl Acquisition {
             deadline: Some(deadline.clone()),
             has_pixels: (deadline.0.workload == CaptureWorkload::Snapshot)
                 .then(|| Arc::new(AtomicBool::new(false))),
-            one_shot: self.one_shot,
+            mode: self.mode.clone(),
+            stream_stop: self.stream_stop.clone(),
         })
     }
 
@@ -357,6 +405,29 @@ pub fn report_timeout(error: &CaptureError) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_dispatch_is_independent_of_the_retry_deadline() {
+        let deadline = FirstFrameDeadline::snapshot(&CaptureTarget::PrimaryMonitor);
+        let desktop = Arc::new(DesktopSnapshotContext::default());
+        let source = Acquisition::desktop_snapshot(deadline.clone(), &desktop)
+            .source(CaptureBackendKind::Gdi)
+            .unwrap();
+        assert!(source.is_one_shot() && source.is_desktop_snapshot());
+        assert!(Arc::ptr_eq(&source.desktop_context().unwrap(), &desktop));
+        drop(desktop);
+        assert!(source.desktop_context().is_none());
+
+        let next = Arc::new(DesktopSnapshotContext::default());
+        let retry = Acquisition::desktop_snapshot(deadline.clone(), &next);
+        assert_eq!(
+            retry.deadline().unwrap().expires_at(),
+            deadline.expires_at()
+        );
+        assert!(Arc::ptr_eq(&retry.desktop_context().unwrap(), &next));
+        assert!(!Acquisition::one_shot(deadline.clone()).is_desktop_snapshot());
+        assert!(!Acquisition::new(Some(deadline)).is_one_shot());
+    }
 
     #[test]
     fn first_frame_source_readiness_is_local_and_recovery_reuses_the_deadline() {

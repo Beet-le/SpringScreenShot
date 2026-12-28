@@ -134,6 +134,7 @@ pub struct EffectsPreview {
     continuity: u64,
     next_movement_sequence: u64,
     last_render_ms: u64,
+    last_webcam_poll_ms: u64,
     webcam: crate::webcam::WebcamOverlay,
     keyboard_filter: KeyboardFilter,
 }
@@ -199,6 +200,7 @@ impl EffectsPreview {
             continuity: 0,
             next_movement_sequence: 0,
             last_render_ms: 0,
+            last_webcam_poll_ms: 0,
             webcam: Default::default(),
             keyboard_filter: KeyboardFilter::default(),
         }
@@ -306,16 +308,24 @@ impl EffectsPreview {
             self.key_event(event.event(at_ms, style, self.config.show_keyboard));
         }
     }
+    fn poll_webcam(&mut self, now: u64) -> bool {
+        let Some(webcam) = &self.config.webcam else {
+            return false;
+        };
+        self.last_webcam_poll_ms = now;
+        let frame = webcam.source.snapshot(Instant::now());
+        self.webcam.prepare(
+            frame.frame.as_deref(),
+            webcam.style,
+            self.config.effects_output(),
+        )
+    }
+
     pub fn render(&mut self, now: u64) -> Result<PreviewLayers, String> {
         self.surface.clear();
         self.keyboard_surface.clear();
-        if let Some(webcam) = &self.config.webcam {
-            let frame = webcam.source.snapshot(Instant::now());
-            self.webcam.prepare(
-                frame.frame.as_deref(),
-                webcam.style,
-                self.config.effects_output(),
-            );
+        if self.config.webcam.is_some() {
+            self.poll_webcam(now);
             self.webcam.draw_to(&mut self.surface);
         }
         if let Some(center) = self.highlight_position() {
@@ -344,6 +354,12 @@ impl EffectsPreview {
         })
     }
     pub fn next_frame_at(&mut self, now: u64) -> Option<u64> {
+        self.next_deadline(now).0
+    }
+
+    // A camera poll alone need not clear, rasterize and publish the scene.
+    // Tied animation deadlines must always render, even on a repeated image.
+    fn next_deadline(&mut self, now: u64) -> (Option<u64>, bool) {
         let keyboard = self.input_effects.next_key_frame_at(now);
         let motion = (self.trail.has_active_animation(now) || !self.clicks.is_empty())
             .then(|| self.last_render_ms.saturating_add(PREVIEW_FRAME_MS));
@@ -354,8 +370,13 @@ impl EffectsPreview {
             .is_some_and(|webcam| {
                 self.webcam.visible() || webcam.source.snapshot(Instant::now()).error.is_none()
             })
-            .then(|| self.last_render_ms.saturating_add(33));
-        [keyboard, motion, camera].into_iter().flatten().min()
+            .then(|| self.last_webcam_poll_ms.saturating_add(33));
+        let input = keyboard.into_iter().chain(motion).min();
+        match (input, camera) {
+            (None, Some(at)) => (Some(at), true),
+            (Some(animation), Some(at)) if at < animation => (Some(at), true),
+            _ => (input, false),
+        }
     }
     pub fn allocated_bytes(&self) -> usize {
         self.surface.allocated_bytes() + self.keyboard_surface.allocated_bytes()
@@ -363,7 +384,7 @@ impl EffectsPreview {
 }
 
 enum Command {
-    Configure(PreviewConfig),
+    Configure(Box<PreviewConfig>),
     Stop,
 }
 
@@ -414,7 +435,7 @@ impl PreviewSession {
             snow_macos::text::prepare_keyboard_layout();
         }
         // Keep only the newest configuration; rapid color/geometry updates never block Qt.
-        let command = Command::Configure(config);
+        let command = Command::Configure(Box::new(config));
         match self.sender.try_send(command) {
             Ok(()) => Ok(()),
             Err(crossbeam_channel::TrySendError::Full(command)) => {
@@ -524,7 +545,7 @@ fn run(
                 );
                 match receiver.recv() {
                     Ok(Command::Configure(next)) => {
-                        config = next;
+                        config = *next;
                         continue;
                     }
                     _ => break,
@@ -614,10 +635,10 @@ fn run(
                 dirty = false;
             }
             let now = elapsed(Instant::now());
-            let deadline = if dirty {
-                Some(next_frame)
+            let (deadline, camera_only) = if dirty {
+                (Some(next_frame), false)
             } else {
-                effects.next_frame_at(now)
+                effects.next_deadline(now)
             };
             let timer = deadline
                 .map(|at| crossbeam_channel::after(Duration::from_millis(at.saturating_sub(now))))
@@ -631,7 +652,7 @@ fn run(
                 recv(receiver) -> command => match command {
                     Ok(Command::Configure(next)) => {
                         let layout_only = effects.update_webcam_layout(&next);
-                        config = next;
+                        config = *next;
                         if layout_only {
                             dirty = true;
                         } else {
@@ -641,7 +662,9 @@ fn run(
                     _ => return,
                 },
                 // Service an elapsed frame deadline even during continuous mouse movement.
-                recv(timer) -> _ => { dirty = true; },
+                recv(timer) -> _ => {
+                    dirty = !camera_only || effects.poll_webcam(elapsed(Instant::now()));
+                },
                 recv(mouse) -> event => if let Ok(event) = event {
                     dirty |= effects.observe_movements(event, mouse, elapsed);
                 },
@@ -663,7 +686,7 @@ fn run(
         // A rasterization failure is reported once and does not cause automatic retries.
         drop(input);
         match receiver.recv() {
-            Ok(Command::Configure(next)) => config = next,
+            Ok(Command::Configure(next)) => config = *next,
             _ => break,
         }
     }
@@ -682,18 +705,13 @@ mod tests {
 
     #[test]
     fn mixed_keycap_batches_match_chronological_input_before_and_after_admission() {
-        use crate::recorded::RecordedEffects;
-        use snow_recording_model::{
-            EffectsConfig, InputMouseButton, PlaybackOverlay, RecordedInput, RecordedInputEvent,
-            RecordedMouseClick, RenderConfig,
-        };
-
         struct Colored;
         impl KeycapRasterizer for Colored {
             fn rasterize(
                 &mut self,
                 label: &str,
                 _: f32,
+                _: Option<snow_core::keycap_layout::InlineCount<'_>>,
             ) -> Result<crate::keyboard_overlay::Keycap, String> {
                 let color = match label {
                     "A" => [200, 0, 0, 255],
@@ -710,12 +728,14 @@ mod tests {
         let style = KeyboardOverlayConfig {
             font: None,
             keycap_size: 64,
+            merge_consecutive_text: false,
             background_rgba: [0; 4],
             text_rgba: [255; 4],
             border_rgba: [0; 4],
             labels: Default::default(),
         };
         let key = |at_ms, key, down, label: &str| crate::keyboard_overlay::KeyEvent {
+            action: KeyAction::Plain,
             at_ms,
             key,
             down,
@@ -760,27 +780,8 @@ mod tests {
                 cfg.record_mouse_scrolling = true;
                 cfg.keyboard = Some(style.clone());
                 let mut preview = EffectsPreview::new(cfg, Some(Box::new(Colored)));
-                let mut replay = RecordedEffects::new(
-                    RenderConfig {
-                        output_width: 640,
-                        output_height: 480,
-                        output_fps: 30,
-                        playback_overlay: PlaybackOverlay::None,
-                        effects: EffectsConfig {
-                            show_cursor: false,
-                            show_keyboard: true,
-                            record_mouse_clicks: true,
-                            record_mouse_scrolling: true,
-                            keyboard: Some(style.clone()),
-                            ..Default::default()
-                        },
-                    },
-                    (640, 480),
-                    Some(Box::new(Colored)),
-                )
-                .unwrap();
                 let mut reference = KeyboardOverlay::new((640, 480), Box::new(Colored));
-                for (sequence, index) in order.into_iter().enumerate() {
+                for index in order {
                     let key = events[index].clone();
                     let button = match key.key {
                         0x200 => Some(ObservedMouseButton::Left),
@@ -788,7 +789,7 @@ mod tests {
                         0x206 => Some(ObservedMouseButton::ScrollDown),
                         _ => None,
                     };
-                    let record = if let Some(button) = button {
+                    if let Some(button) = button {
                         preview.mouse_event(
                             &MouseClickObservation {
                                 at: Instant::now(),
@@ -800,28 +801,9 @@ mod tests {
                             },
                             key.at_ms,
                         );
-                        if button.scroll_direction().is_some() {
-                            RecordedInput::Scroll(key)
-                        } else {
-                            RecordedInput::Click(RecordedMouseClick {
-                                x: 0,
-                                y: 0,
-                                button: InputMouseButton::Left,
-                                down: key.down,
-                                key,
-                            })
-                        }
                     } else {
-                        preview.key_event(key.clone());
-                        RecordedInput::Key(key)
-                    };
-                    replay
-                        .observe(&RecordedInputEvent {
-                            timestamp_ms: admission_ms,
-                            sequence: sequence as u64,
-                            event: record,
-                        })
-                        .unwrap();
+                        preview.key_event(key);
+                    }
                 }
                 let mut next = 0;
                 for now in [0, 9, 10, 20, 30, 50, 60, 80, 100, 280, 1300, 1600, 2000] {
@@ -842,17 +824,11 @@ mod tests {
                         &expected,
                         &description,
                     );
-                    let mut actual = TileSurface::new((640, 480));
-                    replay
-                        .input_effects
-                        .draw_keyboard_to(&mut actual, now)
-                        .unwrap();
-                    assert_tiles(actual.snapshot(), &expected, &description);
                 }
             }
         }
     }
-    use crate::keyboard_overlay::{KeyEvent, Keycap};
+    use crate::keyboard_overlay::{KeyAction, KeyEvent, Keycap};
     use crate::laser_trail::LaserTrail;
     use crate::mouse_effects::draw_clicks_to;
     use crate::mouse_hook::{MovementSender, ObservedMouseButton};
@@ -880,14 +856,15 @@ mod tests {
     }
 
     #[test]
-    fn scrolling_preview_matches_replay_and_unchanged_bursts_do_not_publish() {
-        use crate::recorded::RecordedEffects;
-        use snow_recording_model::{
-            EffectsConfig, PlaybackOverlay, RecordedInput, RecordedInputEvent, RenderConfig,
-        };
+    fn scrolling_preview_unchanged_bursts_do_not_publish() {
         struct Blank;
         impl KeycapRasterizer for Blank {
-            fn rasterize(&mut self, _: &str, _: f32) -> Result<Keycap, String> {
+            fn rasterize(
+                &mut self,
+                _: &str,
+                _: f32,
+                _: Option<snow_core::keycap_layout::InlineCount<'_>>,
+            ) -> Result<Keycap, String> {
                 Ok(Keycap {
                     width: 240,
                     height: 64,
@@ -898,6 +875,7 @@ mod tests {
         let style = KeyboardOverlayConfig {
             font: None,
             keycap_size: 64,
+            merge_consecutive_text: false,
             background_rgba: [0, 0, 0, 200],
             text_rgba: [255; 4],
             border_rgba: [0; 4],
@@ -914,32 +892,13 @@ mod tests {
         cfg.record_mouse_scrolling = true;
         cfg.keyboard = Some(style.clone());
         let mut preview = EffectsPreview::new(cfg.clone(), Some(Box::new(Blank)));
-        let policy = RenderConfig {
-            output_width: cfg.canvas.0,
-            output_height: cfg.canvas.1,
-            output_fps: 30,
-            playback_overlay: PlaybackOverlay::None,
-            effects: EffectsConfig {
-                show_cursor: false,
-                record_mouse_scrolling: true,
-                keyboard: Some(style.clone()),
-                ..EffectsConfig::default()
-            },
-        };
-        let mut replay =
-            RecordedEffects::new(policy.clone(), cfg.canvas, Some(Box::new(Blank))).unwrap();
-        let mut records = Vec::new();
-        let mut revision = 0;
-        for (sequence, (at_ms, button, changed)) in [
+        for (at_ms, button, changed) in [
             (0, ObservedMouseButton::ScrollUp, true),
             (200, ObservedMouseButton::ScrollUp, false),
             (450, ObservedMouseButton::ScrollUp, false),
             (500, ObservedMouseButton::ScrollDown, true),
             (751, ObservedMouseButton::ScrollDown, false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ] {
             let observation = MouseClickObservation {
                 at: Instant::now(),
                 x: 20,
@@ -949,80 +908,9 @@ mod tests {
                 modifiers: [true; 8],
             };
             preview.mouse_event(&observation, at_ms);
-            let record = RecordedInputEvent {
-                timestamp_ms: at_ms,
-                sequence: sequence as u64,
-                event: RecordedInput::Scroll(observation.event(at_ms, &style, true)),
-            };
-            if let RecordedInput::Scroll(key) = &record.event {
-                assert!(key.modifiers.is_empty());
-            }
-            replay.observe(&record).unwrap();
-            records.push(record);
-            assert_eq!(replay.observation_revision(), revision);
+            assert!(observation.event(at_ms, &style, true).modifiers.is_empty());
             assert_eq!(preview.input_effects.keyboard_needs_frame(at_ms), changed);
-            assert_eq!(replay.needs_frame(at_ms), changed);
-            revision = replay.observation_revision();
-            let live = preview.render(at_ms + 180).unwrap();
-            let mut surface = TileSurface::new(cfg.canvas);
-            replay
-                .input_effects
-                .draw_keyboard_to(&mut surface, at_ms + 180)
-                .unwrap();
-            let saved = surface.snapshot();
-            assert_eq!(live.keyboard.len(), saved.len());
-            for (a, b) in live.keyboard.iter().zip(saved.iter()) {
-                assert_eq!((a.x, a.y, &a.pixels), (b.x, b.y, &b.pixels));
-            }
-        }
-        // Seeking reconstructs the same burst history from original observation timestamps.
-        let mut seek = RecordedEffects::new(policy, cfg.canvas, Some(Box::new(Blank))).unwrap();
-        for record in &records {
-            seek.observe(record).unwrap();
-        }
-        let mut a = TileSurface::new(cfg.canvas);
-        let mut b = TileSurface::new(cfg.canvas);
-        replay.input_effects.draw_keyboard_to(&mut a, 1000).unwrap();
-        seek.input_effects.draw_keyboard_to(&mut b, 1000).unwrap();
-        for (a, b) in a.snapshot().iter().zip(b.snapshot().iter()) {
-            assert_eq!(a.pixels, b.pixels);
-        }
-        // A reversal admitted on an earlier output slot cannot change current pixels.
-        let future = KeyEvent {
-            at_ms: 1100,
-            key: 0x205,
-            down: true,
-            label: "Localized up".into(),
-            modifiers: vec![],
-        };
-        replay
-            .observe(&RecordedInputEvent {
-                timestamp_ms: 1000,
-                sequence: 99,
-                event: RecordedInput::Scroll(future.clone()),
-            })
-            .unwrap();
-        a.clear();
-        b.clear();
-        replay.input_effects.draw_keyboard_to(&mut a, 1050).unwrap();
-        seek.input_effects.draw_keyboard_to(&mut b, 1050).unwrap();
-        assert_eq!(a.snapshot().len(), b.snapshot().len());
-        for (a, b) in a.snapshot().iter().zip(b.snapshot().iter()) {
-            assert_eq!(a.pixels, b.pixels);
-        }
-        seek.observe(&RecordedInputEvent {
-            timestamp_ms: 1100,
-            sequence: 99,
-            event: RecordedInput::Scroll(future),
-        })
-        .unwrap();
-        a.clear();
-        b.clear();
-        replay.input_effects.draw_keyboard_to(&mut a, 1280).unwrap();
-        seek.input_effects.draw_keyboard_to(&mut b, 1280).unwrap();
-        assert_eq!(a.snapshot().len(), b.snapshot().len());
-        for (a, b) in a.snapshot().iter().zip(b.snapshot().iter()) {
-            assert_eq!(a.pixels, b.pixels);
+            preview.render(at_ms + 180).unwrap();
         }
         preview.reset_inputs(1000);
         preview.mouse_event(
@@ -1212,7 +1100,12 @@ mod tests {
     fn desktop_points_map_to_display_pixels_without_scaling_effect_styles() {
         struct FixedSquare;
         impl KeycapRasterizer for FixedSquare {
-            fn rasterize(&mut self, _: &str, scale: f32) -> Result<Keycap, String> {
+            fn rasterize(
+                &mut self,
+                _: &str,
+                scale: f32,
+                _: Option<snow_core::keycap_layout::InlineCount<'_>>,
+            ) -> Result<Keycap, String> {
                 assert_eq!(scale, 1.0);
                 Ok(Keycap {
                     width: 64,
@@ -1447,15 +1340,22 @@ mod tests {
                     ));
                     assert_eq!(preview.next_frame_at(at), Some(33));
                 }
+                assert_eq!(preview.next_deadline(33), (Some(33), true));
+                assert!(!preview.poll_webcam(33), "unchanged pixels need no repaint");
+                assert_eq!(preview.next_deadline(33), (Some(66), true));
                 source.report_error("disconnected".into());
                 assert_eq!(
-                    preview.next_frame_at(33),
-                    Some(33),
+                    preview.next_frame_at(66),
+                    Some(66),
                     "clear the last visible camera frame"
                 );
-                assert!(preview.render(33).unwrap().is_empty());
+                assert!(
+                    preview.poll_webcam(66),
+                    "disconnect must invalidate the image"
+                );
+                assert!(preview.render(66).unwrap().is_empty());
                 assert_eq!(
-                    preview.next_frame_at(33),
+                    preview.next_frame_at(66),
                     None,
                     "a failed camera must not keep notifying the UI"
                 );
@@ -1471,7 +1371,12 @@ mod tests {
     }
     struct Solid;
     impl KeycapRasterizer for Solid {
-        fn rasterize(&mut self, _: &str, _: f32) -> Result<Keycap, String> {
+        fn rasterize(
+            &mut self,
+            _: &str,
+            _: f32,
+            _: Option<snow_core::keycap_layout::InlineCount<'_>>,
+        ) -> Result<Keycap, String> {
             Ok(Keycap {
                 width: 40,
                 height: 20,
@@ -1497,6 +1402,7 @@ mod tests {
     }
     fn key(at_ms: u64, down: bool) -> KeyEvent {
         KeyEvent {
+            action: KeyAction::Plain,
             at_ms,
             down,
             key: 65,
@@ -1516,6 +1422,7 @@ mod tests {
         preview.key_event(key(10, false));
         assert!(preview.render(10).unwrap().is_empty());
         let mut shortcut = key(20, true);
+        shortcut.action = KeyAction::Shortcut;
         shortcut.modifiers = vec![(0xa2, "Left Ctrl".into())];
         preview.key_event(shortcut);
         preview.key_event(key(30, false));
@@ -1532,6 +1439,7 @@ mod tests {
         cfg.keyboard_filter.record_control_keys = false;
         let mut preview = EffectsPreview::new(cfg, None);
         let mut event = key(0, true);
+        event.action = KeyAction::Shortcut;
         event.modifiers = vec![(0xa2, "Left Ctrl".into())];
         preview.key_event(event.clone());
         event.key = 0x200;
@@ -1548,7 +1456,12 @@ mod tests {
     fn preview_keycaps_keep_fixed_size_in_capture_coordinates() {
         struct FixedSquare;
         impl KeycapRasterizer for FixedSquare {
-            fn rasterize(&mut self, _: &str, scale: f32) -> Result<Keycap, String> {
+            fn rasterize(
+                &mut self,
+                _: &str,
+                scale: f32,
+                _: Option<snow_core::keycap_layout::InlineCount<'_>>,
+            ) -> Result<Keycap, String> {
                 assert_eq!(scale, 1.0);
                 Ok(Keycap {
                     width: 64,
@@ -1841,6 +1754,71 @@ mod tests {
         assert!(preview.render(600).unwrap().is_empty());
         assert_eq!(preview.next_frame_at(600), None);
     }
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn repeated_shortcut_preview_matches_video_as_count_grows() {
+        let (width, height) = (768, 256);
+        for size in [32, 64, 128] {
+            let style = KeyboardOverlayConfig {
+                font: None,
+                keycap_size: size,
+                merge_consecutive_text: false,
+                background_rgba: [25, 30, 40, 204],
+                text_rgba: [255; 4],
+                border_rgba: [80, 80, 80, 204],
+                labels: Default::default(),
+            };
+            let mut cfg = config();
+            cfg.region = (0, 0, width, height);
+            cfg.canvas = (width, height);
+            cfg.output = cfg.canvas;
+            cfg.keyboard = Some(style.clone());
+            let rasterizer = || crate::keyboard_rasterizer::create(&style).unwrap();
+            let mut video = KeyboardOverlay::new(cfg.output, rasterizer()).with_keycap_size(size);
+            let mut preview = EffectsPreview::new(cfg, Some(rasterizer()));
+            let mut last_width = 0;
+            for i in 0..10 {
+                let at = i * 250;
+                let mut press = key(at, true);
+                press.action = KeyAction::Shortcut;
+                press.modifiers.push((0xa2, "Left Ctrl".into()));
+                for event in [press, key(at + 10, false)] {
+                    preview.key_event(event.clone());
+                    video.model.event(event);
+                }
+                if !matches!(i, 0 | 1 | 9) {
+                    continue;
+                }
+                let frame = preview.render(at + 200).unwrap();
+                let mut rendered = [0, 0, 0, 255].repeat((width * height) as usize);
+                video.draw(&mut rendered, at + 200).unwrap();
+                let mut tiled = [0, 0, 0, 255].repeat((width * height) as usize);
+                for tile in frame.keyboard {
+                    for (index, pixel) in tile.pixels.chunks_exact(4).enumerate() {
+                        let x = tile.x + index as u32 % TILE_SIZE;
+                        let y = tile.y + index as u32 / TILE_SIZE;
+                        let dst = ((y * width + x) * 4) as usize;
+                        tiled[dst..dst + 3].copy_from_slice(&pixel[..3]);
+                    }
+                }
+                assert!(
+                    rendered == tiled,
+                    "preview differs at size {size}, press {}",
+                    i + 1
+                );
+                let y = height - 48 - size / 2;
+                let row = &rendered[(y * width * 4) as usize..][..(width * 4) as usize];
+                let ink = row.chunks_exact(4).filter(|p| p[0] > 0).count();
+                assert!(
+                    ink > last_width,
+                    "missing or stale count on press {}",
+                    i + 1
+                );
+                last_width = ink;
+            }
+        }
+    }
+
     #[test]
     fn tiled_alpha_matches_video_composition_for_clicks_and_keyboard() {
         for (button, duration) in [
@@ -1850,9 +1828,9 @@ mod tests {
         ] {
             let mut value = config();
             value.trail_duration_ms = duration;
-            value.output = (256, 128);
-            value.region = (-500, 20, 256, 128);
-            value.canvas = (256, 128);
+            value.output = (256, 256);
+            value.region = (-500, 20, 256, 256);
+            value.canvas = (256, 256);
             let mut preview = EffectsPreview::new(value.clone(), Some(Box::new(Solid)));
             let mut video_trail = LaserTrail::new(duration);
             let view = preview.trail.desktop_viewport().unwrap();
@@ -1877,9 +1855,24 @@ mod tests {
                 button,
             };
             preview.click(click);
-            preview.keyboard.as_mut().unwrap().model.event(key(0, true));
+            let mut keyboard = KeyboardOverlay::new(value.output, Box::new(Solid));
+            // The same input reaches the tiled preview and the encoded frame.
+            // Include a dimmed text run and a repeated shortcut on the newest row.
+            for at in [0, 20, 40, 60] {
+                let mut press = key(at, true);
+                if at < 40 {
+                    press.action = KeyAction::Text('a');
+                } else {
+                    press.action = KeyAction::Shortcut;
+                    press.modifiers.push((0xa2, "Left Ctrl".into()));
+                }
+                for event in [press, key(at + 10, false)] {
+                    preview.key_event(event.clone());
+                    keyboard.model.event(event);
+                }
+            }
             let frame = preview.render(200).unwrap();
-            let mut expected = [20, 40, 60, 255].repeat(256 * 128);
+            let mut expected = [20, 40, 60, 255].repeat(256 * 256);
             video_trail.draw(&mut expected, value.output, 200, value.trail);
             draw_clicks_to(
                 &mut RgbaSurface {
@@ -1891,12 +1884,10 @@ mod tests {
                 value.click,
                 value.output,
             );
-            let mut keyboard = KeyboardOverlay::new(value.output, Box::new(Solid));
-            keyboard.model.event(key(0, true));
             keyboard.draw(&mut expected, 200).unwrap();
-            let mut actual = [20, 40, 60, 255].repeat(256 * 128);
+            let mut actual = [20, 40, 60, 255].repeat(256 * 256);
             for tile in frame.mouse.into_iter().chain(frame.keyboard) {
-                for y in 0..TILE_SIZE.min(128 - tile.y) {
+                for y in 0..TILE_SIZE.min(256 - tile.y) {
                     for x in 0..TILE_SIZE.min(256 - tile.x) {
                         let src = &tile.pixels[((y * TILE_SIZE + x) * 4) as usize..][..4];
                         let dst =

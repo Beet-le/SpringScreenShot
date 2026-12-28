@@ -259,6 +259,14 @@ int verifyFollowAreaCaptureExclusion(QWidget& area, const std::function<void()>&
     move();
     QCoreApplication::processEvents();
     passed = verify(QStringLiteral("moved-excluded"), true) && passed;
+    // Newer Windows builds can exclude the raster window directly. Check the
+    // pixels from the replacement surface on those hosts too.
+    if (!composition::usesCaptureExclusionComposition(&area)) {
+        passed = composition::applyCaptureExclusionCompositionFallback(&area) && passed;
+        passed = snow_shot::platform::setWindowExcludedFromCapture(&area, true) && passed;
+        move();
+        passed = verify(QStringLiteral("composed-excluded"), true) && passed;
+    }
     passed = snow_shot::platform::setWindowExcludedFromCapture(&area, false) && passed;
     passed = verify(QStringLiteral("restored"), false) && passed;
     area.hide();
@@ -309,7 +317,7 @@ int verifyToolbarCaptureExclusionAffinity(QWidget& window, const char* name, boo
             const auto graphicsReleased = std::make_shared<bool>(false);
             rhi->addCleanupCallback([graphicsReleased](QRhi*) { *graphicsReleased = true; });
             const QPointer<QWindow> nativeWindow(toolbar->windowHandle());
-            toolbar->releaseNativeSurface();
+            toolbar->releasePresentationBuffers();
             const bool retired = *graphicsReleased && !toolbar->backingStore() &&
                                  !toolbar->internalWinId() && nativeWindow.isNull();
             std::cout << phase.toStdString() << " graphics_released=" << *graphicsReleased
@@ -471,7 +479,7 @@ int verifyToolbarCaptureExclusion(ScreenshotFloatingToolPaletteWindow& toolbar, 
         const auto graphicsReleased = std::make_shared<bool>(false);
         rhi->addCleanupCallback([graphicsReleased](QRhi*) { *graphicsReleased = true; });
         const QPointer<QWindow> nativeWindow(toolbar.windowHandle());
-        toolbar.releaseNativeSurface();
+        toolbar.releasePresentationBuffers();
         const bool retired = *graphicsReleased && !toolbar.backingStore() &&
                              !toolbar.internalWinId() && nativeWindow.isNull();
         std::cout << phase.toStdString() << " graphics_released=" << *graphicsReleased

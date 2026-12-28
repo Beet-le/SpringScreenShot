@@ -4,7 +4,7 @@
 #include "snow_shot/presentation/screenshotselectiondisplayunit.h"
 #include "snow_shot/presentation/screenshotselectionaspectratio.h"
 #include "snow_shot/presentation/screenshotselectionparams.h"
-#include "snow_draw_engine_qt/snow_canvas_style_edit.h"
+#include "snow_draw_qt/snow_canvas_style_edit.h"
 #include "snow_shot/presentation/screenshotscrollingtypes.h"
 
 #include <QString>
@@ -39,6 +39,7 @@ class ScreenshotToolbarCommandSink {
     virtual void setSelectionBackgroundBlurPercent(int) {}
     virtual void previewSelectionBackgroundBlur(std::optional<int>) {}
     virtual void adjustSelectionBackgroundOpacityFromWheel(int) {}
+    virtual void adjustSelectionBackgroundBlurFromWheel(int) {}
     virtual void setSelectionBackgroundPreviewVisible(bool) {}
     virtual void addScreenshotRegion() {}
     virtual void subtractScreenshotRegion() {}
@@ -65,6 +66,7 @@ class ScreenshotToolbarCommandSink {
                                            quint32 properties) = 0;
     virtual void setOcrTool() = 0;
     virtual void recognizeTextAndCopy() {}
+    virtual void enableCopyAfterRecognitionFromToolbar() {}
     virtual void setTextTranslationTool() {
         setOcrTool();
     }
@@ -100,9 +102,9 @@ class ScreenshotToolbarCommandSink {
     virtual void applyTextTranslationService(const QString&) {}
     virtual void startScrollingScreenshot() = 0;
     virtual void splitScrollingScreenshot() {}
-    virtual void editScrollingScreenshot() {}
     virtual void setScrollingScreenshotRecognitionMode(ScreenshotScrollingRecognitionMode) {}
     virtual void setScrollingScreenshotAutoScroll(bool) {}
+    virtual void setScrollingScreenshotAutoScrollReversed(bool) {}
     virtual void setScrollingScreenshotAutoScrollIntervalMs(int) {}
     virtual void beginScrollingSelectionMove(ScreenshotScrollingRecognitionMode, QPointF) {}
     virtual void updateScrollingSelectionMove(QPointF) {}

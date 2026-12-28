@@ -273,9 +273,9 @@ bool LanguageManager::applyPreference(const QString& preference, bool persist) {
         // source text, so switching to it only retires the active translator.
         m_languagePreference = preference;
         m_currentLocale = QLocale(QString::fromLatin1(SOURCE_LANGUAGE_LOCALE));
-        QTranslator* const previousTranslator = std::exchange(m_translator, nullptr);
+        std::unique_ptr<QTranslator> previousTranslator = std::exchange(m_translator, nullptr);
         if (previousTranslator != nullptr) {
-            QCoreApplication::removeTranslator(previousTranslator);
+            QCoreApplication::removeTranslator(previousTranslator.get());
         }
         adqt::locale::LocaleManager::instance().setLocale(m_currentLocale);
         if (persist) {

@@ -1,18 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "snow_shot/presentation/directcaptureworkflow.h"
 #include "snow_shot/presentation/globalshortcutmanager.h"
+#include "snow_shot/presentation/languagemanager.h"
 #include "snow_shot/presentation/settings/settingsbackend.h"
+#include "snow_shot/presentation/settings/settingsformfield.h"
 #include "snow_shot/presentation/settings/settingsregistry.h"
+#include "snow_shot/presentation/styles/thememanager.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/configurationschema.h"
 #include "snow_shot/storage/settingsadapters.h"
 
 #include <QApplication>
 #include <QFile>
+#include <QLabel>
 #include <QTemporaryDir>
+#include <QTextBlock>
+#include <QTextDocument>
 
+#include <algorithm>
 #include <cstdlib>
 #include <iostream>
+#include <iterator>
 #include <limits>
 
 namespace {
@@ -34,11 +42,16 @@ void catalogAndPersistence(const QString& path) {
     const auto* item =
         catalog.item({QStringLiteral("screenshots"), QStringLiteral("screenshot-settings"),
                       QStringLiteral("screenshot.hidpi-image-scaling")});
-    require(section && item &&
-                section->items.at(5).id ==
-                    QStringLiteral("screenshot.quick-selection-modification") &&
-                section->items.at(6).id == item->id &&
-                item->title.translated() == QStringLiteral("HiDPI image scaling"),
+    require(section && item && item->title.translated() == QStringLiteral("HiDPI image scaling"),
+            "HiDPI image scaling must be listed in screenshot settings");
+    require(item->description.translated().contains(QStringLiteral("blur")),
+            "the HiDPI description must warn about image blur");
+    const auto quickSelection =
+        std::ranges::find(section->items, QStringLiteral("screenshot.quick-selection-modification"),
+                          &settings::SettingsItemDefinition::id);
+    require(quickSelection != section->items.cend() &&
+                std::next(quickSelection) != section->items.cend() &&
+                std::next(quickSelection)->id == item->id,
             "HiDPI image scaling must immediately follow quick selection modification");
     const auto& select = std::get<settings::SettingsSelectDefinition>(item->payload);
     constexpr auto binding = settings::SettingsSelectBinding::ScreenshotHiDpiImageScaling;
@@ -93,6 +106,59 @@ void catalogAndPersistence(const QString& path) {
     storage::ConfigurationStore repaired(invalid.fileName(), true, true, 60000);
     require(repaired.value(item->configurationKey) == QStringLiteral("disabled"),
             "invalid stored HiDPI values must fall back to Disabled");
+}
+
+void settingsDescriptionWarning(const QString& id) {
+    const auto& registry = settings::builtInSettingsRegistry();
+    snow_shot::presentation::GlobalShortcutManager shortcuts;
+    settings::BuiltInSettingsBackend backend(shortcuts);
+    settings::SettingsRuntimeSession session(registry, backend);
+    namespace fields = snow_shot::presentation::components::form_fields;
+    const auto* descriptor = registry.field(id);
+    require(descriptor != nullptr, "the setting with a warning must be registered");
+    QWidget owner;
+    fields::Options options;
+    options.parent = &owner;
+    options.presentation = fields::Presentation::SettingsRow;
+    auto* field = settings::SettingsFormField::create(*descriptor, session, options);
+    auto* label = field->viewWidget()->findChild<QLabel*>(QStringLiteral("formFieldDescription"));
+    require(label && label->wordWrap(), "the warning needs a wrapping description");
+    owner.show();
+
+    auto& languages = snow_shot::presentation::LanguageManager::instance();
+    auto& theme = snow_shot::presentation::styles::ThemeManager::instance();
+    using snow_shot::presentation::styles::ThemeMode;
+    for (const auto& locale : {QStringLiteral("zh_CN"), QStringLiteral("en_US")}) {
+        require(languages.setLanguage(locale), "load the description language");
+        QCoreApplication::processEvents();
+        const auto text = descriptor->definition->description.translated();
+        const auto split = text.indexOf(locale.startsWith(u"zh") ? u'\u3002' : u'.') + 1;
+        if (id == u"text-recognition.hardware-acceleration" && locale == u"en_US")
+            require(text.mid(split).trimmed() ==
+                        u"If hardware acceleration causes a crash, Snow Shot will use the CPU "
+                        u"until it restarts",
+                    "the warning must explain how long the CPU fallback lasts");
+        require(split > 0 && split < text.size() && field->editor()->toolTip() == text &&
+                    field->editor()->accessibleDescription() == text,
+                "the complete description must remain plain text outside the label");
+        for (auto mode : {ThemeMode::Light, ThemeMode::Dark}) {
+            theme.setThemeMode(mode);
+            const auto scheme = theme.themeColorScheme();
+            QTextDocument document;
+            document.setHtml(label->text());
+            auto part = document.firstBlock().begin();
+            require(label->textFormat() == Qt::RichText && document.toPlainText() == text &&
+                        label->palette().color(QPalette::WindowText) ==
+                            scheme.map.colorTextSecondary &&
+                        part.fragment().text().trimmed() == text.left(split) &&
+                        part.fragment().charFormat().foreground().style() == Qt::NoBrush,
+                    "the original description must retain its normal color");
+            ++part;
+            require(!part.atEnd() && part.fragment().text() == text.mid(split).trimmed() &&
+                        part.fragment().charFormat().foreground().color() == scheme.map.colorError,
+                    "only the warning must follow the theme danger color");
+        }
+    }
 }
 
 void fixedScalingUsesDisplayPercentages() {
@@ -173,6 +239,9 @@ int main(int argc, char** argv) {
         applicationStorage.initialize({temporary.filePath(QStringLiteral("bin")),
                                        temporary.filePath(QStringLiteral("data")), 60000}));
     catalogAndPersistence(temporary.filePath(QStringLiteral("data/config.json")));
+    snow_shot::presentation::styles::ThemeManager::instance().initialize(application);
+    settingsDescriptionWarning(QStringLiteral("screenshot.hidpi-image-scaling"));
+    settingsDescriptionWarning(QStringLiteral("text-recognition.hardware-acceleration"));
     fixedScalingUsesDisplayPercentages();
     autoUsesOnlyIntersectingMonitors();
     directCaptureUsesCapturedBounds();

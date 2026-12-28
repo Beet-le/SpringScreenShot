@@ -57,6 +57,11 @@ int main(int argc, char** argv) {
                 recording.setFollowMouseReduceJitter(false) &&
                 recording.setFollowMouseOptimizeFullScreen(false),
             "follow motion options can be disabled independently");
+    const auto mergeKey = QStringLiteral("screen_recording/merge_consecutive_text");
+    require(storage::ConfigurationSchema::defaultValue(mergeKey) == false &&
+                !recording.mergeConsecutiveText() &&
+                !applicationStorage.configuration().setValue(mergeKey, QStringLiteral("true")),
+            "merging text must be an opt-in boolean preference");
     const QStringList keyboardKeys{QStringLiteral("screen_recording/record_number_keys"),
                                    QStringLiteral("screen_recording/record_letters_and_symbols"),
                                    QStringLiteral("screen_recording/record_control_keys"),
@@ -70,18 +75,22 @@ int main(int argc, char** argv) {
     }
     require(recording.setRecordNumberKeys(false) && recording.setRecordLettersAndSymbols(false) &&
                 recording.setRecordControlKeys(false) &&
-                recording.setPreserveKeyboardShortcuts(false),
+                recording.setPreserveKeyboardShortcuts(false) &&
+                recording.setMergeConsecutiveText(true),
             "keyboard category preferences must persist");
     require(!recording.webcamEnabled() && recording.webcamSize() == 150 &&
+                recording.webcamFrameRate() == 30 &&
                 recording.webcamShape() == QStringLiteral("square") &&
                 recording.webcamOffsetLeft() == 48 && recording.webcamOffsetBottom() == 48 &&
                 recording.webcamOrientation() == 0,
             "webcam defaults must be disabled and a 150 px square");
     require(recording.setWebcamEnabled(true) && recording.setWebcamLayout(500, QPoint(320, 240)) &&
+                recording.setWebcamFrameRate(12) &&
                 recording.setWebcamShape(QStringLiteral("circle")) &&
                 recording.setWebcamOrientation(7),
             "webcam settings must persist");
     require(!recording.setWebcamSize(49) && !recording.setWebcamSize(501) &&
+                !recording.setWebcamFrameRate(0) && !recording.setWebcamFrameRate(31) &&
                 !recording.setWebcamLayout(200, QPoint(-1, 0)) &&
                 !recording.setWebcamLayout(200, QPoint(0, 32769)) &&
                 !recording.setWebcamShape(QStringLiteral("oval")) &&
@@ -156,21 +165,23 @@ int main(int argc, char** argv) {
     require(!reloaded.value(smoothKey).toBool() && !reloaded.value(jitterKey).toBool() &&
                 !reloaded.value(optimizeKey).toBool(),
             "unchecked follow motion options survive configuration reload");
-    require(reloaded.value(QStringLiteral("screen_recording/enable_webcam")).toBool() &&
-                reloaded.value(QStringLiteral("screen_recording/webcam_size")).toInt() == 500 &&
-                reloaded.value(QStringLiteral("screen_recording/webcam_shape")).toString() ==
-                    QStringLiteral("circle") &&
-                reloaded.value(QStringLiteral("screen_recording/webcam_offset_left")).toInt() ==
-                    320 &&
-                reloaded.value(QStringLiteral("screen_recording/webcam_offset_bottom")).toInt() ==
-                    240 &&
-                reloaded.value(QStringLiteral("screen_recording/webcam_orientation")).toInt() == 7,
-            "webcam values survive a configuration reload");
+    require(
+        reloaded.value(QStringLiteral("screen_recording/enable_webcam")).toBool() &&
+            reloaded.value(QStringLiteral("screen_recording/webcam_size")).toInt() == 500 &&
+            reloaded.value(QStringLiteral("screen_recording/webcam_frame_rate")).toInt() == 12 &&
+            reloaded.value(QStringLiteral("screen_recording/webcam_shape")).toString() ==
+                QStringLiteral("circle") &&
+            reloaded.value(QStringLiteral("screen_recording/webcam_offset_left")).toInt() == 320 &&
+            reloaded.value(QStringLiteral("screen_recording/webcam_offset_bottom")).toInt() ==
+                240 &&
+            reloaded.value(QStringLiteral("screen_recording/webcam_orientation")).toInt() == 7,
+        "webcam values survive a configuration reload");
     require(reloaded.value(key).toBool(), "recording auto-exit must survive configuration reload");
     for (const auto& keyboardKey : keyboardKeys) {
         require(!reloaded.value(keyboardKey).toBool(),
                 "unchecked keyboard options must survive configuration reload");
     }
+    require(reloaded.value(mergeKey).toBool(), "merging text must survive configuration reload");
     require(reloaded.value(autoHideKey).toBool(),
             "recording toolbar auto-hide must survive configuration reload");
     require(!reloaded.value(promptsKey).toBool(),
@@ -187,8 +198,9 @@ int main(int argc, char** argv) {
                 backend.switchValue(deleteBinding) && backend.switchValue(autoHideBinding),
             "Action Toolbar reset must preserve the Interaction preference");
     require(recording.recordNumberKeys() && recording.recordLettersAndSymbols() &&
-                recording.recordControlKeys() && recording.preserveKeyboardShortcuts(),
-            "Action Toolbar reset must restore all keyboard options to checked");
+                recording.recordControlKeys() && recording.preserveKeyboardShortcuts() &&
+                !recording.mergeConsecutiveText(),
+            "Action Toolbar reset restores the keyboard filters and disables text merging");
     require(recording.followMouse() && recording.followMouseSmoothMovement() &&
                 recording.followMouseReduceJitter() && recording.followMouseOptimizeFullScreen(),
             "Action Toolbar reset checks all follow options and preserves Follow mouse");
@@ -216,15 +228,18 @@ int main(int argc, char** argv) {
             "external toolbar auto-hide writes must be reflected by the settings backend");
     require(recording.setRecordNumberKeys(false) && recording.setRecordLettersAndSymbols(false) &&
                 recording.setRecordControlKeys(false) &&
-                recording.setPreserveKeyboardShortcuts(false),
+                recording.setPreserveKeyboardShortcuts(false) &&
+                recording.setMergeConsecutiveText(true),
             "prepare unchecked filters before resetting recording settings");
     require(backend.resetSection(settings::SettingsSectionReset::ScreenRecording) &&
                 recording.recordNumberKeys() && recording.recordLettersAndSymbols() &&
                 recording.recordControlKeys() && recording.preserveKeyboardShortcuts() &&
+                !recording.mergeConsecutiveText() &&
                 storage::RecordingSettings().mouseHighlightRadius() == 41,
             "recording settings reset must restore the original highlight radius");
     require(!recording.followMouse(), "recording reset restores follow mouse to disabled");
     require(!recording.webcamEnabled() && recording.webcamSize() == 150 &&
+                recording.webcamFrameRate() == 30 &&
                 recording.webcamShape() == QStringLiteral("square") &&
                 recording.webcamOffsetLeft() == 48 && recording.webcamOffsetBottom() == 48 &&
                 recording.webcamOrientation() == 0,

@@ -182,6 +182,7 @@
           "ScreenshotToolbarEditor",
           "RecordingToolbarEditor",
           "PinnedToolbarEditor",
+          "ImageEditingToolbarEditor",
           "TrayMenuOptions",
           "TextTranslationConfigurations",
           "FloatingToolbarEditor",
@@ -256,6 +257,7 @@
           "AutoFilter": "AutoFilter",
           "RectangleEraser": "RectangleEraser",
           "BrushEraser": "BrushEraser",
+          "SmartEraser": "SmartEraser",
           "Magnifier": "Magnifier",
           "SpeechBubble": "SpeechBubble"
         }
@@ -407,6 +409,9 @@
           "preserve_keyboard_shortcuts": {
             "type": "boolean"
           },
+          "merge_consecutive_text": {
+            "type": "boolean"
+          },
           "webcam": {
             "type": "boolean"
           },
@@ -414,6 +419,11 @@
             "type": "integer",
             "minimum": 50,
             "maximum": 500
+          },
+          "webcam_frame_rate": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30
           },
           "webcam_shape": {
             "type": "string",

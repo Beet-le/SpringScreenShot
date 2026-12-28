@@ -2,7 +2,7 @@
 #include "snow_shot/presentation/screenshotcanvasoperations.h"
 #include "snow_shot/presentation/screenshotcanvastools.h"
 #include "snow_shot/presentation/canvashistoryshortcuts.h"
-#include "snow_shot/shortcuts/shortcutbinding.h"
+#include "snow_shot/shortcuts/shortcutresolver.h"
 #include "snow_shot/presentation/pinnedgeometry.h"
 #include "snow_shot/presentation/screenshotautofiltercontroller.h"
 #include "snow_shot/presentation/screenshotpinnededitcontroller.h"
@@ -25,7 +25,7 @@
 #include "snow_shot/storage/settingsadapters.h"
 #include "snow_shot/telemetry/annotationusage.h"
 
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 
 #include "widgets/color_picker.h"
 #include "widgets/message.h"
@@ -202,7 +202,7 @@ bool ScreenshotPinnedEditController::eventFilter(QObject* watched, QEvent* event
             event->accept();
             return true;
         }
-        const bool outsideContent = !m_pinnedWindow.contentViewRect().contains(
+        const bool outsideContent = !m_pinnedWindow.containsContentPosition(
             m_pinnedWindow.windowPositionForEvent(watched, tablet->position()));
         if (m_tabletFrameGesture || (event->type() != QEvent::TabletRelease &&
                                      QWidget::mouseGrabber() != &m_canvas && outsideContent)) {
@@ -236,7 +236,7 @@ bool ScreenshotPinnedEditController::eventFilter(QObject* watched, QEvent* event
         const QPointF local = event->type() == QEvent::Wheel
                                   ? static_cast<QWheelEvent*>(event)->position()
                                   : static_cast<QMouseEvent*>(event)->position();
-        if (!m_pinnedWindow.contentViewRect().contains(
+        if (!m_pinnedWindow.containsContentPosition(
                 m_pinnedWindow.windowPositionForEvent(watched, local))) {
             // The host owns the reserved frame, including while a color picker
             // or an annotation tool is active. Starting its resize transaction
@@ -350,7 +350,7 @@ void ScreenshotPinnedEditController::registerScreenshotShortcuts() {
         binding.priority =
             snow_shot::presentation::WindowShortcutManager::StandardPriority::ScreenshotShortcut;
         binding.canActivate = [this](const auto& context) {
-            return m_editMode && !m_pinnedWindow.m_closing && !m_pinnedWindow.m_printPending &&
+            return m_editMode && !m_pinnedWindow.isClosing() && !m_pinnedWindow.m_printPending &&
                    !m_pinnedWindow.property("saveDialogOpen").toBool() &&
                    !snow_shot::presentation::WindowShortcutManager::focusAcceptsTextInput(
                        context.focusWidget) &&
@@ -502,7 +502,8 @@ void ScreenshotPinnedEditController::applyHistory(bool redo) {
     static_cast<void>(redo ? m_canvas.redo() : m_canvas.undo());
 }
 
-void ScreenshotPinnedEditController::applyEditMode(bool enabled) {
+void ScreenshotPinnedEditController::applyEditMode(EditTransition transition) {
+    const bool enabled = transition == EditTransition::Enter;
     if (m_editMode == enabled) {
         return;
     }
@@ -550,16 +551,28 @@ void ScreenshotPinnedEditController::applyEditMode(bool enabled) {
             m_toolbarWindow->show();
             raiseToolbar();
         }
-        emit editModeChanged(true);
+        emit editModeChanged(EditTransition::Enter);
         return;
     }
 
+    commitEdits();
+    if (transition == EditTransition::Close)
+        emit editModeChanged(EditTransition::Close);
+    else
+        restoreViewMode();
+}
+
+void ScreenshotPinnedEditController::commitEdits() {
     cancelCanvasColorSampling();
     m_toolBeforeWindowResize.reset();
     m_resizeWindowToolActive = false;
     m_nativeWindowInteractionActive = false;
     m_recognitionToolActivationPending = false;
     static_cast<void>(m_canvas.resetEditingState());
+    resetAutoFilterSession();
+}
+
+void ScreenshotPinnedEditController::restoreViewMode() {
     syncCanvasInteractionState();
     m_canvas.clearFocus();
     if (m_toolbarWindow != nullptr) {
@@ -569,9 +582,8 @@ void ScreenshotPinnedEditController::applyEditMode(bool enabled) {
         }
     }
     destroyToolbar();
-    resetAutoFilterSession();
-    m_pinnedWindow.m_runtime.clearRenderState();
-    emit editModeChanged(false);
+    m_pinnedWindow.m_runtime.clearRenderState(SnowCanvasRenderCacheScope::RuntimeAndThread);
+    emit editModeChanged(EditTransition::Exit);
 }
 
 void ScreenshotPinnedEditController::activateResizeWindowTool() {
@@ -657,7 +669,7 @@ void ScreenshotPinnedEditController::endNativeWindowInteraction() {
         return;
     }
     m_nativeWindowInteractionActive = false;
-    if (!m_editMode || m_toolbarWindow == nullptr || m_pinnedWindow.m_closing) {
+    if (!m_editMode || m_toolbarWindow == nullptr || m_pinnedWindow.isClosing()) {
         return;
     }
     m_manuallyPlaced = false;
@@ -713,10 +725,9 @@ void ScreenshotPinnedEditController::updatePlacement() {
         if (!toolbarGeometry.bottom.isValid()) {
             return;
         }
-        // The outer window reserves shadow padding even when shadows are hidden.
-        // Anchor the toolbar to the visible content in the screen's logical coordinates.
+        // The toolbar can overlap both the window shadow and the screenshot's own shadow.
         const QRect pinnedContentGeometry = snow_shot::presentation::pinnedLogicalRect(
-            m_pinnedWindow.currentContentNativeGeometry(), placementScreen());
+            m_pinnedWindow.toolbarAnchorNativeGeometry(), placementScreen());
         QRect placementBounds;
         if (const QScreen* screen = placementScreen()) {
             placementBounds = screen->geometry();
@@ -918,7 +929,7 @@ void ScreenshotPinnedEditController::beginCanvasColorSampling(
         return;
     }
     const QPointF localPosition = m_canvas.mapFromGlobal(QCursor::pos());
-    if (m_pinnedWindow.contentViewRect().contains(localPosition)) {
+    if (m_pinnedWindow.containsContentPosition(m_canvas.mapTo(&m_pinnedWindow, localPosition))) {
         updateCanvasColorSamplingPreviewAtPhysicalPoint(
             canvasColorPhysicalPositionAt(localPosition), QCursor::pos());
     }

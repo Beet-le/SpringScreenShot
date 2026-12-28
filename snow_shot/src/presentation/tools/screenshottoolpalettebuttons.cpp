@@ -1,16 +1,20 @@
 #include "screenshottoolpalettebuttons.h"
+#include "screenshottoolpalettewheel.h"
 
 #include "snow_shot/presentation/components/icons/iconrenderutils.h"
 #include "snow_shot/presentation/components/icons/snowshoticons.h"
 #include "snow_shot/presentation/components/pointerhoverevents.h"
+#include "snow_shot/presentation/screenshottoolbarmainpanel.h"
 #include "snow_shot/presentation/styles/themecolorscheme.h"
 #include "snow_shot/presentation/styles/thememanager.h"
+#include "snow_shot/presentation/wheeladjustmentcursor.h"
 
 #include "widgets/control_scale.h"
 #include "widgets/radio.h"
 #include "widgets/radio_button_group.h"
 #include "widgets/popover.h"
 #include "widgets/detail/qt_tooltip_bridge.h"
+#include "widgets/tooltip.h"
 #include "widgets/select.h"
 #include "widgets/slider.h"
 
@@ -37,10 +41,10 @@
 #include <QStandardItemModel>
 #include <QVariant>
 #include <QWidget>
-#include <QVariant>
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <utility>
 
 ScreenshotToolPaletteTranslationText::ScreenshotToolPaletteTranslationText(const char* sourceText)
@@ -79,6 +83,10 @@ ScreenshotToolPaletteTranslationText::arg(double value, int fieldWidth, char for
 }
 
 namespace {
+using snow_shot::presentation::PaletteWheelBinding;
+using snow_shot::presentation::PaletteWheelRouter;
+using snow_shot::presentation::WheelStepPolicy;
+
 constexpr const char* kTooltipSourceProperty = "snowShotTranslationTooltipSource";
 constexpr const char* kTooltipArgumentsProperty = "snowShotTranslationTooltipArguments";
 constexpr const char* kAccessibleNameSourceProperty = "snowShotTranslationAccessibleNameSource";
@@ -130,13 +138,18 @@ class NumericSliderBinding final : public QObject {
         close();
         if (!guard)
             return;
-        const bool rowCountChanged = m_config.bottomRow.has_value() != config.bottomRow.has_value();
+        const bool rebuildContent =
+            m_config.bottomRow.has_value() != config.bottomRow.has_value() ||
+            m_config.createFooter || config.createFooter;
         m_config = config;
-        if (rowCountChanged && m_popup->contentWidget()) {
+        if (rebuildContent && m_popup->contentWidget()) {
             m_popup->setContentFactory([this] { return createContent(); });
             if (!guard)
                 return;
         }
+        PaletteWheelBinding::bind(
+            m_trigger, this, [this](int steps) { stepRow(m_primary, steps); },
+            config.wheelIncludesPresets);
         m_trigger->setProperty("screenshotNumericSliderTrigger", true);
         m_trigger->setProperty(kTooltipSourceProperty, QVariant());
         m_trigger->setProperty(kTooltipArgumentsProperty, QVariant());
@@ -207,6 +220,25 @@ class NumericSliderBinding final : public QObject {
         return *m_config.bottomRow;
     }
 
+    void stepRow(const Row& row, int steps) {
+        if (m_dragRow || m_finishing || !m_trigger->isEnabled())
+            return;
+        const auto& config = rowConfig(row);
+        if (const auto* relative = std::get_if<PaletteWheelBinding::Step>(&config.wheel)) {
+            const auto apply = *relative;
+            apply(steps);
+            return;
+        }
+        const double current = rowValue(row);
+        const auto next =
+            std::get<WheelStepPolicy>(config.wheel)
+                .next(current, steps, config.minimum, config.wheelMaximum.value_or(config.maximum));
+        if (next && config.commit && (*next != current || (&row == &m_primary && triggerMixed()))) {
+            const auto commit = config.commit;
+            commit(*next);
+        }
+    }
+
     QWidget* createContent() {
         auto* content = new QWidget;
         content->setObjectName(QStringLiteral("screenshotNumericSliderRow"));
@@ -215,9 +247,13 @@ class NumericSliderBinding final : public QObject {
         layout->setHorizontalSpacing(12);
         layout->setVerticalSpacing(6);
         layout->setColumnStretch(0, 1);
+        m_rowWheelRouter = m_config.bottomRow ? std::make_unique<PaletteWheelRouter>() : nullptr;
         createRow(m_primary, 0, *layout, content);
         if (m_config.bottomRow)
             createRow(m_bottom, 1, *layout, content);
+        if (m_config.createFooter)
+            layout->addWidget(m_config.createFooter(content), layout->rowCount(), 0, 1, 2,
+                              Qt::AlignLeft);
         refreshLabels();
         sync();
         auto* scope = new adqt::widgets::AdControlScaleScope(content, content);
@@ -243,6 +279,12 @@ class NumericSliderBinding final : public QObject {
         slider->setTooltipEnabled(bool(config.tooltipFormatter));
         if (config.tooltipFormatter)
             slider->setTooltipFormatter(config.tooltipFormatter);
+        auto* binding = PaletteWheelBinding::bind(slider, this, [this, &row](int steps) {
+            if (visible())
+                stepRow(row, steps);
+        });
+        if (m_rowWheelRouter)
+            m_rowWheelRouter->add(binding);
         slider->installEventFilter(this);
         layout.addWidget(slider, index, 1);
         connect(slider, &adqt::widgets::AdSlider::sliderPressed, this, [this, &row] {
@@ -300,9 +342,9 @@ class NumericSliderBinding final : public QObject {
             widget && (widget == m_trigger ||
                        (surface && (widget == surface || surface->isAncestorOf(widget))));
         const auto* window = widget ? widget->window() : nullptr;
-        const bool inScope = popupControl ||
-                             (window && (window == m_trigger->window() ||
-                                         window == m_config.additionalEscapeWindow));
+        const bool inScope =
+            popupControl || (window && (window == m_trigger->window() ||
+                                        window == m_config.additionalEscapeWindow));
 
         if (m_escapeReleasePending) {
             const bool newPress = type == QEvent::KeyPress && !key->isAutoRepeat();
@@ -342,8 +384,13 @@ class NumericSliderBinding final : public QObject {
             return true;
         if (watched == m_trigger) {
             const QPointer<NumericSliderBinding> guard(this);
-            if (type == QEvent::LanguageChange)
+            if (type == QEvent::LanguageChange) {
                 refreshLabels();
+                if (visible())
+                    m_popup->refreshPopupLayout();
+                if (!guard)
+                    return true;
+            }
             if (m_config.hoverChanged) {
                 if (snow_shot::presentation::pointerHoverPositionWithin(m_trigger, event))
                     setHover(true);
@@ -364,11 +411,15 @@ class NumericSliderBinding final : public QObject {
         if (!row)
             return false;
         if (type == QEvent::Wheel) {
-            auto* wheel = static_cast<QWheelEvent*>(event);
-            const auto& routeWheel = rowConfig(*row).wheel;
-            if (m_dragRow || (routeWheel && routeWheel(m_trigger, wheel))) {
-                wheel->accept();
+            if (m_dragRow) {
+                event->accept();
                 return true;
+            }
+            if (m_rowWheelRouter) {
+                auto& wheel = *static_cast<QWheelEvent*>(event);
+                const auto hit =
+                    m_rowWheelRouter->resolve(row->slider->window(), row->slider, wheel);
+                return hit.binding && hit.binding->handle(wheel);
             }
         } else if (type == QEvent::MouseButtonPress || type == QEvent::MouseButtonDblClick) {
             if (static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton &&
@@ -547,6 +598,7 @@ class NumericSliderBinding final : public QObject {
     ScreenshotToolPaletteNumericSliderConfig m_config;
     Row m_primary;
     Row m_bottom;
+    std::unique_ptr<PaletteWheelRouter> m_rowWheelRouter;
     Row* m_dragRow = nullptr;
     double m_start = 0;
     double m_thumbStart = 0;
@@ -596,7 +648,6 @@ void setTranslationSource(QWidget* widget, const char* sourceProperty,
     widget->setProperty(argumentsProperty, text.arguments);
 }
 
-constexpr int STYLE_ICON_SIZE = 18;
 constexpr int STYLE_PREVIEW_ICON_SIZE = 22;
 constexpr int CORNER_RADIUS_EDITOR_WIDTH = 56;
 constexpr int WATERMARK_NUMERIC_EDITOR_WIDTH = 64;
@@ -667,25 +718,25 @@ class StyleRadioIconBinding final : public QObject {
     adqt::icons::IconRef m_iconRef;
 };
 
-// Style-toolbar action buttons use the same theme-aware icon color as the
-// rest of the toolbar.  Keeping the original ref here lets us reapply the
-// color when the application theme changes.
-class StyleButtonIconBinding final : public QObject {
+// Keep the original icon so the icon and group marker follow the same theme and button state.
+class PaletteToolButton final : public adqt::widgets::AdButton {
   public:
-    StyleButtonIconBinding(adqt::widgets::AdButton* button, const adqt::icons::IconRef& iconRef)
-        : QObject(button), m_button(button), m_iconRef(iconRef) {
+    PaletteToolButton(QWidget* parent, const adqt::icons::IconRef& iconRef)
+        : AdButton(parent), m_iconRef(iconRef) {
         const auto& themeManager = snow_shot::presentation::styles::ThemeManager::instance();
         connect(&themeManager, &snow_shot::presentation::styles::ThemeManager::themeChanged, this,
-                [this](const snow_shot::presentation::styles::ThemeColorScheme&) { refresh(); });
-        connect(m_button, &adqt::widgets::AdButton::buttonStyleChanged, this,
-                [this](adqt::widgets::AdButton::ButtonStyle) { refresh(); });
-        connect(m_button, &adqt::widgets::AdButton::accentRoleChanged, this,
-                [this](adqt::widgets::AdButton::AccentRole) { refresh(); });
-        m_button->installEventFilter(this);
+                [this] { refresh(); });
+        connect(this, &AdButton::buttonStyleChanged, this, [this] { refresh(); });
+        connect(this, &AdButton::accentRoleChanged, this, [this] { refresh(); });
         refresh();
     }
 
-    void setIconRef(const adqt::icons::IconRef& iconRef) {
+    void showGroupIndicator() {
+        m_groupIndicatorVisible = true;
+        update();
+    }
+
+    void setToolIcon(const adqt::icons::IconRef& iconRef) {
         m_iconRef = iconRef;
         refresh();
     }
@@ -698,21 +749,36 @@ class StyleButtonIconBinding final : public QObject {
         refresh();
     }
 
-  private:
-    bool eventFilter(QObject* watched, QEvent* event) override {
-        if (watched == m_button && event != nullptr && event->type() == QEvent::EnabledChange) {
+  protected:
+    void changeEvent(QEvent* event) override {
+        AdButton::changeEvent(event);
+        if (event->type() == QEvent::EnabledChange) {
             refresh();
         }
-        return QObject::eventFilter(watched, event);
     }
 
-    void refresh() {
-        if (m_button == nullptr) {
+    void paintEvent(QPaintEvent* event) override {
+        AdButton::paintEvent(event);
+        if (!m_groupIndicatorVisible) {
             return;
         }
+        const qreal scale = qreal(height()) / screenshot_action_toolbar::ControlSize;
+        const qreal side = 4.0 * scale;
+        const qreal inset = 3.0 * scale;
+        const QPointF corner(width() - inset, height() - inset);
+        const QPointF triangle[] = {corner, corner - QPointF(side, 0), corner - QPointF(0, side)};
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(m_groupIndicatorColor);
+        painter.drawConvexPolygon(triangle, 3);
+    }
+
+  private:
+    void refresh() {
         const auto scheme = snow_shot::presentation::styles::generateThemeColorScheme();
-        const bool solid = m_button->buttonStyle() == adqt::widgets::AdButton::ButtonStyle::Solid;
-        const bool primary = m_button->accentRole() == adqt::widgets::AdButton::AccentRole::Primary;
+        const bool solid = buttonStyle() == ButtonStyle::Solid;
+        const bool primary = accentRole() == AccentRole::Primary;
         const QColor disabled = scheme.map.colorTextQuaternary;
         const QColor normal =
             m_forcedDisabled
@@ -738,12 +804,14 @@ class StyleButtonIconBinding final : public QObject {
         const adqt::icons::IconRef displayedIcon =
             m_forcedDisabled ? snow_shot::presentation::icons::withPrimaryColor(m_iconRef, disabled)
                              : m_iconRef;
-        m_button->setIconRef(displayedIcon);
-        m_button->setIcon(adqt::icons::makeIcon(displayedIcon, palette));
+        m_groupIndicatorColor = isEnabled() ? normal : disabled;
+        setIconRef(displayedIcon);
+        setIcon(adqt::icons::makeIcon(displayedIcon, palette));
     }
 
-    QPointer<adqt::widgets::AdButton> m_button;
     adqt::icons::IconRef m_iconRef;
+    QColor m_groupIndicatorColor;
+    bool m_groupIndicatorVisible = false;
     bool m_forcedDisabled = false;
 };
 
@@ -809,56 +877,6 @@ adqt::icons::IconRef fillStyleIcon(SnowCanvasFillStyle style) {
         return icons::FillCrosshatched();
     }
     return {};
-}
-
-void drawColorSwatch(QPainter* painter, const QRectF& swatchRect, qreal physicalScale,
-                     const QColor& color, const QColor& border, bool borderVisible) {
-    if (painter == nullptr || swatchRect.isEmpty()) {
-        return;
-    }
-
-    QPainterPath path;
-    const qreal radius = std::max<qreal>(1.0, 3.0 * physicalScale);
-    path.addRoundedRect(swatchRect, radius, radius);
-
-    const auto scheme = snow_shot::presentation::styles::generateThemeColorScheme();
-    const QColor baseColor =
-        scheme.map.colorBgContainer.isValid() ? scheme.map.colorBgContainer : QColor(Qt::white);
-    const QColor alternateColor = scheme.map.colorFillTertiary.isValid()
-                                      ? scheme.map.colorFillTertiary
-                                      : QColor(0xf0, 0xf0, 0xf0);
-    const QColor errorColor =
-        scheme.map.colorError.isValid() ? scheme.map.colorError : QColor(0xff, 0x4d, 0x4f);
-
-    if (color.alpha() < 255) {
-        painter->fillPath(path, baseColor);
-        painter->save();
-        painter->setClipPath(path);
-        const int tileSize = std::max(1, qRound(4.0 * physicalScale));
-        for (int y = static_cast<int>(swatchRect.top()); y < swatchRect.bottom(); y += tileSize) {
-            for (int x = static_cast<int>(swatchRect.left()); x < swatchRect.right();
-                 x += tileSize) {
-                const bool alternate = ((x / tileSize) + (y / tileSize)) % 2 == 0;
-                painter->fillRect(QRectF(x, y, tileSize, tileSize),
-                                  alternate ? alternateColor : baseColor);
-            }
-        }
-        painter->restore();
-    }
-    painter->fillPath(path, color);
-    if (color.alpha() == 0) {
-        painter->save();
-        painter->setClipPath(path);
-        painter->setPen(QPen(errorColor, std::max<qreal>(0.5, 1.5 * physicalScale)));
-        painter->drawLine(swatchRect.bottomLeft(), swatchRect.topRight());
-        painter->restore();
-    }
-
-    if (borderVisible) {
-        painter->setPen(QPen(border, std::max<qreal>(0.5, 1.0 * physicalScale)));
-        painter->setBrush(Qt::NoBrush);
-        painter->drawPath(path);
-    }
 }
 
 adqt::icons::IconRef strokeStyleIcon(SnowCanvasStrokeStyle style) {
@@ -945,6 +963,42 @@ void drawColorPreviewIcon(QPainter& painter, const QWidget* widget, const adqt::
     painter.drawPixmap(target, icon);
 }
 
+void drawOutlinePreview(QPainter& painter, const QWidget* widget, QColor fill,
+                        const QColor& outline, qreal scale) {
+    constexpr int glyphSize = 16;
+    const QRect target = previewIconRect(widget, glyphSize, scale);
+    if (target.isEmpty()) {
+        return;
+    }
+    if (!fill.isValid()) {
+        fill = snow_shot::presentation::styles::generateThemeColorScheme().map.colorTextSecondary;
+    }
+
+    // The 1.5-unit outline leaves a 3-unit fill in both strokes.
+    QPainterPath glyph;
+    glyph.moveTo(0.75, 0.75);
+    glyph.lineTo(15.25, 0.75);
+    glyph.lineTo(15.25, 5.25);
+    glyph.lineTo(10.25, 5.25);
+    glyph.lineTo(10.25, 15.25);
+    glyph.lineTo(5.75, 15.25);
+    glyph.lineTo(5.75, 5.25);
+    glyph.lineTo(0.75, 5.25);
+    glyph.closeSubpath();
+
+    painter.save();
+    painter.translate(target.topLeft());
+    const qreal glyphScale = static_cast<qreal>(target.width()) / glyphSize;
+    painter.scale(glyphScale, glyphScale);
+    if (!widget->isEnabled()) {
+        painter.setOpacity(0.45);
+    }
+    painter.setBrush(fill);
+    painter.setPen(QPen(outline, 1.5, Qt::SolidLine, Qt::FlatCap, Qt::RoundJoin));
+    painter.drawPath(glyph);
+    painter.restore();
+}
+
 QString strokeWidthText(double width) {
     const double rounded = std::round(width);
     if (qFuzzyCompare(rounded + 1.0, width + 1.0)) {
@@ -954,7 +1008,7 @@ QString strokeWidthText(double width) {
 }
 
 void drawStrokeWidthPreview(QPainter* painter, const QWidget* widget, double width, qreal scale,
-                            bool active, bool mixed, bool textFallback) {
+                            bool active, bool mixed, bool summary) {
     const QColor color = strokeWidthPreviewColor(active);
     painter->setRenderHint(QPainter::Antialiasing, true);
     if (mixed) {
@@ -964,15 +1018,30 @@ void drawStrokeWidthPreview(QPainter* painter, const QWidget* widget, double wid
     const qreal minHeight = std::max<qreal>(0.5, MIN_RECTANGLE_STROKE_WIDTH * scale);
     const qreal maxHeight =
         qMax<qreal>(minHeight, widget->height() - STROKE_WIDTH_PREVIEW_VERTICAL_RESERVED * scale);
-    if (textFallback && (width <= 0.0 || width > maxHeight)) {
-        drawCompactValueText(painter, widget->rect(), widget->font(), strokeWidthText(width), color,
-                             scale);
-        return;
+    const QTransform device = painter->deviceTransform();
+    qreal previewHeight = width;
+    if (summary) {
+        // The summary follows canvas units, independently of the toolbar's control scale.
+#ifndef Q_OS_MACOS
+        previewHeight = width / device.m22();
+#endif
+        if (previewHeight <= 0.0 || previewHeight > maxHeight) {
+            drawCompactValueText(painter, widget->rect(), widget->font(), strokeWidthText(width),
+                                 color, scale);
+            return;
+        }
+    } else {
+        previewHeight = std::clamp<qreal>(width * scale, minHeight, maxHeight);
     }
-    const qreal previewHeight = std::clamp<qreal>(width * scale, minHeight, maxHeight);
+    qreal top = (widget->height() - previewHeight) / 2.0;
+    if (summary) {
+        // Align the top edge so a one-pixel stroke occupies a single device row.
+        const qreal deviceTop = device.map(QPointF(0, top)).y();
+        top = (std::round(deviceTop) - device.dy()) / device.m22();
+    }
     const qreal inset = std::max<qreal>(1.0, STROKE_WIDTH_PREVIEW_HORIZONTAL_INSET * scale);
-    const QRectF previewRect(inset, QRectF(widget->rect()).center().y() - previewHeight / 2.0,
-                             qMax<qreal>(1.0, widget->width() - inset * 2.0), previewHeight);
+    const QRectF previewRect(inset, top, qMax<qreal>(1.0, widget->width() - inset * 2.0),
+                             previewHeight);
     const qreal radius = std::min<qreal>(previewHeight / 2.0, 3.0 * scale);
     QPainterPath path;
     path.addRoundedRect(previewRect, radius, radius);
@@ -1002,7 +1071,7 @@ void StylePreviewButton::setOutlined(bool outlined) {
 
 StrokeWidthPreviewButton::StrokeWidthPreviewButton(QWidget* parent)
     : StylePreviewButton(parent), m_strokeWidth(DEFAULT_RECTANGLE_STROKE_WIDTH) {
-    setAccessibleDescription(strokeWidthText(m_strokeWidth));
+    updateAccessibleWidth();
 }
 
 void StrokeWidthPreviewButton::setStrokeWidth(double strokeWidth) {
@@ -1011,8 +1080,7 @@ void StrokeWidthPreviewButton::setStrokeWidth(double strokeWidth) {
         return;
     }
     m_strokeWidth = strokeWidth;
-    setAccessibleDescription(m_mixed ? QCoreApplication::translate("ScreenshotToolPalette", "Mixed")
-                                     : strokeWidthText(m_strokeWidth));
+    updateAccessibleWidth();
     syncScreenshotToolPaletteNumericSliders(this);
     update();
 }
@@ -1030,16 +1098,26 @@ void StrokeWidthPreviewButton::setMixed(bool mixed) {
         return;
     }
     m_mixed = mixed;
-    setAccessibleDescription(m_mixed ? QCoreApplication::translate("ScreenshotToolPalette", "Mixed")
-                                     : strokeWidthText(m_strokeWidth));
+    updateAccessibleWidth();
     update();
 }
 
-void StrokeWidthPreviewButton::setTextFallbackEnabled(bool enabled) {
-    if (m_textFallbackEnabled == enabled) {
+void StrokeWidthPreviewButton::updateAccessibleWidth() {
+    setAccessibleDescription(m_mixed ? QCoreApplication::translate("ScreenshotToolPalette", "Mixed")
+                                     : strokeWidthText(m_strokeWidth));
+}
+
+void StrokeWidthPreviewButton::changeEvent(QEvent* event) {
+    StylePreviewButton::changeEvent(event);
+    if (event->type() == QEvent::LanguageChange && m_mixed)
+        updateAccessibleWidth();
+}
+
+void StrokeWidthPreviewButton::setSummary(bool enabled) {
+    if (m_summary == enabled) {
         return;
     }
-    m_textFallbackEnabled = enabled;
+    m_summary = enabled;
     update();
 }
 
@@ -1059,11 +1137,12 @@ void StrokeWidthPreviewButton::paintEvent(QPaintEvent* event) {
     StylePreviewButton::paintEvent(event);
     QPainter painter(this);
     drawStrokeWidthPreview(&painter, this, m_strokeWidth, m_physicalScale, m_active, m_mixed,
-                           m_textFallbackEnabled);
+                           m_summary);
 }
 
-NumericValuePreviewButton::NumericValuePreviewButton(QWidget* parent)
-    : StylePreviewButton(parent) {}
+NumericValuePreviewButton::NumericValuePreviewButton(QWidget* parent) : StylePreviewButton(parent) {
+    snow_shot::presentation::installWheelAdjustmentCursor(this);
+}
 
 void NumericValuePreviewButton::setValue(double value) {
     if (!std::isfinite(value)) {
@@ -1159,8 +1238,6 @@ void NumericValuePreviewButton::paintEvent(QPaintEvent* event) {
     drawCompactValueText(&painter, rect(), font(), text, textColor, m_physicalScale);
 }
 
-ColorSwatchButton::ColorSwatchButton(QWidget* parent) : adqt::widgets::AdButton(parent) {}
-
 IconValuePreviewTrigger::IconValuePreviewTrigger(QWidget* parent) : StylePreviewButton(parent) {}
 
 void IconValuePreviewTrigger::setValueIconRef(const adqt::icons::IconRef& iconRef) {
@@ -1229,97 +1306,12 @@ void IconValuePreviewTrigger::paintEvent(QPaintEvent* event) {
     }
 }
 
-void ColorSwatchButton::setSwatchColor(const QColor& color) {
-    if (m_color == color) {
-        return;
-    }
-    m_color = color;
-    update();
-}
-
-void ColorSwatchButton::setSwatchBorderVisible(bool visible) {
-    if (m_swatchBorderVisible == visible) {
-        return;
-    }
-    m_swatchBorderVisible = visible;
-    update();
-}
-
-void ColorSwatchButton::setPhysicalScale(qreal scale) {
-    if (!std::isfinite(scale) || scale <= 0.0) {
-        scale = 1.0;
-    }
-    scale = std::clamp<qreal>(scale, 0.25, 4.0);
-    if (qFuzzyCompare(m_physicalScale + 1.0, scale + 1.0)) {
-        return;
-    }
-    m_physicalScale = scale;
-    update();
-}
-
-QColor ColorSwatchButton::swatchColor() const {
-    return m_color;
-}
-
-qreal ColorSwatchButton::swatchPhysicalScale() const {
-    return m_physicalScale;
-}
-
-void ColorSwatchButton::paintEvent(QPaintEvent* event) {
-    adqt::widgets::AdButton::paintEvent(event);
-
-    const auto scheme = snow_shot::presentation::styles::generateThemeColorScheme();
-    QColor border = scheme.map.colorBorder;
-    if (buttonStyle() == adqt::widgets::AdButton::ButtonStyle::Solid) {
-        border = scheme.map.colorWhite;
-    }
-    if (!border.isValid()) {
-        border = QColor(QStringLiteral("#d9d9d9"));
-    }
-
-    const QColor swatch = m_color.isValid() ? m_color : QColor(Qt::transparent);
-    QPainter painter(this);
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    const qreal inset = std::max<qreal>(1.0, 4.0 * m_physicalScale);
-    const qreal swatchSide =
-        qMin<qreal>(STYLE_ICON_SIZE * m_physicalScale, qMin(width(), height()) - inset);
-    const QRectF swatchRect(QRectF(rect()).center().x() - swatchSide / 2.0,
-                            QRectF(rect()).center().y() - swatchSide / 2.0, swatchSide, swatchSide);
-    drawColorSwatch(&painter, swatchRect, m_physicalScale, swatch, border, m_swatchBorderVisible);
-}
-
-ColorPickerSamplerButton::ColorPickerSamplerButton(QWidget* parent) : ColorSwatchButton(parent) {
-    setSizeClass(adqt::widgets::AdButton::SizeClass::Small);
-    setButtonStyle(adqt::widgets::AdButton::ButtonStyle::Outline);
-    setAccentRole(adqt::widgets::AdButton::AccentRole::Neutral);
-    setCursor(Qt::PointingHandCursor);
-}
-
-void ColorPickerSamplerButton::paintEvent(QPaintEvent* event) {
-    ColorSwatchButton::paintEvent(event);
-
-    const QColor color = swatchColor();
-    const int lightness = color.isValid() && color.alpha() > 0 ? qGray(color.rgb()) : 255;
-    const QColor iconColor = lightness >= 136 ? QColor(Qt::black) : QColor(Qt::white);
-    const int iconSide = qBound(10, qRound(14.0 * swatchPhysicalScale()), qMin(width(), height()));
-    const QRect iconRect((width() - iconSide) / 2, (height() - iconSide) / 2, iconSide, iconSide);
-    const QPixmap icon = snow_shot::presentation::icons::renderTintedIconPixmap(
-        snow_shot::presentation::icons::custom::outlined::ColorPicker(), iconRect.size(),
-        devicePixelRatioF(), iconColor);
-    if (icon.isNull()) {
-        return;
-    }
-    QPainter painter(this);
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    painter.drawPixmap(iconRect, icon);
-}
-
 ColorPickerTrigger::ColorPickerTrigger(Preview preview, QWidget* parent)
     : ColorSwatchButton(parent), m_preview(preview) {
     setButtonStyle(adqt::widgets::AdButton::ButtonStyle::Outline);
     setAccentRole(adqt::widgets::AdButton::AccentRole::Neutral);
-    if (preview == Preview::Width) {
-        setCursor(Qt::SplitVCursor);
+    if (preview == Preview::Outline) {
+        snow_shot::presentation::installWheelAdjustmentCursor(this);
     }
     updateAccessibleValue();
 }
@@ -1336,6 +1328,19 @@ void ColorPickerTrigger::setStrokeWidth(double width) {
     if (!qFuzzyCompare(m_strokeWidth + 1.0, width + 1.0)) {
         m_strokeWidth = width;
         updateAccessibleValue();
+    }
+}
+
+void ColorPickerTrigger::setPreviewFillColor(const QColor& color) {
+    if (m_previewFillColor != color) {
+        m_previewFillColor = color;
+        update();
+    }
+}
+
+void ColorPickerTrigger::setNoFill(bool noFill) {
+    if (m_noFill != noFill) {
+        m_noFill = noFill;
         update();
     }
 }
@@ -1349,7 +1354,7 @@ void ColorPickerTrigger::setMixed(bool mixed) {
 }
 
 void ColorPickerTrigger::updateAccessibleValue() {
-    if (m_preview == Preview::Width) {
+    if (m_preview == Preview::Outline) {
         setAccessibleDescription(m_mixed
                                      ? QCoreApplication::translate("ScreenshotToolPalette", "Mixed")
                                      : strokeWidthText(m_strokeWidth));
@@ -1358,15 +1363,19 @@ void ColorPickerTrigger::updateAccessibleValue() {
 
 void ColorPickerTrigger::paintEvent(QPaintEvent* event) {
     if ((m_preview == Preview::Swatch || m_preview == Preview::Fill) && !m_mixed) {
-        ColorSwatchButton::paintEvent(event);
+        paintSwatch(event, m_noFill);
         return;
     }
     adqt::widgets::AdButton::paintEvent(event);
     QPainter painter(this);
     const qreal scale = swatchPhysicalScale();
     painter.setRenderHint(QPainter::Antialiasing, true);
-    if (m_preview == Preview::Width) {
-        drawStrokeWidthPreview(&painter, this, m_strokeWidth, scale, true, m_mixed, true);
+    if (m_preview == Preview::Outline) {
+        if (m_mixed) {
+            drawMixedValueMark(&painter, QRectF(rect()), strokeWidthPreviewColor(true), scale);
+        } else {
+            drawOutlinePreview(painter, this, m_previewFillColor, swatchColor(), scale);
+        }
         return;
     }
     if (m_mixed) {
@@ -1374,7 +1383,8 @@ void ColorPickerTrigger::paintEvent(QPaintEvent* event) {
         const QColor color = scheme.map.colorTextSecondary.isValid()
                                  ? scheme.map.colorTextSecondary
                                  : QColor(QStringLiteral("#595959"));
-        drawMixedValueMark(&painter, QRectF(rect()), color, scale);
+        drawMixedValueMark(&painter, QRectF(rect()), m_noFill ? scheme.map.colorError : color,
+                           scale);
         return;
     }
     if (m_preview == Preview::Stroke) {
@@ -1473,15 +1483,18 @@ void FillStylePreviewButton::paintEvent(QPaintEvent* event) {
     }
     if (m_color.alpha() == 0) {
         const auto scheme = snow_shot::presentation::styles::generateThemeColorScheme();
-        drawColorSwatch(&painter, previewIconRect(this, STYLE_ICON_SIZE, m_physicalScale),
-                        m_physicalScale, Qt::transparent, scheme.map.colorBorder, true);
+        ColorSwatchButton::drawSwatch(
+            painter, previewIconRect(this, ColorSwatchButton::SwatchSize, m_physicalScale),
+            m_physicalScale, Qt::transparent, scheme.map.colorBorder, true);
     } else {
         drawColorPreviewIcon(painter, this, fillStyleIcon(m_fillStyle), m_color, m_physicalScale);
     }
 }
 
 IconNumericValuePreviewButton::IconNumericValuePreviewButton(QWidget* parent)
-    : adqt::widgets::AdButton(parent) {}
+    : adqt::widgets::AdButton(parent) {
+    snow_shot::presentation::installWheelAdjustmentCursor(this);
+}
 
 void IconNumericValuePreviewButton::setValue(double value) {
     if (m_value == value) {
@@ -1599,8 +1612,9 @@ void IconNumericValuePreviewButton::paintEvent(QPaintEvent* event) {
     painter.drawText(valueRect, Qt::AlignHCenter | Qt::AlignVCenter, valueText);
 }
 
-adqt::widgets::AdPopover* bindScreenshotToolPaletteNumericSlider(
-    QWidget* trigger, const ScreenshotToolPaletteNumericSliderConfig& config) {
+adqt::widgets::AdPopover*
+bindScreenshotToolPaletteNumericSlider(QWidget* trigger,
+                                       const ScreenshotToolPaletteNumericSliderConfig& config) {
     if (!trigger || !config.label)
         return nullptr;
     auto* binding = numericSliderBinding(trigger);
@@ -1645,20 +1659,19 @@ void configureScreenshotToolPaletteTooltip(QWidget* trigger,
         return;
     }
 
+    const QString title = text.translated();
     setTranslationSource(trigger, kTooltipSourceProperty, kTooltipArgumentsProperty, text);
     setTranslationSource(trigger, kAccessibleNameSourceProperty, kAccessibleNameArgumentsProperty,
                          text);
-    const QString translated = text.translated();
-    trigger->setToolTip(translated);
-    trigger->setAccessibleName(translated);
+    trigger->setAccessibleName(title);
+    adqt::widgets::AdTooltip::setWidgetContent(trigger, {title, {}});
 }
 
-void setScreenshotToolPaletteTooltipSource(QWidget* widget, const char* source) {
-    if (source == nullptr || source[0] == '\0') {
-        return;
-    }
-    setTranslationSource(widget, kTooltipSourceProperty, kTooltipArgumentsProperty,
-                         ScreenshotToolPaletteTranslationText(source));
+void clearScreenshotToolPaletteTooltipSources(QWidget* widget) {
+    widget->setProperty(kTooltipSourceProperty, {});
+    widget->setProperty(kTooltipArgumentsProperty, {});
+    widget->setProperty(kAccessibleNameSourceProperty, {});
+    widget->setProperty(kAccessibleNameArgumentsProperty, {});
 }
 
 void setScreenshotToolPaletteAccessibleNameSource(QWidget* widget, const char* source) {
@@ -1802,44 +1815,81 @@ int screenshotToolbarReferenceWidth(const QWidget* widget) {
     return value.isValid() ? std::max(0, value.toInt()) : 0;
 }
 
+namespace {
+void bindSliderEditor(ScreenshotToolPaletteSliderEditor& editor,
+                      const ScreenshotToolPaletteSliderEditorConfig& config,
+                      const ScreenshotToolPaletteButtonMetrics& metrics) {
+    editor.iconRef = config.iconRef;
+    editor.baseIconSize = config.baseIconSize > 0 ? config.baseIconSize : metrics.iconSize;
+    editor.baseSliderWidth = config.baseSliderWidth;
+    editor.icon->setObjectName(config.iconObjectName);
+    configureScreenshotToolPaletteTooltip(
+        editor.icon, ScreenshotToolPaletteTranslationText(config.accessibleName));
+
+    auto* slider = editor.slider;
+    slider->setObjectName(config.sliderObjectName);
+    configureScreenshotToolPaletteTooltip(
+        slider, ScreenshotToolPaletteTranslationText(config.sliderTooltip));
+    setScreenshotToolPaletteAccessibleNameSource(slider,
+                                                 config.accessibleName.toUtf8().constData());
+    slider->setAccessibleName(
+        ScreenshotToolPaletteTranslationText(config.accessibleName).translated());
+    slider->setAccessibleDescription(QStringLiteral("%1%").arg(config.initialValue));
+    {
+        const QSignalBlocker blocker(slider);
+        slider->setValue(config.initialValue);
+    }
+    // The icon is transparent to mouse events. Its row owns the combined hit area.
+    PaletteWheelBinding::bind(
+        slider, slider,
+        [slider, wheel = config.wheel](int steps) {
+            if (slider->sliderDown())
+                return;
+            if (const auto* relative = std::get_if<PaletteWheelBinding::Step>(&wheel)) {
+                (*relative)(steps);
+            } else if (const auto next = std::get<WheelStepPolicy>(wheel).next(
+                           slider->value(), steps, slider->minimum(), slider->maximum())) {
+                slider->setValue(*next);
+            }
+        },
+        config.wheelIncludesIcon);
+    configureScreenshotToolPaletteSliderEditor(editor, metrics);
+}
+} // namespace
+
 ScreenshotToolPaletteSliderEditor
 createScreenshotToolPaletteSliderEditor(QBoxLayout* layout, QWidget* parent,
                                         const ScreenshotToolPaletteSliderEditorConfig& config,
                                         const ScreenshotToolPaletteButtonMetrics& metrics) {
     ScreenshotToolPaletteSliderEditor editor;
-    if (layout == nullptr || parent == nullptr) {
+    if (!layout || !parent)
         return editor;
-    }
-
-    editor.iconRef = config.iconRef;
-    editor.baseIconSize = config.baseIconSize > 0 ? config.baseIconSize : metrics.iconSize;
-    editor.baseSliderWidth = config.baseSliderWidth;
     editor.icon = new QLabel(parent);
-    editor.icon->setObjectName(config.iconObjectName);
     editor.icon->setAlignment(Qt::AlignCenter);
-    configureScreenshotToolPaletteTooltip(
-        editor.icon, ScreenshotToolPaletteTranslationText(config.accessibleName));
     editor.icon->setAttribute(Qt::WA_TransparentForMouseEvents);
     layout->addWidget(editor.icon);
 
     editor.slider = new adqt::widgets::AdSlider(parent);
     editor.slider->setFocusPolicy(Qt::NoFocus);
-    editor.slider->setObjectName(config.sliderObjectName);
     editor.slider->setRange(0, 100);
     editor.slider->setSingleStep(1);
     editor.slider->setPageStep(5);
-    editor.slider->setValue(config.initialValue);
     editor.slider->setTooltipFormatter(
         [](double value) { return QStringLiteral("%1%").arg(qRound(value)); });
-    configureScreenshotToolPaletteTooltip(
-        editor.slider, ScreenshotToolPaletteTranslationText(config.sliderTooltip));
-    setScreenshotToolPaletteAccessibleNameSource(editor.slider,
-                                                 config.accessibleName.toUtf8().constData());
-    editor.slider->setAccessibleName(
-        ScreenshotToolPaletteTranslationText(config.accessibleName).translated());
-    editor.slider->setAccessibleDescription(QStringLiteral("%1%").arg(config.initialValue));
     layout->addWidget(editor.slider);
-    configureScreenshotToolPaletteSliderEditor(editor, metrics);
+    bindSliderEditor(editor, config, metrics);
+    return editor;
+}
+
+ScreenshotToolPaletteSliderEditor
+rebindScreenshotToolPaletteSliderEditor(QWidget* root,
+                                        const ScreenshotToolPaletteSliderEditorConfig& config,
+                                        const ScreenshotToolPaletteButtonMetrics& metrics) {
+    ScreenshotToolPaletteSliderEditor editor;
+    editor.icon = root->findChild<QLabel*>(Qt::FindDirectChildrenOnly);
+    editor.slider = root->findChild<adqt::widgets::AdSlider*>(Qt::FindDirectChildrenOnly);
+    Q_ASSERT(editor.icon && editor.slider);
+    bindSliderEditor(editor, config, metrics);
     return editor;
 }
 
@@ -1854,14 +1904,13 @@ createScreenshotToolPaletteSelectEditor(QWidget* parent,
 
     editor.baseWidth = config.baseWidth;
     editor.select = new adqt::widgets::AdSelect(parent);
+    editor.select->setSelectionTooltipEnabled(false);
     editor.select->setFocusPolicy(Qt::NoFocus);
     editor.select->setObjectName(config.objectName);
-    setScreenshotToolPaletteTooltipSource(editor.select, config.tooltip.toUtf8().constData());
     setScreenshotToolPaletteAccessibleNameSource(editor.select,
                                                  config.accessibleName.toUtf8().constData());
     setScreenshotToolPalettePlaceholderSource(editor.select,
                                               config.placeholder.toUtf8().constData());
-    editor.select->setToolTip(ScreenshotToolPaletteTranslationText(config.tooltip).translated());
     editor.select->setAccessibleName(
         ScreenshotToolPaletteTranslationText(config.accessibleName).translated());
     editor.select->setMode(adqt::widgets::AdSelect::Mode::Single);
@@ -1873,8 +1922,6 @@ createScreenshotToolPaletteSelectEditor(QWidget* parent,
     editor.select->setPopupLayerMode(adqt::widgets::AdSelect::PopupLayerMode::QtTool);
     editor.select->setSearchEnabled(config.searchEnabled);
     editor.select->setPopupMatchSelectWidth(config.popupMatchSelectWidth);
-    editor.select->setValueRole(adqt::widgets::AdSelect::DefaultValueRole);
-    editor.select->setLabelRole(adqt::widgets::AdSelect::DefaultLabelRole);
     configureScreenshotToolPaletteSelectEditor(editor, metrics);
     return editor;
 }
@@ -1945,6 +1992,9 @@ createScreenshotToolPaletteOptionPopoverShell(adqt::widgets::AdButton* trigger, 
     }
     // Toolbar group triggers also execute the selected command. Keep its description
     // and shortcut below the toolbar while the hover menu shows choices above it.
+    if (auto* button = dynamic_cast<PaletteToolButton*>(trigger)) {
+        button->showGroupIndicator();
+    }
     trigger->setProperty(adqt::widgets::detail::kPopupTriggerTooltipEnabledProperty, true);
     auto* popover = new adqt::widgets::AdPopover(trigger);
     popover->setSourceWidget(trigger);
@@ -2207,30 +2257,17 @@ void setScreenshotToolPaletteStyleRadioIcon(adqt::widgets::AdRadio* radio,
 
 void setScreenshotToolPaletteToolButtonIcon(adqt::widgets::AdButton* button,
                                             const adqt::icons::IconRef& iconRef) {
-    if (button == nullptr) {
-        return;
+    if (auto* toolButton = dynamic_cast<PaletteToolButton*>(button)) {
+        toolButton->setToolIcon(iconRef);
+    } else if (button != nullptr) {
+        button->setIconRef(iconRef);
     }
-
-    for (QObject* child : button->children()) {
-        if (auto* binding = dynamic_cast<StyleButtonIconBinding*>(child)) {
-            binding->setIconRef(iconRef);
-            return;
-        }
-    }
-    button->setIconRef(iconRef);
 }
 
 void setScreenshotToolPaletteToolButtonIconDisabled(adqt::widgets::AdButton* button,
                                                     bool disabled) {
-    if (button == nullptr) {
-        return;
-    }
-
-    for (QObject* child : button->children()) {
-        if (auto* binding = dynamic_cast<StyleButtonIconBinding*>(child)) {
-            binding->setForcedDisabled(disabled);
-            return;
-        }
+    if (auto* toolButton = dynamic_cast<PaletteToolButton*>(button)) {
+        toolButton->setForcedDisabled(disabled);
     }
 }
 
@@ -2238,9 +2275,8 @@ adqt::widgets::AdButton*
 createScreenshotToolPaletteToolButton(QWidget* parent, const char* tooltip,
                                       const adqt::icons::IconRef& iconRef,
                                       const ScreenshotToolPaletteButtonMetrics& metrics) {
-    auto* button = new adqt::widgets::AdButton(parent);
+    auto* button = new PaletteToolButton(parent, iconRef);
     configureScreenshotToolPaletteBaseButton(button, tooltip, metrics);
-    new StyleButtonIconBinding(button, iconRef);
     button->setButtonStyle(adqt::widgets::AdButton::ButtonStyle::Text);
     button->setAccentRole(adqt::widgets::AdButton::AccentRole::Neutral);
     return button;
@@ -2269,9 +2305,9 @@ createScreenshotToolPaletteStrokeWidthButton(QWidget* parent, const char* toolti
     button->setOutlined(summary);
     button->setStrokeWidth(strokeWidth);
     button->setActiveStrokeWidth(summary);
-    button->setTextFallbackEnabled(summary);
+    button->setSummary(summary);
     if (summary) {
-        button->setCursor(Qt::SplitVCursor);
+        snow_shot::presentation::installWheelAdjustmentCursor(button);
     }
     return button;
 }
@@ -2284,7 +2320,6 @@ createScreenshotToolPaletteNumericValueButton(QWidget* parent, const char* toolt
     configureScreenshotToolPaletteStyleButton(button, tooltip, metrics);
     button->setValue(value);
     button->setSuffix(suffix);
-    button->setCursor(Qt::SplitVCursor);
     return button;
 }
 
@@ -2299,15 +2334,6 @@ createScreenshotToolPaletteColorButton(QWidget* parent, const char* tooltip, con
     button->setAccentRole(adqt::widgets::AdButton::AccentRole::Neutral);
     button->setSwatchColor(color);
     button->setSwatchBorderVisible(swatchBorderVisible);
-    return button;
-}
-
-ColorPickerSamplerButton* createScreenshotToolPaletteColorPickerSamplerButton(QWidget* parent,
-                                                                              const QColor& color) {
-    auto* button = new ColorPickerSamplerButton(parent);
-    button->setSwatchColor(color);
-    button->setSwatchBorderVisible(true);
-    button->setFocusPolicy(Qt::NoFocus);
     return button;
 }
 
@@ -2376,7 +2402,6 @@ createScreenshotToolPaletteCornerRadiusEditor(QWidget* parent, const char* toolt
     button->setCornerRadius(cornerRadius);
     button->setButtonStyle(adqt::widgets::AdButton::ButtonStyle::Text);
     button->setAccentRole(adqt::widgets::AdButton::AccentRole::Neutral);
-    button->setCursor(Qt::SplitVCursor);
     return button;
 }
 
@@ -2401,7 +2426,6 @@ IconNumericValuePreviewButton* createScreenshotToolPaletteIconNumericValueButton
     applySharedButtonAccessibility(button, tooltip);
     button->setButtonStyle(adqt::widgets::AdButton::ButtonStyle::Text);
     button->setAccentRole(adqt::widgets::AdButton::AccentRole::Neutral);
-    button->setCursor(Qt::SplitVCursor);
     return button;
 }
 
@@ -2428,7 +2452,6 @@ createScreenshotToolPaletteRecordingDelayEditor(QWidget* parent, const char* too
     applySharedButtonAccessibility(button, tooltip);
     button->setButtonStyle(adqt::widgets::AdButton::ButtonStyle::Text);
     button->setAccentRole(adqt::widgets::AdButton::AccentRole::Neutral);
-    button->setCursor(Qt::SplitVCursor);
     return button;
 }
 
@@ -2465,11 +2488,6 @@ void StrokeWidthPreviewButton::commitControlScale(
 
 void NumericValuePreviewButton::commitControlScale(
     const adqt::widgets::AdControlScaleContext& context) {
-    adqt::widgets::AdButton::commitControlScale(context);
-    setPhysicalScale(context.logicalScale);
-}
-
-void ColorSwatchButton::commitControlScale(const adqt::widgets::AdControlScaleContext& context) {
     adqt::widgets::AdButton::commitControlScale(context);
     setPhysicalScale(context.logicalScale);
 }

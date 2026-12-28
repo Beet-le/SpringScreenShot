@@ -3,7 +3,7 @@
 
 namespace snow_shot::storage::detail {
 
-// Configuration schema v9. Keep the exact keys in the requirements appendix in sync.
+// Keep these keys and the generated mouse and export keys in sync with the API schema.
 inline constexpr const char* kCloudSettingKeys[] = {
     "interface/language",
     "system/context_menu_mode",
@@ -27,10 +27,12 @@ inline constexpr const char* kCloudSettingKeys[] = {
     "interface/skin_blur_level",
     "interface/skin_mask_opacity",
     "screenshot_ui/toolbar_size",
+    "screenshot_ui/toolbar_tooltip_delay",
     "screenshot_selection/smart_selection",
     "screenshot/delay_seconds",
     "screenshot/selection_resize_mode",
     "screenshot/auto_execute_after_text_recognition",
+    "screenshot/copy_after_recognition_prompt_shown",
     "silent_execution/applies_to",
     "silent_execution/minimal_mode",
     "silent_execution/excluded_actions",
@@ -83,6 +85,8 @@ inline constexpr const char* kCloudSettingKeys[] = {
     "pin_to_screen/show_window_buttons",
     "pin_to_screen/automatic_text_recognition",
     "pin_to_screen/text_selection_on_recognition_results",
+    "pin_to_screen/rectangular_text_selection_when_displayed",
+    "pin_to_screen/rectangular_text_selection_prompt_shown",
     "pin_to_screen/quick_annotation_for_selected_text",
     "pin_to_screen/exit_annotation_mode_before_closing",
     "pin_to_screen/confirm_before_closing_window",
@@ -102,6 +106,7 @@ inline constexpr const char* kCloudSettingKeys[] = {
     "pin_to_screen/text_color",
     "pin_to_screen/text_background_color",
     "pin_to_screen/action_tools_layout",
+    "image_editing/action_tools_layout",
     "screen_recording/clarity",
     "screen_recording/frame_rate",
     "screen_recording/video_quality",
@@ -147,6 +152,8 @@ inline constexpr const char* kCloudSettingKeys[] = {
     "floating_toolbar/drop_behavior",
     "floating_toolbar/opacity",
     "floating_toolbar/layout",
+    "radial_menu/layout",
+    "radial_menu/button_size",
     "screenshot/image_format",
     "screenshot/compression_level",
     "screenshot/image_quality",
@@ -180,6 +187,7 @@ inline constexpr const char* kCloudSettingKeys[] = {
     "global_shortcuts/screenshot_quick_save",
     "global_shortcuts/screenshot_full_screen",
     "global_shortcuts/screenshot_focused_window",
+    "global_shortcuts/screenshot_repeat_last_capture",
     "global_shortcuts/open_capture_history",
     "global_shortcuts/pin_clipboard_content",
     "global_shortcuts/pin_selected_files",
@@ -281,6 +289,8 @@ inline constexpr const char* kCloudSettingKeys[] = {
     "pin_to_screen_shortcuts/split_image",
     "pin_to_screen_shortcuts/image_editing",
     "pin_to_screen_shortcuts/image_compression",
+    "pin_to_screen_shortcuts/apply_crop",
+    "pin_to_screen_shortcuts/cancel_crop",
     "pin_to_screen_shortcuts/show_all_windows",
     "pin_to_screen_shortcuts/hide_other_windows",
     "pin_to_screen_shortcuts/close_other_windows",

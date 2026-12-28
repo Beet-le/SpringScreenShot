@@ -5,10 +5,9 @@ mod keyboard_overlay;
 #[path = "../src/keyboard_rasterizer.rs"]
 mod keyboard_rasterizer;
 
-use keyboard_overlay::{KeyEvent, KeyboardOverlay, KeyboardOverlayConfig};
+use keyboard_overlay::{KeyAction, KeyEvent, KeyboardOverlay, KeyboardOverlayConfig};
 use snow_recording_export::{
-    ExportExecutionMode, ExportFormat, SoftwareH264Priority, StreamingEncoder,
-    StreamingEncoderConfig, VideoCodec,
+    ExportExecutionMode, ExportFormat, StreamingEncoder, StreamingEncoderConfig, VideoCodec,
 };
 use snow_recording_model::{VideoEncodeConfig, VideoEncodingSpeed};
 use std::path::{Path, PathBuf};
@@ -18,6 +17,7 @@ fn style(dark: bool) -> KeyboardOverlayConfig {
     KeyboardOverlayConfig {
         font: None,
         keycap_size: 64,
+        merge_consecutive_text: false,
         background_rgba: if dark {
             [31, 31, 31, 204]
         } else {
@@ -39,6 +39,7 @@ fn style(dark: bool) -> KeyboardOverlayConfig {
 
 fn press(overlay: &mut KeyboardOverlay, at_ms: u64, key: u16, label: &str) {
     overlay.model.event(KeyEvent {
+        action: KeyAction::Shortcut,
         at_ms,
         key,
         down: true,
@@ -46,6 +47,7 @@ fn press(overlay: &mut KeyboardOverlay, at_ms: u64, key: u16, label: &str) {
         modifiers: vec![(0xa2, "Ctrl".into()), (0xa0, "Shift".into())],
     });
     overlay.model.event(KeyEvent {
+        action: KeyAction::Plain,
         at_ms: at_ms + 80,
         key,
         down: false,
@@ -134,9 +136,7 @@ fn encode_fixture(output: &Path, format: ExportFormat) -> Result<(), String> {
         height: size.1,
         fps: 30,
         codec: VideoCodec::H264,
-        prefer_hardware_h264: false,
         execution_mode: ExportExecutionMode::SoftwareOnly,
-        software_h264_priority: SoftwareH264Priority::X264First,
         video: VideoEncodeConfig {
             quality: 80,
             speed: VideoEncodingSpeed::VeryFast,

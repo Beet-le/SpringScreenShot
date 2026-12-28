@@ -142,10 +142,23 @@ void stripRastersRetainTheirBudget(const QString& path) {
                     usage() == baseline + 2 * expandedBytes,
                 "crop accounts for its removed band as well as the remaining raster");
         int checks = 0;
-        auto cancelled = ImageEditingDocument::prepareStrip(
+        auto cancelled = ImageEditingDocument::prepareEdit(
             document->stripRequest({ImageStripAxis::Rows, 0, 1}), [&] { return ++checks == 3; });
-        require(cancelled.result.isNull() && usage() == baseline + 2 * expandedBytes,
+        require(!cancelled.prepared() && usage() == baseline + 2 * expandedBytes,
                 "cancellation during raster preparation releases its reservation");
+        const auto cropBytes = document->image().sizeInBytes();
+        const auto beforeTurns = document->checkpoint();
+        for (int i = 0; i < 4; ++i) {
+            auto request =
+                document->transformRequest(ImageEditingDocument::Transform::RotateClockwise);
+            require(document->applyEdit(ImageEditingDocument::prepareEdit(std::move(request))) ==
+                            SnowCanvasImageEditResult::Applied &&
+                        usage() == baseline + 2 * expandedBytes - cropBytes +
+                                       document->image().sizeInBytes(),
+                    "each turn retains only the current raster, crop band and exported snapshot");
+        }
+        require(document->checkpoint() == beforeTurns,
+                "a full turn restores the saved pixel identity of the crop");
         window.shutdown();
     }
     awaitCondition([&] { return usage() == baseline + retained.sizeInBytes(); },
@@ -368,11 +381,13 @@ void failedSelectionsAndClose(const QString& first) {
             auto& languages = LanguageManager::instance();
             require(languages.setLanguage(QStringLiteral("zh_CN")), "translate selection failure");
             QApplication::processEvents();
-            require(status(*window)->content() ==
-                        QCoreApplication::translate(
-                            "ImageEditingWindow",
-                            "Could not read the selected image files. Please try again"),
-                    "selection error follows runtime language changes");
+            const auto translated =
+                ImageEditingWindow::tr("Could not read the selected image files. Please try again");
+            require(
+                status(*window) && status(*window)->content() == translated &&
+                    translated !=
+                        QStringLiteral("Could not read the selected image files. Please try again"),
+                "selection error follows runtime language changes");
             require(languages.setLanguage(QStringLiteral("en_US")), "restore language");
         }
         drop(*window, {first});
@@ -443,6 +458,27 @@ void supersededFilesAndChooserLifetime(const QString& first, const QString& seco
     loaded(window);
     require(window.document()->image().size() == QSize(60, 50),
             "superseded file completion cannot replace the newer image");
+    auto* rotate =
+        window.canvas()->findChild<AdButton*>(QStringLiteral("imageEditingRotateClockwise"));
+    require(rotate && rotate->isEnabled(), "an imported image enables rotation");
+    rotate->click();
+    rotate->click();
+    require(rotate->isEnabled() && window.dirty() && !window.document()->hasTransform(),
+            "the editor accepts another rotation before the first one is published");
+    window.presentFile(first);
+    require(window.loading() && !rotate->isEnabled(),
+            "replacing the image keeps transforms disabled while loading");
+    loaded(window);
+    require(rotate->isEnabled() && window.document()->image().size() == QSize(100, 80) &&
+                !window.document()->hasTransform() && !window.document()->runtime().canUndo() &&
+                !window.dirty(),
+            "cancelled and queued rotations cannot change the replacement or its history");
+    rotate->click();
+    awaitCondition([&] { return window.document()->hasTransform(); },
+                   "the replacement accepts new transforms");
+    require(window.document()->image().size() == QSize(80, 100) &&
+                window.document()->baseState() == 1,
+            "only the replacement's own rotation is applied");
     window.shutdown();
 
     ImageEditingWindowCoordinator pending({});
@@ -681,8 +717,34 @@ void toolbarDropOpensInlineImage() {
     const auto windows = coordinator.windows();
     require(windows.size() == 1, "an inline toolbar drop opens an editor");
     loaded(*windows.first());
-    require(windows.first()->document()->image().size() == pixels.size(),
-            "the image editor imports the dropped inline pixels");
+    const auto& imported = windows.first()->document()->image();
+    require(imported.size() == pixels.size() && imported.devicePixelRatio() == 1 &&
+                imported.colorSpace() == pixels.colorSpace() && pixels.devicePixelRatio() == 2,
+            "the dropped image keeps physical pixels and profile without changing the source");
+}
+
+void rejectedDropRetranslates() {
+    ImageEditingWindowCoordinator coordinator({});
+    ScreenshotClipboardContentSnapshot rejected;
+    rejected.detachedImage = clipboardImage();
+    coordinator.presentDroppedImage(std::move(rejected), {});
+    require(coordinator.windows().size() == 1, "a rejected drop still opens an editor");
+    auto* window = coordinator.windows().first().data();
+    const auto english =
+        QStringLiteral("The image is too large or there is not enough memory to load it");
+    require(status(*window) && status(*window)->content() == english,
+            "a rejected import shows a distinct memory error");
+    auto& languages = LanguageManager::instance();
+    require(languages.setLanguage(QStringLiteral("zh_CN")), "translate rejected import");
+    QApplication::processEvents();
+    const auto translated =
+        ImageEditingWindow::tr("The image is too large or there is not enough memory to load it");
+    require(translated != english && status(*window) && status(*window)->content() == translated,
+            "a rejected import retains the specific error after a language change");
+    require(languages.setLanguage(QStringLiteral("en_US")), "restore the editor language");
+    QApplication::processEvents();
+    require(status(*window) && status(*window)->content() == english,
+            "a rejected import restores its original English error");
 }
 } // namespace
 
@@ -709,6 +771,7 @@ void runImageEditingImportTests() {
     emptyAndChooser(first, second);
     selectionAndDrop(first, second, broken, folder);
     toolbarDropOpensInlineImage();
+    rejectedDropRetranslates();
     failedSelectionsAndClose(first);
     importedWindowsParticipateInUpdateHandoff(first, second);
     supersededFilesAndChooserLifetime(first, second);

@@ -8,7 +8,7 @@
 #include "snow_shot/presentation/screenshottoolbarwindow.h"
 #include "snow_shot/presentation/screenshotoverlayeventsink.h"
 #include "snow_shot/presentation/screenshotoverlaywindow.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 #include "../pinned/screenshotpintoperfinstrumentation.h"
 
 #include <QGuiApplication>
@@ -47,9 +47,6 @@ void ScreenshotOverlayCoordinator::prewarmDisplayPool(ScreenshotDisplaySession& 
 }
 
 void ScreenshotOverlayCoordinator::clearOverlayCanvas(ScreenshotOverlayWindow* overlay) const {
-    if (overlay != nullptr) {
-        overlay->setScrollingCaptureMode(false);
-    }
     m_canvasPresenter.clearOverlayCanvas(overlay);
     m_uiHost.hideColorPickerForOverlay(overlay);
 }
@@ -58,27 +55,8 @@ void ScreenshotOverlayCoordinator::detachOverlayTransientUi(ScreenshotOverlayWin
     m_uiHost.detachOverlayTransientUi(overlay);
 }
 
-void ScreenshotOverlayCoordinator::clearOverlayCanvases(
-    const ScreenshotDisplaySession& displaySession) const {
-    m_overlayPool.clearOverlayCanvases(displaySession);
-}
-
-void ScreenshotOverlayCoordinator::clearDisplays(ScreenshotDisplaySession& displaySession) {
-    m_overlayPool.clearDisplays(displaySession);
-    m_uiHost.resetColorPickerForNewCapture();
-}
-
 void ScreenshotOverlayCoordinator::destroyDisplayPool(ScreenshotDisplaySession& displaySession) {
     m_overlayPool.destroyDisplayPool(displaySession);
-}
-
-void ScreenshotOverlayCoordinator::resetForNewCapture(ScreenshotDisplaySession& displaySession) {
-    flushDeferredOverlayMaintenance(displaySession);
-    m_overlayPool.resetForNewCapture(displaySession);
-    m_uiHost.resetColorPickerForNewCapture();
-    m_uiHost.hideShortcutHints();
-
-    resetToolbarForNewCapture();
 }
 
 void ScreenshotOverlayCoordinator::prepareDisplayModels(ScreenshotDisplaySession& displaySession) {
@@ -115,7 +93,7 @@ bool ScreenshotOverlayCoordinator::preparePreCaptureOverlayWindows(
     const int prewarmCount = screenCount > std::numeric_limits<int>::max()
                                  ? std::numeric_limits<int>::max()
                                  : static_cast<int>(screenCount);
-    m_overlayPool.prewarmDisplayPool(displaySession, prewarmCount);
+    m_overlayPool.prepareDisplayPoolForCapture(displaySession, prewarmCount);
     for (qsizetype index = 0; index < displaySession.size(); ++index) {
         CapturedDisplayModel& display = displaySession.displayAt(index);
         if (index >= screenCount) {
@@ -131,10 +109,7 @@ bool ScreenshotOverlayCoordinator::preparePreCaptureOverlayWindows(
 
         display = ScreenshotGeometryMapper::preCaptureDisplayModel(*screen);
 
-        ScreenshotOverlayWindow* overlay =
-            displaySession.ensureOverlayAt(index, [this](ScreenshotOverlayWindow* existingOverlay) {
-                return m_overlayPool.ensureOverlay(existingOverlay);
-            });
+        ScreenshotOverlayWindow* overlay = displaySession.overlayAt(index);
         if (overlay == nullptr) {
             continue;
         }
@@ -151,18 +126,14 @@ bool ScreenshotOverlayCoordinator::preparePreCaptureOverlayWindows(
 
 void ScreenshotOverlayCoordinator::showOverlayWindows(
     const ScreenshotDisplaySession& displaySession, ScreenshotOverlayShowMode mode) {
-    flushDeferredOverlayMaintenance(displaySession);
     m_canvasPresenter.showOverlayWindows(displaySession, mode);
 }
 
 void ScreenshotOverlayCoordinator::hideOverlayWindowsImmediately(
     const ScreenshotDisplaySession& displaySession) {
-    // Detach the compositor frame before the first hide. Renderer/backing-store
-    // destruction can wait for export, but a hidden native window can retain its
-    // last presented frame even after the deferred maintenance pass destroys it.
-    m_uiHost.releaseCapturePopups();
-    m_uiHost.hideToolbar();
-    m_uiHost.hideShortcutHints();
+    // Cocoa must detach its compositor frame before hiding. The renderer and
+    // backing store can wait until the export no longer needs them.
+    m_uiHost.hideForCaptureEnd();
     SNOW_SHOT_PIN_PERF_MILESTONE("overlay.toolbar_hidden");
     displaySession.forEachOverlay([](qsizetype, ScreenshotOverlayWindow* overlay) {
         if (overlay == nullptr) {
@@ -171,36 +142,20 @@ void ScreenshotOverlayCoordinator::hideOverlayWindowsImmediately(
         if (auto* canvas = overlay->canvas()) {
             canvas->discardEffectPreviews();
         }
-        overlay->hideForNativeSurfaceRelease();
+        overlay->hideForCaptureEnd();
     });
-    m_overlayMaintenancePending = true;
     SNOW_SHOT_PIN_PERF_MILESTONE("overlay.overlays_hidden");
 }
 
-void ScreenshotOverlayCoordinator::hideOverlayWindows(
-    const ScreenshotDisplaySession& displaySession) {
-    // The full hide is used once an active export has settled. Clear each
-    // overlay's render state, then synchronously retire its native surface and
-    // desktop-sized backing store. The pooled QWidget graph remains reusable.
-    if (!m_overlayMaintenancePending) {
-        hideOverlayWindowsImmediately(displaySession);
-    }
-    flushDeferredOverlayMaintenance(displaySession);
-}
-
-void ScreenshotOverlayCoordinator::flushDeferredOverlayMaintenance(
-    const ScreenshotDisplaySession& displaySession) {
-    if (!m_overlayMaintenancePending) {
-        return;
-    }
+void ScreenshotOverlayCoordinator::releaseCaptureResources(
+    ScreenshotDisplaySession& displaySession) {
     displaySession.forEachOverlay([this](qsizetype, ScreenshotOverlayWindow* overlay) {
-        overlay->setCanvasClearBackgroundEnabled(false);
         m_canvasPresenter.clearOverlayCanvas(overlay);
-        overlay->releaseNativeSurface();
+        overlay->releasePresentationBuffers();
     });
     m_uiHost.resetToolbarForNewCapture();
-    m_uiHost.releaseToolbarNativeSurface();
-    m_overlayMaintenancePending = false;
+    m_uiHost.releaseToolbarPresentationBuffers();
+    m_overlayPool.clearDisplays(displaySession);
 }
 
 void ScreenshotOverlayCoordinator::updateOverlayState(
@@ -212,22 +167,15 @@ void ScreenshotOverlayCoordinator::updateOverlayState(
 }
 
 void ScreenshotOverlayCoordinator::setScrollingCaptureMode(
-    const ScreenshotDisplaySession& displaySession, bool enabled) {
+    const ScreenshotDisplaySession& displaySession, std::optional<QRect> viewport) {
     displaySession.forEachActiveOverlay(
-        [enabled](qsizetype, const CapturedDisplayModel&, ScreenshotOverlayWindow* overlay) {
-            if (overlay == nullptr) {
+        [viewport](qsizetype, const CapturedDisplayModel&, ScreenshotOverlayWindow* overlay) {
+            if (!overlay)
                 return;
-            }
-            SnowCanvasWidget* canvas = overlay->canvas();
-            if (enabled) {
-                if (canvas != nullptr) {
-                    canvas->clearCursorForLayer(SnowCanvasCursorLayer::Host);
-                }
-                overlay->setScrollingCaptureMode(true);
-                return;
-            }
-
-            overlay->setScrollingCaptureMode(false);
+            if (viewport && overlay->canvas())
+                overlay->canvas()->clearCursorForLayer(SnowCanvasCursorLayer::Host);
+            // Switching modes repaints synchronously, before the first frame is captured.
+            overlay->setScrollingCaptureMode(viewport.has_value(), viewport.value_or(QRect{}));
         });
 }
 
@@ -293,18 +241,18 @@ void ScreenshotOverlayCoordinator::setScrollingResultPreview(
         return;
     }
     const auto* statusOwner = scrollingStatusOwner(displaySession, selection);
-    displaySession.forEachActiveOverlay([&](qsizetype, const CapturedDisplayModel& display,
-                                            ScreenshotOverlayWindow* overlay) {
-        if (overlay == nullptr) {
-            return;
-        }
-        if (selection.intersects(ScreenshotGeometryMapper::displayCanvasRect(display))) {
-            overlay->setScrollingResultPreview(image, selection, overlay == statusOwner,
-                                               cropGuides);
-        } else {
-            overlay->clearScrollingResultPreview();
-        }
-    });
+    displaySession.forEachActiveOverlay(
+        [&](qsizetype, const CapturedDisplayModel& display, ScreenshotOverlayWindow* overlay) {
+            if (overlay == nullptr) {
+                return;
+            }
+            if (selection.intersects(ScreenshotGeometryMapper::displayCanvasRect(display))) {
+                overlay->setScrollingResultPreview(image, selection, overlay == statusOwner,
+                                                   cropGuides);
+            } else {
+                overlay->clearScrollingResultPreview();
+            }
+        });
 }
 
 void ScreenshotOverlayCoordinator::clearScrollingResultPreview(
@@ -533,18 +481,16 @@ ScreenshotColorPickerWindow* ScreenshotOverlayCoordinator::colorPicker() const {
 
 void ScreenshotOverlayCoordinator::sampleColorPicker(const QImage& image, const QRect& physicalRect,
                                                      const QPoint& physicalPoint,
-                                                     const QImage& cursorPatch,
-                                                     const QRect& cursorPixelRect) {
-    m_uiHost.sampleColorPicker(image, physicalRect, physicalPoint, cursorPatch, cursorPixelRect);
+                                                     const ScreenshotCursorPatch& cursor) {
+    m_uiHost.sampleColorPicker(image, physicalRect, physicalPoint, cursor);
 }
 
 void ScreenshotOverlayCoordinator::updateColorPicker(
     ScreenshotOverlayWindow* overlay, const QImage& image, const QRect& physicalRect,
     const QPoint& physicalPoint, const QPointF& localPosition,
-    const ScreenshotCoordinateDisplayValues& displayValues, const QImage& cursorPatch,
-    const QRect& cursorPixelRect) {
+    const ScreenshotCoordinateDisplayValues& displayValues, const ScreenshotCursorPatch& cursor) {
     m_uiHost.updateColorPicker(overlay, image, physicalRect, physicalPoint, localPosition,
-                               displayValues, cursorPatch, cursorPixelRect);
+                               displayValues, cursor);
 }
 
 void ScreenshotOverlayCoordinator::hideColorPicker() {

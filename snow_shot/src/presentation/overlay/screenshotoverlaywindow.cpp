@@ -1,4 +1,5 @@
 #include "snow_shot/presentation/screenshotoverlaywindow.h"
+#include "snow_shot/platform/windowpresentation.h"
 #include "snow_shot/presentation/crosshaircursor.h"
 
 #include "../capture/screenshotcaptureperfinstrumentation.h"
@@ -9,7 +10,7 @@
 #include "snow_shot/presentation/canvasstatusreadout.h"
 #include "snow_shot/presentation/screenshotoverlayeventsink.h"
 #include "snow_shot/presentation/screenshotscrollingthumbnailwidget.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 #include <QEvent>
 #include <QBackingStore>
 #include <QCoreApplication>
@@ -17,6 +18,7 @@
 #include "snow_shot/platform/windows/windowchrome.h"
 #ifdef Q_OS_MACOS
 #include "snow_shot/platform/screenshotnative.h"
+#include <unistd.h>
 #endif
 #include <QGuiApplication>
 #include <QImage>
@@ -44,8 +46,15 @@ constexpr int kScrollingThumbnailGap = 8;
 constexpr int kScrollingThumbnailMargin = 8;
 constexpr auto kHistoryLoadingMessageKey = "screenshot-history-loading";
 constexpr qsizetype kBackingStorePreparationSliceBytes = 1024 * 1024;
-// A conservative stride also covers platforms with larger (for example, 16 KiB) pages.
-constexpr qsizetype kBackingStorePreparationPageBytes = 4096;
+
+qsizetype backingStorePageBytes() {
+#ifdef Q_OS_MACOS
+    static const qsizetype pageBytes = getpagesize();
+    return pageBytes;
+#else
+    return 4096;
+#endif
+}
 
 int scrollingThumbnailMaximumExtent(ScreenshotScrollingRecognitionMode mode, const QRect& bounds,
                                     const QRect& anchor) {
@@ -76,6 +85,11 @@ QPoint scrollingThumbnailPosition(ScreenshotScrollingRecognitionMode mode, const
 }
 
 QEvent::Type backingStorePreparationEventType() {
+    static const auto type = static_cast<QEvent::Type>(QEvent::registerEventType());
+    return type;
+}
+
+QEvent::Type nativePrewarmEventType() {
     static const auto type = static_cast<QEvent::Type>(QEvent::registerEventType());
     return type;
 }
@@ -133,9 +147,7 @@ ScreenshotOverlayWindow::ScreenshotOverlayWindow(ScreenshotOverlayEventSink& eve
         snow_shot::presentation::configureCanvasCrosshairCursor(*m_canvas);
         m_screenshotRenderer = std::make_unique<ScreenshotCanvasRenderer>(*m_canvas);
         m_canvas->setCustomRenderer(m_screenshotRenderer.get());
-        m_canvas->setWatermarkRenderArea(QRectF());
-        m_canvas->setSpotlightRenderArea(QRectF());
-        m_canvas->setWheelZoomEnabled(false);
+        m_canvas->setDecorationRenderAreas({QRectF(), QRectF()});
         m_canvas->setInteractionEnabled(false);
         m_canvas->installEventFilter(this);
         m_canvas->setFocusPolicy(Qt::StrongFocus);
@@ -153,8 +165,7 @@ ScreenshotOverlayWindow::~ScreenshotOverlayWindow() {
     setScrollingCaptureMode(false);
     if (m_canvas != nullptr) {
         m_canvas->setTextEditingBounds(std::nullopt);
-        m_canvas->clearWatermarkRenderArea();
-        m_canvas->clearSpotlightRenderArea();
+        m_canvas->setDecorationRenderAreas({});
     }
     if (m_canvas != nullptr && m_canvas->customRenderer() == m_screenshotRenderer.get()) {
         m_canvas->setCustomRenderer(nullptr);
@@ -247,6 +258,10 @@ QRectF ScreenshotOverlayWindow::screenshotSelection() const {
     return m_screenshotRenderer != nullptr ? m_screenshotRenderer->selection() : QRectF();
 }
 
+std::optional<QPointF> ScreenshotOverlayWindow::selectionGuideCenter() const {
+    return m_screenshotRenderer ? m_screenshotRenderer->selectionGuideCenter() : std::nullopt;
+}
+
 void ScreenshotOverlayWindow::clearScreenshotGuideLines() {
     if (m_screenshotRenderer != nullptr) {
         m_screenshotRenderer->clearGuideLines();
@@ -271,6 +286,11 @@ void ScreenshotOverlayWindow::setScreenshotSelection(const QRectF& selection, bo
 
 void ScreenshotOverlayWindow::setScreenshotSelectionState(
     const ScreenshotSelectionVisualState& requestedState) {
+    if (m_scrollingCaptureMode) {
+        if (m_screenshotRenderer)
+            m_screenshotRenderer->setScrollingViewport(requestedState.bounds);
+        return;
+    }
     if (m_canvas != nullptr) {
         const QRectF normalizedSelection = requestedState.bounds.normalized();
         const QRectF configuredArea = requestedState.present && normalizedSelection.isValid() &&
@@ -284,18 +304,8 @@ void ScreenshotOverlayWindow::setScreenshotSelectionState(
             std::optional<QRectF>(configuredArea),
         });
     }
-    if (m_screenshotRenderer != nullptr) {
-        ScreenshotSelectionVisualState state = requestedState;
-        state.borderVisible = m_screenshotRenderer->selectionBorderVisible();
-        m_screenshotRenderer->applySelectionState(state);
-    }
-}
-
-void ScreenshotOverlayWindow::setScreenshotSelectionRegion(
-    const ScreenshotRegionGeometry& region, const ScreenshotRegionGeometry& confirmed,
-    const QRectF& marquee, bool subtracting, const QColor& danger) {
     if (m_screenshotRenderer)
-        m_screenshotRenderer->setSelectionRegion(region, confirmed, marquee, subtracting, danger);
+        m_screenshotRenderer->applySelectionState(requestedState);
 }
 
 void ScreenshotOverlayWindow::clearScreenshotSelection() {
@@ -422,11 +432,9 @@ QJsonObject ScreenshotOverlayWindow::scrollingDiagnostics() const {
     return fields;
 }
 
-void ScreenshotOverlayWindow::setScrollingCaptureMode(bool enabled) {
-    if (!enabled) {
-        clearScrollingResultPreview();
+void ScreenshotOverlayWindow::setScrollingCaptureMode(bool enabled, const QRectF& viewport) {
+    if (!enabled && (m_scrollingCaptureMode || m_scrollingThumbnail != nullptr))
         clearScrollingThumbnail();
-    }
 
     if (m_scrollingCaptureMode == enabled) {
         return;
@@ -445,6 +453,8 @@ void ScreenshotOverlayWindow::setScrollingCaptureMode(bool enabled) {
         if (m_screenshotRenderer != nullptr) {
             m_screenshotRenderer->setRenderMode(
                 ScreenshotCanvasRenderer::RenderMode::ScrollingCapture);
+            if (!viewport.isEmpty())
+                m_screenshotRenderer->setScrollingViewport(viewport);
         }
     } else {
         if (m_screenshotRenderer != nullptr) {
@@ -452,8 +462,10 @@ void ScreenshotOverlayWindow::setScrollingCaptureMode(bool enabled) {
         }
         if (m_canvas != nullptr) {
             m_canvas->setCanvasContentVisible(m_canvasContentWasVisible);
-            m_canvas->setClearBackgroundEnabled(m_canvasClearBackgroundWasEnabled);
-            m_canvas->setInteractionEnabled(m_canvasInteractionWasEnabled);
+            m_canvas->setClearBackgroundEnabled(m_presentationState != PresentationState::Retired &&
+                                                m_canvasClearBackgroundWasEnabled);
+            m_canvas->setInteractionEnabled(m_presentationState != PresentationState::Retired &&
+                                            m_canvasInteractionWasEnabled);
         }
     }
 
@@ -508,14 +520,13 @@ void ScreenshotOverlayWindow::beginScrollingThumbnail(const QRect& localSelectio
 }
 
 void ScreenshotOverlayWindow::updateScrollingThumbnail(
-    const QImage& previewImage, const QSize& sourceSize, ScreenshotScrollingStitchChange change,
-    ScreenshotScrollingTrimRange trim, bool replacePreview, int replacedPreviewRows) {
+    const ScreenshotScrollingPreviewUpdate& preview, ScreenshotScrollingTrimRange trim) {
     if (m_scrollingThumbnail == nullptr) {
         return;
     }
-
-    m_scrollingThumbnail->setStitchedImage(previewImage, sourceSize, change, trim, replacePreview,
-                                           replacedPreviewRows);
+    m_scrollingThumbnail->applyPreview(preview, trim);
+    if (!preview.patch)
+        return;
     layoutScrollingThumbnail();
     if (isVisible() && !m_scrollingThumbnail->isVisible()) {
 #ifdef Q_OS_MACOS
@@ -669,7 +680,8 @@ void ScreenshotOverlayWindow::prepareBackingStore() {
     if (m_backingStorePreparationMode == ScreenshotBackingStorePreparationMode::Disabled)
         return;
 #endif
-    if (isVisible() || size().isEmpty() || internalWinId() == 0)
+    if (m_presentationState == PresentationState::Retired || isVisible() || size().isEmpty() ||
+        internalWinId() == 0)
         return;
 
     const qreal dpr = devicePixelRatioF();
@@ -690,6 +702,8 @@ void ScreenshotOverlayWindow::prepareBackingStore() {
 }
 
 void ScreenshotOverlayWindow::cancelBackingStorePreparation() {
+    if (!m_backingStorePreparationActive && !m_backingStorePreparationComplete)
+        return;
 #if defined(SNOW_SHOT_BENCH_INTERNALS)
     if (m_backingStorePreparationActive)
         ++m_backingStorePreparationCounters.canceledPreparations;
@@ -756,8 +770,9 @@ void ScreenshotOverlayWindow::continueBackingStorePreparation(quint64 generation
         volatile uchar* pixels = image->bits();
         if (pixels != nullptr && sliceBytes > 0) {
             quint64 pageWrites = 0;
+            const qsizetype pageBytes = backingStorePageBytes();
             for (qsizetype offset = m_backingStorePreparationNextByte; offset < sliceEnd;
-                 offset += kBackingStorePreparationPageBytes) {
+                 offset += pageBytes) {
                 pixels[offset] = 0;
                 ++pageWrites;
             }
@@ -797,6 +812,8 @@ void ScreenshotOverlayWindow::continueBackingStorePreparation(quint64 generation
 }
 
 void ScreenshotOverlayWindow::warmPresentationSurface() {
+    if (m_presentationState == PresentationState::Retired)
+        return;
     retirePresentation();
     if (m_framePresenter != nullptr) {
         m_framePresenter->warmPresentationSurface();
@@ -808,10 +825,11 @@ void ScreenshotOverlayWindow::showPreparedFrame(bool deferFirstPaint) {
 }
 
 quint64 ScreenshotOverlayWindow::beginPresentation() {
+    if (m_presentationState == PresentationState::Retired)
+        return 0;
     cancelBackingStorePreparation();
-    ++m_presentationGeneration;
-    m_presentationActive = true;
-    return m_presentationGeneration;
+    m_presentationState = PresentationState::Active;
+    return ++m_presentationGeneration;
 }
 
 quint64 ScreenshotOverlayWindow::presentationGeneration() const {
@@ -819,13 +837,16 @@ quint64 ScreenshotOverlayWindow::presentationGeneration() const {
 }
 
 bool ScreenshotOverlayWindow::isPresentationCurrent(quint64 generation) const {
-    return m_presentationActive && generation == m_presentationGeneration;
+    return m_presentationState == PresentationState::Active &&
+           generation == m_presentationGeneration;
 }
 
 void ScreenshotOverlayWindow::retirePresentation() {
+    if (m_presentationState == PresentationState::Retired)
+        return;
     cancelBackingStorePreparation();
-    ++m_presentationGeneration;
-    m_presentationActive = false;
+    if (std::exchange(m_presentationState, PresentationState::Ready) == PresentationState::Active)
+        ++m_presentationGeneration;
 }
 
 bool ScreenshotOverlayWindow::showPreparedFrameForPresentation(quint64 generation,
@@ -850,27 +871,29 @@ void ScreenshotOverlayWindow::setVisible(bool visible) {
         // hide() can cancel a pending reveal while the widget is already hidden;
         // QWidget does not emit a Hide event in that case.
         retirePresentation();
+    } else if (m_presentationState == PresentationState::Retired) {
+        return;
     } else if (!showingPreparedFrame) {
         static_cast<void>(beginPresentation());
     }
     QWidget::setVisible(visible);
 }
 
-void ScreenshotOverlayWindow::hideForNativeSurfaceRelease() {
+void ScreenshotOverlayWindow::hideForCaptureEnd() {
+    if (m_presentationState == PresentationState::Retired)
+        return;
     retirePresentation();
+    m_presentationState = PresentationState::Retired;
     setUpdatesEnabled(false);
     if (m_canvas != nullptr) {
         m_canvas->setInteractionEnabled(false);
         m_canvas->setUpdatesEnabled(false);
     }
-#ifdef Q_OS_MACOS
-    snow_shot::platform::retireScreenshotWindowPresentation(this);
-#endif
-    hide();
+    m_windowPresentation.hideForRelease();
 }
 
-void ScreenshotOverlayWindow::releaseNativeSurface() {
-    hideForNativeSurfaceRelease();
+void ScreenshotOverlayWindow::prepareForSurfaceRelease() {
+    hideForCaptureEnd();
     clearScrollingResultPreview();
 
     // A child top-level QWidget is not necessarily WA_NativeWindow, so destroy()
@@ -879,23 +902,55 @@ void ScreenshotOverlayWindow::releaseNativeSurface() {
     if (m_scrollingThumbnail != nullptr) {
         m_scrollingThumbnail->releaseNativeSurface();
     }
+}
 
-    // QWidget::destroy() keeps this QObject and its renderer/model alive while
-    // releasing the native window, child native windows, and backing store.
-    // Calling the Qt API also keeps QWidget's internal platform state coherent.
-    destroy(true, true);
+void ScreenshotOverlayWindow::releasePresentationBuffers() {
+    prepareForSurfaceRelease();
+    if (!m_windowPresentation.tryReleaseBuffers())
+        destroy(true, true);
+}
+
+void ScreenshotOverlayWindow::releaseNativeSurface() {
+    prepareForSurfaceRelease();
+    if (internalWinId() || testAttribute(Qt::WA_WState_Created))
+        destroy(true, true);
+}
+
+void ScreenshotOverlayWindow::prewarmNativeSurface() {
+    // A reveal can reserve the whole display group before this event runs.
+    // Enable reservations now and defer only creation of the native handle.
+    if (m_presentationState == PresentationState::Prewarming)
+        return;
+    prepareForSurfaceRestore();
+    if (!internalWinId()) {
+        m_presentationState = PresentationState::Prewarming;
+        QCoreApplication::postEvent(this, new QEvent(nativePrewarmEventType()),
+                                    Qt::LowEventPriority);
+    }
 }
 
 void ScreenshotOverlayWindow::restoreNativeSurface() {
-    retirePresentation();
+    prepareForSurfaceRestore();
+    if (!internalWinId())
+        static_cast<void>(winId());
+}
+
+void ScreenshotOverlayWindow::prepareForSurfaceRestore() {
+    // A queued reveal may own a presentation even while the widget is hidden.
+    if (!isHidden() || m_presentationState == PresentationState::Active)
+        hide();
+    cancelBackingStorePreparation();
+    if (m_presentationState != PresentationState::Retired && internalWinId() != 0 &&
+        updatesEnabled() && (!m_canvas || m_canvas->updatesEnabled()))
+        return;
+    m_presentationState = PresentationState::Ready;
     setUpdatesEnabled(true);
     if (m_canvas != nullptr) {
         m_canvas->setUpdatesEnabled(true);
     }
 
-    initializeScreenshotSurface();
-    static_cast<void>(winId());
-    hide();
+    if (!internalWinId())
+        initializeScreenshotSurface();
 }
 
 void ScreenshotOverlayWindow::initializeScreenshotSurface() {
@@ -925,6 +980,15 @@ void ScreenshotOverlayWindow::initializeScreenshotSurface() {
 }
 
 bool ScreenshotOverlayWindow::event(QEvent* event) {
+    if (event && event->type() == nativePrewarmEventType()) {
+        // Capture, retirement and eviction all supersede the queued request.
+        if (m_presentationState == PresentationState::Prewarming) {
+            m_presentationState = PresentationState::Ready;
+            if (isHidden() && !internalWinId())
+                static_cast<void>(winId());
+        }
+        return true;
+    }
     if (event != nullptr && forwardCanvasInputEvent(event)) {
         return true;
     }
@@ -948,7 +1012,8 @@ bool ScreenshotOverlayWindow::event(QEvent* event) {
         m_eventSink.leaveEffectEditors();
     }
     if (event != nullptr && event->type() == QEvent::Hide) {
-        retirePresentation();
+        if (m_presentationState == PresentationState::Active)
+            retirePresentation();
         clearScrollingResultPreview();
     }
     if (event != nullptr && (event->type() == QEvent::DevicePixelRatioChange ||
@@ -956,6 +1021,9 @@ bool ScreenshotOverlayWindow::event(QEvent* event) {
         updateScrollingResultPreviewReadout();
     }
     if (event != nullptr && event->type() == QEvent::Show) {
+        // A Show filter can already have hidden or replaced this surface.
+        if (isHidden())
+            return QWidget::event(event);
         updateScrollingInputTransparency();
     }
     if (event != nullptr && m_scrollingThumbnail != nullptr) {
@@ -980,7 +1048,9 @@ bool ScreenshotOverlayWindow::event(QEvent* event) {
 #ifdef Q_OS_MACOS
     if (event != nullptr && event->type() == QEvent::Show) {
         const bool handled = QWidget::event(event);
-        snow_shot::platform::configureScreenshotOverlayWindow(this);
+        // Registering a layer without a handle would create another window.
+        if (isVisible() && internalWinId())
+            snow_shot::platform::configureScreenshotOverlayWindow(this);
         return handled;
     }
 #endif
@@ -1077,16 +1147,19 @@ void ScreenshotOverlayWindow::paintEvent(QPaintEvent* event) {
     }
 #endif
     SNOW_SHOT_CAPTURE_PERF_MILESTONE("presentation.window.paint_begin");
-    const QRect targetRect = paintRegion.boundingRect();
-    const bool rendererCoversTarget =
-        m_canvas != nullptr && m_screenshotRenderer != nullptr && m_canvas->isVisible() &&
-        !targetRect.isEmpty() && m_canvas->geometry().contains(targetRect) &&
-        m_screenshotRenderer->coversWidgetRect(targetRect.translated(-m_canvas->pos()));
-    if (testAttribute(Qt::WA_TranslucentBackground) && !targetRect.isEmpty() &&
-        !rendererCoversTarget) {
+    // The macOS input margin extends beyond the canvas. Its presence must not force
+    // a full desktop clear when the child will replace every pixel underneath it.
+    QRegion clearRegion = paintRegion;
+    if (m_canvas && m_screenshotRenderer && m_canvas->isVisible()) {
+        const QRect canvasDamage = paintRegion.boundingRect().intersected(m_canvas->geometry());
+        if (m_screenshotRenderer->coversWidgetRect(canvasDamage.translated(-m_canvas->pos())))
+            clearRegion -= m_canvas->geometry();
+    }
+    if (testAttribute(Qt::WA_TranslucentBackground) && !clearRegion.isEmpty()) {
         QPainter painter(this);
         painter.setCompositionMode(QPainter::CompositionMode_Source);
-        painter.fillRect(targetRect, Qt::transparent);
+        for (const QRect& rect : clearRegion)
+            painter.fillRect(rect, Qt::transparent);
 #if defined(SNOW_SHOT_BENCH_INTERNALS)
         ++m_transparentClearCount;
 #endif
@@ -1348,6 +1421,11 @@ bool ScreenshotOverlayWindow::handleCompletionPointer(QMouseEvent* event, bool d
         m_eventSink.handleMouseCompletion(action, this, event->position());
     }
     return true;
+}
+
+void ScreenshotOverlayWindow::confirmPendingCanvasDrag() {
+    if (m_canvas && m_canvas->confirmPendingMouseDrag())
+        m_clickSequence.cancelPress();
 }
 
 bool ScreenshotOverlayWindow::handleCanvasMouseEvent(QMouseEvent* event) {

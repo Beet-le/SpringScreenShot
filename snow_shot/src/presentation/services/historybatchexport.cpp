@@ -13,6 +13,7 @@
 
 #include <QApplication>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QTimer>
 
 #include <limits>
@@ -48,10 +49,14 @@ ScreenshotExportTaskResult fileFailure(QString error, const ScreenshotExportCanc
 }
 
 ScreenshotExportTaskResult writeImage(const QImage& image, const QString& path,
+                                      const QString& fileName,
                                       const ScreenshotBatchFileOptions& options,
                                       const ScreenshotExportCancellation& cancel) {
+    auto pdf = options.pdf;
+    if (options.format == ScreenshotImageFileFormat::Pdf)
+        pdf.title = QFileInfo(fileName).completeBaseName();
     auto saved = ScreenshotImageFileService::write(
-        image, path, options.format, options.pdf, [&] { return cancel.isCancellationRequested(); },
+        image, path, options.format, pdf, [&] { return cancel.isCancellationRequested(); },
         options.encoding);
     return saved.succeeded() ? ScreenshotExportTaskResult{}
                              : fileFailure(std::move(saved.error), cancel);
@@ -79,7 +84,9 @@ BatchExport::Item historyItem(const storage::CaptureHistoryRecord& record,
         if (!raster || !screenshot_pinned_render::addBytes(bytes, *raster))
             return loadError();
         return BatchExport::File{
-            {QStringLiteral(".png")}, bytes, [record](const QString& path, const auto& cancel) {
+            {QStringLiteral(".png")},
+            bytes,
+            [record](const QString& path, const QString&, const auto& cancel) {
                 const auto& history = storage::ApplicationStorage::instance().captureHistory();
                 auto copied = history.copyResultPngPreservingRecord(
                     record, path, [&] { return cancel.isCancellationRequested(); });
@@ -87,15 +94,17 @@ BatchExport::Item historyItem(const storage::CaptureHistoryRecord& record,
                     return ScreenshotExportTaskResult{};
                 return copied.error.isEmpty() ? loadFailure({}, cancel)
                                               : fileFailure(std::move(copied.error), cancel);
-            }};
+            },
+            BatchExport::File::Staging::NewOnly};
     }
     return BatchExport::File{
         {u'.' + ScreenshotImageFileService::extension(options.format)},
         imageEncodingBytes(record.result->imageSize, options, record.result->encodedBytes),
-        [record, options](const QString& path, const auto& cancel) {
+        [record, options](const QString& path, const QString& fileName, const auto& cancel) {
             const auto& history = storage::ApplicationStorage::instance().captureHistory();
             const auto image = history.loadResultImagePreservingRecord(record);
-            return image ? writeImage(*image, path, options, cancel) : loadFailure({}, cancel);
+            return image ? writeImage(*image, path, fileName, options, cancel)
+                         : loadFailure({}, cancel);
         }};
 }
 
@@ -103,7 +112,8 @@ BatchExport::File savedPin(QString id, const ScreenshotPinnedRenderPreparation& 
                            const ScreenshotBatchFileOptions& options) {
     return {{u'.' + ScreenshotImageFileService::extension(options.format)},
             kCopyWorkingBytes,
-            [id = std::move(id), preparation, options](const QString& path, const auto& cancel) {
+            [id = std::move(id), preparation, options](const QString& path, const QString& fileName,
+                                                       const auto& cancel) {
                 const auto source = readImageImportPinnedRecord(
                     id, [&] { return cancel.isCancellationRequested(); },
                     [&](qint64 bytes) { return cancel.reserveWorkingBytes(bytes); }, preparation,
@@ -112,7 +122,7 @@ BatchExport::File savedPin(QString id, const ScreenshotPinnedRenderPreparation& 
                     return loadFailure(source.error, cancel);
                 if (!cancel.reserveWorkingBytes(imageEncodingBytes(source.image.size(), options)))
                     return loadFailure({}, cancel);
-                return writeImage(source.image, path, options, cancel);
+                return writeImage(source.image, path, fileName, options, cancel);
             }};
 }
 
@@ -216,7 +226,7 @@ class HistoryBatchExportSession final : public QObject {
                                               : AdNotification::Type::Success;
         result.title = QCoreApplication::translate("HistoryBatchExport", "Batch export finished");
         result.description =
-            QCoreApplication::translate("HistoryBatchExport", "Succeeded %1. Failed %2.")
+            QCoreApplication::translate("HistoryBatchExport", "Succeeded %1. Failed %2")
                 .arg(exported.succeeded)
                 .arg(exported.failed);
         if (exported.outcome == BatchExport::Outcome::Superseded)
@@ -252,7 +262,7 @@ void startHistoryImageDrag(ScreenshotPinnedDragExport& drag, HistoryExportEntrie
                 std::shared_ptr<ScreenshotExportArtifact> artifact;
                 if (source.error.isEmpty() && source.source.isValid())
                     artifact = std::make_shared<ScreenshotExportArtifact>(std::move(source.source));
-                ready(std::move(artifact), std::move(source.error));
+                ready(std::move(artifact), source.error.text());
             };
             if (const auto* records = std::get_if<QVector<storage::CaptureHistoryRecord>>(&entries))
                 return requestImageEditingRecord(receiver, records->at(index), std::move(loaded));

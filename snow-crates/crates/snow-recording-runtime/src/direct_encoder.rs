@@ -126,10 +126,17 @@ impl OwnedEncoder {
         #[cfg(feature = "bench-pipeline-timing")]
         self.encoder
             .record_worker_queue_time(frame.admitted.elapsed());
+        // Damage history belongs to the storage, not its position in the queue.
+        // Padding and coalescing can return the submitted raster immediately.
+        let submitted = frame.pixels.pixels.as_ptr();
         let pixels = self
             .encoder
             .push_raster_rgba_frame_at_pts(frame.pts, frame.pixels.pixels)?;
-        let history = std::mem::replace(&mut self.pending_history, frame.pixels.history);
+        let history = if pixels.as_ptr() == submitted {
+            frame.pixels.history
+        } else {
+            std::mem::replace(&mut self.pending_history, frame.pixels.history)
+        };
         Ok(VideoBuffer {
             history: (!pixels.is_empty()).then_some(history).flatten(),
             pixels,
@@ -526,6 +533,20 @@ impl RecordingEncoder {
         }
     }
 
+    pub(super) fn prefer_conversion_threads(&mut self, workers: u8) {
+        if workers == 0 {
+            return;
+        }
+        match self.driver.as_mut().expect("encoder driver") {
+            Driver::Inline(owned) => {
+                // An optional converter must never prevent recording startup.
+                let _ = owned.encoder.set_conversion_threads(workers);
+            }
+            #[cfg(any(test, feature = "bench-synthetic-input"))]
+            Driver::Threaded(_) => {}
+        }
+    }
+
     pub(super) fn opened_video_encoder(&self) -> (&str, bool) {
         match self.driver.as_ref().expect("encoder driver") {
             Driver::Inline(owned) => owned.encoder.opened_video_encoder(),
@@ -662,9 +683,7 @@ mod tests {
             height: 16,
             fps: 10,
             codec: VideoCodec::H264,
-            prefer_hardware_h264: false,
             execution_mode: ExportExecutionMode::SoftwareOnly,
-            software_h264_priority: SoftwareH264Priority::X264First,
             video: VideoEncodeConfig {
                 quality: 80,
                 speed: VideoEncodingSpeed::VeryFast,
@@ -790,7 +809,7 @@ mod tests {
                     for pts in [0, 1] {
                         owned
                             .encoder
-                            .push_owned_rgba_frame_at_pts(pts, vec![80; 16 * 16 * 4])
+                            .push_raster_rgba_frame_at_pts(pts, vec![80; 16 * 16 * 4].into())
                             .unwrap();
                     }
                     if recover {
@@ -800,7 +819,10 @@ mod tests {
                             .unwrap();
                         owned
                             .encoder
-                            .push_owned_rgba_frame_at_pts(u64::from(fps / 2), vec![90; 16 * 16 * 4])
+                            .push_raster_rgba_frame_at_pts(
+                                u64::from(fps / 2),
+                                vec![90; 16 * 16 * 4].into(),
+                            )
                             .unwrap();
                     }
                     let report = owned
@@ -864,7 +886,7 @@ mod tests {
         .unwrap();
         owned
             .encoder
-            .push_owned_rgba_frame_at_pts(0, vec![80; 16 * 16 * 4])
+            .push_raster_rgba_frame_at_pts(0, vec![80; 16 * 16 * 4].into())
             .unwrap();
         owned.mixer = Some(LiveAudioMixer::new(true, false));
         let error = owned
@@ -915,9 +937,7 @@ mod tests {
                 .controller()
                 .mark_pause(start + Duration::from_millis(10_037));
             let mut encoder = RecordingEncoder::new(
-                StreamingEncoder::builder(config(path.clone()))
-                    .recording_source()
-                    .software_only(),
+                StreamingEncoder::builder(config(path.clone())).software_only(),
                 None,
                 (false, false),
                 clock,
@@ -961,7 +981,7 @@ mod tests {
         for pts in 0..96 {
             owned
                 .encoder
-                .push_owned_rgba_frame_at_pts(pts, vec![80; 16 * 16 * 4])
+                .push_raster_rgba_frame_at_pts(pts, vec![80; 16 * 16 * 4].into())
                 .unwrap();
         }
         // Inject a failed audio sink: the mixer has data but the encoder has no
@@ -1001,7 +1021,6 @@ mod tests {
             let path = directory.path().join(format!("static-{asynchronous}.mp4"));
             let mut encoder = RecordingEncoder::new(
                 StreamingEncoder::builder(config(path.clone()))
-                    .recording_source()
                     .recoverable()
                     .software_only(),
                 None,
@@ -1040,7 +1059,9 @@ mod tests {
                 .streams()
                 .best(ffmpeg_next::media::Type::Video)
                 .unwrap();
-            let time_base = stream.time_base();
+            // MP4 packet durations follow decode order. With B-frames the presentation
+            // endpoint is the track duration, not the largest PTS plus decode duration.
+            let end = stream.duration().rescale(stream.time_base(), (1, 10));
             let mut decoder =
                 ffmpeg_next::codec::context::Context::from_parameters(stream.parameters())
                     .unwrap()
@@ -1049,10 +1070,7 @@ mod tests {
                     .unwrap();
             let mut decoded = ffmpeg_next::frame::Video::empty();
             let mut decoded_count = 0;
-            let mut end = 0;
             for (_, packet) in media.packets() {
-                end = end
-                    .max((packet.pts().unwrap() + packet.duration()).rescale(time_base, (1, 10)));
                 decoder.send_packet(&packet).unwrap();
                 while decoder.receive_frame(&mut decoded).is_ok() {
                     decoded_count += 1;
@@ -1257,6 +1275,36 @@ mod tests {
         drop(encoder);
         assert!(!path.exists());
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn padded_frames_return_their_own_damage_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut input = config(directory.path().join("padded.mp4"));
+        input.width = 15;
+        input.height = 13;
+        let mut encoder = RecordingEncoder::new(
+            StreamingEncoder::builder(input).pad_animation_canvas(),
+            None,
+            (false, false),
+            RecordingClock::new(Instant::now()),
+            false,
+            (0, false),
+        )
+        .unwrap();
+        for pts in 0..3 {
+            let input = VideoBuffer {
+                pixels: vec![pts as u8; 15 * 13 * 4].into(),
+                history: Some(History {
+                    generation: pts,
+                    overlays: Rows::new((15, 13)),
+                }),
+            };
+            let returned = encoder.push_owned_rgba_frame_at_pts(pts, input).unwrap();
+            assert_eq!(returned.pixels, vec![pts as u8; 15 * 13 * 4]);
+            assert_eq!(returned.history.unwrap().generation, pts);
+        }
+        encoder.finish_at_pts(3).unwrap();
     }
 
     #[test]

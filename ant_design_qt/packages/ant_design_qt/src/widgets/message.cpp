@@ -1,6 +1,7 @@
 #include "message.h"
 #include "detail/feedback_owner.h"
 #include "detail/native_window_chrome.h"
+#include "detail/overlay_accessibility.h"
 #ifdef Q_OS_MACOS
 #include "detail/window_surface_mac_p.h"
 #endif
@@ -348,6 +349,18 @@ class MessageNoticeWidget final : public QWidget {
   ~MessageNoticeWidget() override {
     cancelExpiry();
     detail::cancelTimingTask(this, QString::fromLatin1(kFinalizeTaskKey));
+  }
+
+  const AdMessage::Request& request() const { return request_; }
+
+  void setContent(const QString& content) {
+    request_.content = content;
+    if (!customContent_) contentLabel_->setText(content);
+    refreshLayoutMetrics();
+    // The desktop host reads our size hint synchronously, before Qt's next layout pass.
+    contentHost_->updateGeometry();
+    updateGeometry();
+    if (layoutCallback_) layoutCallback_();
   }
 
   void setRequest(AdMessage::Request request, const AdMessage::Config& config,
@@ -839,6 +852,7 @@ class AdMessagePrivate {
   struct Entry {
     QPointer<AdMessageHandle> handle;
     QPointer<MessageNoticeWidget> notice;
+    bool fadingInPlace = false;
   };
 
   explicit AdMessagePrivate(AdMessage* q) : q_ptr(q) {}
@@ -976,7 +990,7 @@ class AdMessagePrivate {
       if (!entry.handle || !entry.notice) {
         continue;
       }
-      entry.notice->refreshAppearance(config, styleFor(requests.value(entry.handle)),
+      entry.notice->refreshAppearance(config, styleFor(entry.notice->request()),
                                       maximumFrameWidth());
     }
     relayout();
@@ -1012,7 +1026,6 @@ class AdMessagePrivate {
       if (existing->open_) {
         Entry* entry = entryForHandle(existing);
         if (entry && entry->notice) {
-          requests[existing] = request;
           updateHandleFromRequest(existing, request);
           entry->notice->setRequest(request, config, styleFor(request), maximumFrameWidth(), true);
           existing->contentWidget_ = entry->notice->hostedContentWidget();
@@ -1024,7 +1037,6 @@ class AdMessagePrivate {
     }
 
     auto* handle = new AdMessageHandle(q, request.key);
-    requests.insert(handle, request);
     updateHandleFromRequest(handle, request);
 
     auto* notice = new MessageNoticeWidget(
@@ -1086,19 +1098,28 @@ class AdMessagePrivate {
     }
 
     handle->open_ = false;
+    if (desktopScreen) {
+      // Closing notices only need to move siblings already below them. Those at the end
+      // can fade where they are without pushing down a new arrival during its entrance.
+      for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+        if (it->handle && it->handle->isOpen()) break;
+        it->fadingInPlace = true;
+      }
+    }
+    const auto notice = entry->notice;
     if (byKey.value(handle->key_) == handle) {
       byKey.remove(handle->key_);
     }
     emit handle->openChanged(false);
     emit q->countChanged(activeCount());
 
-    const int duration = immediate ? 0 : entry->notice->animateOut();
+    const int duration = immediate || !notice ? 0 : notice->animateOut();
     if (duration <= 0) {
       finalize(handle, reason);
       return;
     }
 
-    detail::scheduleTimingTask(entry->notice, QString::fromLatin1(kFinalizeTaskKey), duration,
+    detail::scheduleTimingTask(notice, QString::fromLatin1(kFinalizeTaskKey), duration,
                                [this, guard = QPointer<AdMessageHandle>(handle), reason]() {
                                  if (guard) {
                                    finalize(guard, reason);
@@ -1139,7 +1160,6 @@ class AdMessagePrivate {
       notice->hide();
     }
     entries.removeAt(index);
-    requests.remove(handle);
     handle->noticeWidget_.clear();
     handle->contentWidget_.clear();
 
@@ -1179,29 +1199,28 @@ class AdMessagePrivate {
     if (!host) {
       return;
     }
+    if (desktopScreen && (entries.isEmpty() || !acceptingRequests)) {
+      host->hide();
+      return;
+    }
     if (!desktopScreen && ownerWindow) host->setGeometry(ownerWindow->rect());
+    const QRect area = desktopScreen ? desktopScreen->availableGeometry() : host->rect();
+    const QRect bounds(QPoint(), area.size());
     const int frameWidthLimit = maximumFrameWidth();
     const int topOffset = config.topOffset + (desktopScreen ? kDesktopTopInset : 0);
-    if (desktopScreen) {
-      const auto area = desktopScreen->availableGeometry();
-      int width = 1;
-      int height = std::max(0, topOffset);
-      for (const Entry& entry : entries) {
-        if (!entry.notice) continue;
-        entry.notice->setMaximumFrameWidth(frameWidthLimit);
-        const QSize size = entry.notice->sizeHint();
-        width = std::max(width, std::min(frameWidthLimit, size.width()));
-        height += size.height() + 2 * entry.notice->noticePadding();
-      }
-      host->setGeometry(area.x() + (area.width() - width) / 2, area.y(), width,
-                        std::clamp(height, 1, std::max(1, area.height())));
-    }
-    qreal visualY = topOffset;
+    // Size the native surface for the settled stack. Only child widgets move during animation.
+    int settledY = topOffset - detail::antPopupShadowSecondaryMargins().top();
+    qreal animatedY = settledY;
+    int desktopHeight = 0;
     QList<QWidget*> maskedNotices;
     int highestZIndex = 0;
 
     for (Entry& entry : entries) {
       if (!entry.notice) {
+        continue;
+      }
+      if (entry.fadingInPlace) {
+        desktopHeight = std::max(desktopHeight, entry.notice->geometry().bottom() + 1);
         continue;
       }
       highestZIndex = std::max(highestZIndex, entry.notice->zIndexPopup());
@@ -1215,36 +1234,37 @@ class AdMessagePrivate {
       const QSize visualSize = detail::removeAntPopupShadowMargins(frameSize);
       const qreal progress = entry.notice->progress();
       const int padding = entry.notice->noticePadding();
-      const qreal wrapperHeight = visualSize.height() + padding * 2.0;
-      qreal currentVisualY = visualY + padding;
+      const int wrapperHeight = visualSize.height() + padding * 2;
+      qreal frameY = animatedY + padding;
       if (!entry.notice->isClosing()) {
-        currentVisualY -= (1.0 - progress) * visualSize.height();
+        frameY -= (1.0 - progress) * visualSize.height();
       }
 
-      const int frameX = qRound((host->width() - frameSize.width()) / 2.0);
-      // Test the settled layout, so the entrance animation does not toggle visibility.
-      const QRect settledFrame(
-          frameX, qRound(visualY + padding - detail::antPopupShadowSecondaryMargins().top()),
-          frameSize.width(), frameSize.height());
-      const bool clipped = requests.value(entry.handle).hideWhenClipped &&
-                           (entry.notice->sizeHint().width() > frameSize.width() ||
-                            !host->rect().contains(settledFrame));
-      const int frameY = qRound(currentVisualY - detail::antPopupShadowSecondaryMargins().top());
-      entry.notice->setGeometry(frameX, frameY, frameSize.width(), frameSize.height());
+      const int frameX = qRound((bounds.width() - frameSize.width()) / 2.0);
+      // Window-scoped notices follow the owner's current stack as gaps open and close.
+      const int slotY = desktopScreen ? settledY + padding : qRound(animatedY + padding);
+      const QRect settledFrame(frameX, slotY, frameSize.width(), frameSize.height());
+      const bool clipped =
+          entry.notice->request().hideWhenClipped &&
+          (entry.notice->sizeHint().width() > frameSize.width() || !bounds.contains(settledFrame));
+      entry.notice->setGeometry(frameX, qRound(frameY), frameSize.width(), frameSize.height());
       entry.notice->setVisible(!clipped && (progress > 0.001 || !entry.notice->isClosing()));
       if (entry.notice->isVisible() && progress > 0.001) {
         maskedNotices.append(entry.notice);
       }
       if (!clipped) {
-        visualY += wrapperHeight * progress;
+        desktopHeight = std::max(desktopHeight, settledFrame.bottom() + 1);
+        settledY += wrapperHeight;
+        animatedY += wrapperHeight * progress;
       }
     }
 
     if (desktopScreen) {
-      if (entries.isEmpty() || !acceptingRequests)
-        host->hide();
-      else if (!host->isVisible())
-        detail::showWindowWithoutActivating(host);
+      // A native move can present the old backing store at the new origin before Qt repaints
+      // the children. Keep the desktop origin fixed and center notices inside a shallow strip.
+      host->setGeometry(area.x(), area.y(), area.width(),
+                        std::clamp(desktopHeight, 1, std::max(1, area.height())));
+      if (!host->isVisible()) detail::showWindowWithoutActivating(host);
       return;
     }
     host->setNoticeMask(maskedNotices);
@@ -1332,7 +1352,6 @@ class AdMessagePrivate {
   QPointer<QScreen> desktopScreen;
   QVector<Entry> entries;
   QHash<QString, QPointer<AdMessageHandle>> byKey;
-  QHash<AdMessageHandle*, AdMessage::Request> requests;
   QMetaObject::Connection ownerDestroyedConnection;
   QMetaObject::Connection themeChangedConnection;
   quint64 nextKey = 0;
@@ -1349,6 +1368,20 @@ QString AdMessageHandle::key() const { return key_; }
 AdMessage::Type AdMessageHandle::type() const { return static_cast<AdMessage::Type>(typeValue_); }
 
 QString AdMessageHandle::content() const { return content_; }
+
+void AdMessageHandle::setContent(const QString& content) {
+  if (!open_ || !owner_ || content_ == content) return;
+  const auto* entry = owner_->d_func()->entryForHandle(this);
+  if (!entry || !entry->notice) return;
+
+  // Relayout and accessibility notifications can synchronously retire or update the notice.
+  const QPointer<AdMessageHandle> guard(this);
+  content_ = content;
+  entry->notice->setContent(content);
+  if (!guard || !open_ || content_ != content) return;
+  detail::notifyAccessibilityEvent(noticeWidget_, QAccessible::NameChanged);
+  if (guard && open_ && content_ == content) emit contentChanged(content);
+}
 
 bool AdMessageHandle::isOpen() const { return open_; }
 

@@ -9,13 +9,13 @@
 #include <algorithm>
 #include <cmath>
 #include <type_traits>
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
-#include "snow_draw_engine_qt/snow_canvas_export_types.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_export_types.h"
 
 namespace snow_shot::app::mcp {
 // Capture image geometry once per annotation. Rendering scale and monitor DPI are independent.
-inline QSizeF mcpDistancePixelScale(const QList<CanvasExportSource>& sources,
-                                    const QRectF& selection) {
+template <typename Source = CanvasExportSource>
+inline QSizeF mcpDistancePixelScale(const QList<Source>& sources, const QRectF& selection) {
     QSizeF result(1.0, 1.0);
     bool found = false;
     for (const auto& source : sources) {
@@ -572,8 +572,10 @@ inline bool mcpStylePatch(Commands& commands, Canvas& canvas, const QJsonObject&
         style.opacity = number("opacity", style.opacity);
         style.strokeWidth = number("stroke_width", style.strokeWidth);
         quint32 flags = 0;
-        if (patch.contains(QStringLiteral("filter")))
+        if (patch.contains(QStringLiteral("filter"))) {
+            style.solidFill = false;
             flags |= SnowCanvasFilterStylePropertyType;
+        }
         if (patch.contains(QStringLiteral("strength")))
             flags |= SnowCanvasFilterStylePropertyStrength;
         if (patch.contains(QStringLiteral("opacity")))

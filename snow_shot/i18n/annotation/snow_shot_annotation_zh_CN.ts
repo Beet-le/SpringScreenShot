@@ -31,6 +31,10 @@
             <translation>%1（不可用）</translation>
         </message>
         <message>
+            <source>%1 px</source>
+            <translation>%1 px</translation>
+        </message>
+        <message>
             <source>1 decimal place</source>
             <translation>1 位小数</translation>
         </message>
@@ -135,8 +139,8 @@
             <translation>角度单位</translation>
         </message>
         <message>
-            <source>Animate the recording area as it follows the cursor.</source>
-            <translation>录制区域跟随鼠标指针时平滑移动。</translation>
+            <source>Animate the recording area as it follows the cursor</source>
+            <translation>录制区域跟随鼠标指针时平滑移动</translation>
         </message>
         <message>
             <source>Animated recording formats do not contain audio</source>
@@ -367,6 +371,10 @@
             <translation>转换为 Markdown</translation>
         </message>
         <message>
+            <source>Copy immediately after recognition</source>
+            <translation>识别后立即复制</translation>
+        </message>
+        <message>
             <source>Copy recording</source>
             <translation>复制录制内容</translation>
         </message>
@@ -393,6 +401,10 @@
         <message>
             <source>Could not save the annotation template</source>
             <translation>无法保存标注模板</translation>
+        </message>
+        <message>
+            <source>Crop style</source>
+            <translation>裁剪样式</translation>
         </message>
         <message>
             <source>Cross</source>
@@ -447,8 +459,8 @@
             <translation>专用模型</translation>
         </message>
         <message>
-            <source>Default</source>
-            <translation>默认</translation>
+            <source>Default font</source>
+            <translation>默认字体</translation>
         </message>
         <message>
             <source>Degrees</source>
@@ -541,6 +553,10 @@
         <message>
             <source>Effect settings</source>
             <translation>效果设置</translation>
+        </message>
+        <message>
+            <source>Effect size</source>
+            <translation>效果大小</translation>
         </message>
         <message>
             <source>Elbow arrow</source>
@@ -669,6 +685,14 @@
         <message>
             <source>Freehand region</source>
             <translation>自由绘制区域</translation>
+        </message>
+        <message>
+            <source>Gap color</source>
+            <translation>间隙颜色</translation>
+        </message>
+        <message>
+            <source>Gap color %1</source>
+            <translation>间隙颜色 %1</translation>
         </message>
         <message>
             <source>Gaussian blur</source>
@@ -875,6 +899,10 @@
             <translation>合并单元格</translation>
         </message>
         <message>
+            <source>Merge consecutive text</source>
+            <translation>合并连续输入的文本</translation>
+        </message>
+        <message>
             <source>Message box</source>
             <translation>消息框</translation>
         </message>
@@ -905,6 +933,10 @@
         <message>
             <source>Mouse click color transparent</source>
             <translation>鼠标点击颜色 透明</translation>
+        </message>
+        <message>
+            <source>Mouse effects frame rate</source>
+            <translation>鼠标效果帧率</translation>
         </message>
         <message>
             <source>Mouse highlight</source>
@@ -957,6 +989,10 @@
         <message>
             <source>Multilingual (Fast)</source>
             <translation>多语言（快速）</translation>
+        </message>
+        <message>
+            <source>No effect</source>
+            <translation>无效果</translation>
         </message>
         <message>
             <source>No fill</source>
@@ -1183,6 +1219,10 @@
             <translation>继续录制</translation>
         </message>
         <message>
+            <source>Reverse scroll direction</source>
+            <translation>反转滚动方向</translation>
+        </message>
+        <message>
             <source>Roman numerals</source>
             <translation>罗马数字</translation>
         </message>
@@ -1197,6 +1237,10 @@
         <message>
             <source>Save to file</source>
             <translation>保存到文件</translation>
+        </message>
+        <message>
+            <source>Sawtooth</source>
+            <translation>锯齿</translation>
         </message>
         <message>
             <source>Screen recording settings</source>
@@ -1275,6 +1319,10 @@
             <translation>序号类型</translation>
         </message>
         <message>
+            <source>Set how often mouse positions are sampled for effects such as trails. Sampling runs at least as fast as video</source>
+            <translation>设置鼠标轨迹等效果的位置采样频率。采样频率不会低于视频帧率</translation>
+        </message>
+        <message>
             <source>Settings</source>
             <translation>设置</translation>
         </message>
@@ -1337,6 +1385,14 @@
         <message>
             <source>Solid fill</source>
             <translation>纯色填充</translation>
+        </message>
+        <message>
+            <source>Solid fill color</source>
+            <translation>填充颜色</translation>
+        </message>
+        <message>
+            <source>Solid fill color %1</source>
+            <translation>填充颜色 %1</translation>
         </message>
         <message>
             <source>Solid sequence number background</source>
@@ -1435,8 +1491,8 @@
             <translation>起始箭头 空心三角形</translation>
         </message>
         <message>
-            <source>Start moving the recording area when the cursor enters the outer twelfth of its width or height.</source>
-            <translation>鼠标指针进入距边缘十二分之一宽度或高度的范围时，开始移动录制区域。</translation>
+            <source>Start moving the recording area when the cursor enters the outer twelfth of its width or height</source>
+            <translation>鼠标指针进入距边缘十二分之一宽度或高度的范围时，开始移动录制区域</translation>
         </message>
         <message>
             <source>Start recording</source>
@@ -1623,6 +1679,10 @@
             <translation>思考气泡</translation>
         </message>
         <message>
+            <source>Torn Paper</source>
+            <translation>撕纸</translation>
+        </message>
+        <message>
             <source>Translation service</source>
             <translation>翻译服务</translation>
         </message>
@@ -1703,6 +1763,14 @@
             <translation>水印文本</translation>
         </message>
         <message>
+            <source>Wave</source>
+            <translation>波浪</translation>
+        </message>
+        <message>
+            <source>Webcam frame rate</source>
+            <translation>摄像头帧率</translation>
+        </message>
+        <message>
             <source>Webcam size</source>
             <translation>摄像头大小</translation>
         </message>
@@ -1711,8 +1779,8 @@
             <translation>启用后，滚动截图可能会捕获截图工具栏和滚动截图的缩略图预览</translation>
         </message>
         <message>
-            <source>When recording a full monitor, capture the entire monitor under the cursor.</source>
-            <translation>录制整个显示器时，捕获光标所在显示器的完整画面。</translation>
+            <source>When recording a full monitor, capture the entire monitor under the cursor</source>
+            <translation>录制整个显示器时，捕获光标所在显示器的完整画面</translation>
         </message>
         <message>
             <source>Yellow</source>
@@ -1721,6 +1789,10 @@
         <message>
             <source>cm</source>
             <translation>cm</translation>
+        </message>
+        <message>
+            <source>fps</source>
+            <translation>帧/秒</translation>
         </message>
         <message>
             <source>ft</source>

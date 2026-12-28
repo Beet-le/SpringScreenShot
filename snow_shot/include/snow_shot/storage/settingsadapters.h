@@ -99,6 +99,7 @@ enum class ScreenshotToolbarLayoutKind {
     ActionTools,
     FloatingTools,
     RecordingActionTools,
+    ImageEditingActionTools,
 };
 
 [[nodiscard]] QColor colorFromRgbaString(const QString& value);
@@ -215,6 +216,8 @@ class ShortcutSettings final {
     bool setScreenshotFullScreen(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList screenshotFocusedWindow() const;
     bool setScreenshotFocusedWindow(const shortcuts::ShortcutBindingList& bindings) const;
+    [[nodiscard]] shortcuts::ShortcutBindingList screenshotRepeatLastCapture() const;
+    bool setScreenshotRepeatLastCapture(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList screenRecord() const;
     bool setScreenRecord(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList screenRecordCopy() const;
@@ -290,6 +293,7 @@ class ScreenshotSettings final {
   public:
     [[nodiscard]] QStringList shutterSoundTargets() const;
     bool setShutterSoundTargets(const QStringList& targets) const;
+    [[nodiscard]] bool shutterSoundEnabled(ScreenshotType type) const;
     [[nodiscard]] bool playShutterSoundOnExport() const;
     bool setPlayShutterSoundOnExport(bool enabled) const;
 #if SNOW_SHOT_ENABLE_QR_RECOGNITION
@@ -298,8 +302,9 @@ class ScreenshotSettings final {
 #endif
     [[nodiscard]] bool confirmBeforeExitingViaShortcut() const;
     bool setConfirmBeforeExitingViaShortcut(bool enabled) const;
-    [[nodiscard]] bool showCursor() const;
-    bool setShowCursor(bool enabled) const;
+    [[nodiscard]] QStringList cursorScenarios() const;
+    bool setCursorScenarios(const QStringList& scenarios) const;
+    [[nodiscard]] bool showCursor(ScreenshotType type) const;
     [[nodiscard]] int scrollingAutoScrollIntervalMs() const;
     bool setScrollingAutoScrollIntervalMs(int milliseconds) const;
     [[nodiscard]] bool captureUiInScrollingScreenshot() const;
@@ -316,6 +321,8 @@ class ScreenshotSettings final {
     bool setDelaySeconds(int seconds) const;
     [[nodiscard]] QString autoExecuteAfterTextRecognition() const;
     bool setAutoExecuteAfterTextRecognition(const QString& action) const;
+    [[nodiscard]] bool copyAfterRecognitionPromptShown() const;
+    bool markCopyAfterRecognitionPromptShown() const;
     [[nodiscard]] QString doubleClickAction() const;
     bool setDoubleClickAction(const QString& action) const;
     [[nodiscard]] QString middleMouseButtonAction() const;
@@ -542,6 +549,8 @@ class ScreenshotUiSettings final {
   public:
     [[nodiscard]] QString toolbarSize() const;
     bool setToolbarSize(const QString& size) const;
+    [[nodiscard]] QString toolbarTooltipDelay() const;
+    bool setToolbarTooltipDelay(const QString& delay) const;
     [[nodiscard]] SelectionTransitionAnimation selectionTransitionAnimation() const;
     bool setSelectionTransitionAnimation(SelectionTransitionAnimation animation) const;
     [[nodiscard]] QString selectionDisplayUnit() const;
@@ -642,6 +651,8 @@ class RecordingSettings final {
     bool setWebcamEnabled(bool enabled) const;
     [[nodiscard]] int webcamSize() const;
     bool setWebcamSize(int size) const;
+    [[nodiscard]] int webcamFrameRate() const;
+    bool setWebcamFrameRate(int fps) const;
     [[nodiscard]] int webcamOffsetLeft() const;
     [[nodiscard]] int webcamOffsetBottom() const;
     bool setWebcamLayout(int size, const QPoint& offset) const;
@@ -659,6 +670,8 @@ class RecordingSettings final {
     bool setRecordControlKeys(bool enabled) const;
     [[nodiscard]] bool preserveKeyboardShortcuts() const;
     bool setPreserveKeyboardShortcuts(bool enabled) const;
+    [[nodiscard]] bool mergeConsecutiveText() const;
+    bool setMergeConsecutiveText(bool enabled) const;
     [[nodiscard]] bool mouseHighlightEnabled() const;
     bool setMouseHighlightEnabled(bool enabled) const;
     [[nodiscard]] bool recordMouseClicks() const;
@@ -820,6 +833,10 @@ class PinToScreenSettings final {
     bool setDuplicateContentAction(const QString& value) const;
     [[nodiscard]] QString textSelectionOnRecognitionResults() const;
     [[nodiscard]] bool setTextSelectionOnRecognitionResults(const QString& mode) const;
+    [[nodiscard]] bool rectangularTextSelectionWhenDisplayed() const;
+    bool setRectangularTextSelectionWhenDisplayed(bool enabled) const;
+    [[nodiscard]] bool rectangularTextSelectionPromptShown() const;
+    bool markRectangularTextSelectionPromptShown() const;
     [[nodiscard]] bool quickAnnotationForSelectedText() const;
     bool setQuickAnnotationForSelectedText(bool enabled) const;
     [[nodiscard]] bool automaticTextRecognition() const;

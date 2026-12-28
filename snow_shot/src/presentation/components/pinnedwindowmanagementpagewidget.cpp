@@ -1,5 +1,5 @@
 #include "snow_shot/runtime/runtimeactivitytracker.h"
-#include "snow_draw_engine_qt/snow_canvas_image.h"
+#include "snow_draw_qt/snow_canvas_image.h"
 #include "snow_shot/platform/applicationqos.h"
 #include "snow_shot/presentation/components/pinnedwindowmanagementpagewidget.h"
 
@@ -132,27 +132,6 @@ adqt::widgets::AdImageItem pinnedCoverItem(const QString& id, const QString& alt
     return {pinnedImageSource(id), altText};
 }
 
-QImage loadPinnedImage(storage::PinnedWindowRepository* repository, const QString& id,
-                       const PinnedColorSwatchStyle& swatchStyle) {
-    const auto record = repository->loadRecord(id);
-    if (!record) {
-        return {};
-    }
-    if (record->sourceKind == storage::PinnedWindowSourceKind::ClipboardText) {
-        ScreenshotClipboardOriginalContent content;
-        content.html = record->originalHtml;
-        content.text = record->originalText;
-        content.textStyle = record->textStyle;
-        content.textFormat = record->textFormat;
-        const auto rendered = ScreenshotClipboardContentReader::renderOriginalText(
-            content, record->firstCreationTextDpi, {}, {}, swatchStyle);
-        if (rendered) {
-            return rendered->image;
-        }
-    }
-    return record->image;
-}
-
 struct PinnedPreviewCacheEntry {
     QImage image;
     QSize naturalSize;
@@ -163,7 +142,9 @@ PinnedPreviewCacheEntry loadPinnedPreview(storage::PinnedWindowRepository* repos
                                           const PinnedColorSwatchStyle& swatchStyle,
                                           QSize targetSize,
                                           const std::function<bool()>& cancelled = {}) {
-    const auto source = repository->loadThumbnailSource(id, targetSize, cancelled);
+    const auto source = targetSize.isEmpty()
+                            ? repository->loadPreviewSource(id, {}, cancelled)
+                            : repository->loadThumbnailSource(id, targetSize, cancelled);
     if (!source) {
         return {};
     }
@@ -173,11 +154,19 @@ PinnedPreviewCacheEntry loadPinnedPreview(storage::PinnedWindowRepository* repos
         content.text = source->originalText;
         content.textStyle = source->textStyle;
         content.textFormat = source->textFormat;
+        ScreenshotClipboardContentReader::TextRenderOptions options;
+        options.cancelled = cancelled;
+        options.colorSwatchStyle = swatchStyle;
+        if (!targetSize.isEmpty())
+            options.thumbnailSize = targetSize;
         QSize naturalSize;
-        const auto rendered = ScreenshotClipboardContentReader::renderOriginalTextThumbnail(
-            content, source->firstCreationTextDpi, targetSize, &naturalSize, cancelled,
-            swatchStyle);
-        return {rendered ? rendered->image : QImage{}, naturalSize};
+        const auto rendered = ScreenshotClipboardContentReader::renderOriginalText(
+            content, source->firstCreationTextDpi, options, &naturalSize);
+        if (rendered)
+            return {rendered->image, naturalSize};
+        if (targetSize.isEmpty() && !(cancelled && cancelled()))
+            return {source->image, source->image.size()};
+        return {};
     }
     return {source->image, source->naturalSize};
 }
@@ -205,6 +194,37 @@ class ApplicationPinnedDataSource final : public PinnedWindowManagementDataSourc
     };
 
   public:
+    void prepareFileAccess(const QString& id, std::function<void()> finished) override {
+        auto& app = storage::ApplicationStorage::instance();
+        if (!app.isInitialized() || !app.pinnedWindows().needsFileMigration(id)) {
+            finished();
+            return;
+        }
+        auto* repository = &app.pinnedWindows();
+        const auto alive = m_alive;
+        const auto generation = m_storageGeneration;
+        app.pinnedFullImagePool().start(runtime::trackRuntimeWork(
+            [this, alive, generation, repository, id, finished = std::move(finished)] {
+                platform::applyApplicationQoSToCurrentThread();
+                if (!alive->load())
+                    return;
+                // Another request may already have migrated the pin. A busy writer
+                // can also defer admission until its current queue has drained.
+                for (int attempt = 0; attempt < 2 && repository->needsFileMigration(id);
+                     ++attempt) {
+                    if (!repository->loadRecord(id) || !repository->flush().success)
+                        break;
+                }
+                QMetaObject::invokeMethod(
+                    &storage::ApplicationStorage::instance(),
+                    runtime::trackRuntimeWork([this, alive, generation, finished] {
+                        if (alive->load() && generation == m_storageGeneration)
+                            finished();
+                    }),
+                    Qt::QueuedConnection);
+            }));
+    }
+
     std::optional<QString> imagePath(const QString& id) const override {
         auto& applicationStorage = storage::ApplicationStorage::instance();
         return applicationStorage.isInitialized() ? applicationStorage.pinnedWindows().imagePath(id)
@@ -407,7 +427,7 @@ class ApplicationPinnedDataSource final : public PinnedWindowManagementDataSourc
             m_previewPriority);
     }
 
-    void requestFullImage(const QString& id, quint64 requestId) override {
+    void requestFullImage(const QString& id, quint64 requestId, std::stop_token stop) override {
         auto& applicationStorage = storage::ApplicationStorage::instance();
         if (!applicationStorage.isInitialized()) {
             emit fullImageReady(id, requestId, {});
@@ -416,25 +436,25 @@ class ApplicationPinnedDataSource final : public PinnedWindowManagementDataSourc
         auto* repository = &applicationStorage.pinnedWindows();
         const auto alive = m_alive;
         auto* receiver = this;
+        const auto cancelled = [alive, stop] { return stop.stop_requested() || !alive->load(); };
         applicationStorage.pinnedFullImagePool().start(
-            snow_shot::runtime::trackRuntimeWork([alive, receiver, repository, id, requestId,
-                                                  swatchStyle = capturePinnedColorSwatchStyle()]() {
+            snow_shot::runtime::trackRuntimeWork([cancelled, receiver, repository, id, requestId,
+                                                  swatchStyle = capturePinnedColorSwatchStyle()] {
+                if (cancelled())
+                    return;
                 snow_shot::platform::applyApplicationQoSToCurrentThread();
-                if (!alive->load()) {
+                const auto image =
+                    loadPinnedPreview(repository, id, swatchStyle, {}, cancelled).image;
+                if (cancelled())
                     return;
-                }
-                const QImage image = loadPinnedImage(repository, id, swatchStyle);
-                if (!alive->load()) {
-                    return;
-                }
-                QMetaObject::invokeMethod(
-                    &storage::ApplicationStorage::instance(),
-                    snow_shot::runtime::trackRuntimeWork([alive, receiver, id, requestId, image]() {
-                        if (alive->load()) {
-                            emit receiver->fullImageReady(id, requestId, image);
-                        }
-                    }),
-                    Qt::QueuedConnection);
+                QMetaObject::invokeMethod(&storage::ApplicationStorage::instance(),
+                                          snow_shot::runtime::trackRuntimeWork(
+                                              [cancelled, receiver, id, requestId, image] {
+                                                  if (!cancelled())
+                                                      emit receiver->fullImageReady(id, requestId,
+                                                                                    image);
+                                              }),
+                                          Qt::QueuedConnection);
             }));
     }
 
@@ -508,7 +528,9 @@ class PinnedImageReply final : public adqt::widgets::AdImageReply {
                         if (m_targetSize.isValid() && !m_targetSize.isEmpty()) {
                             m_source->requestPreview(m_id, m_requestId, m_targetSize);
                         } else {
-                            m_source->requestFullImage(m_id, m_requestId);
+                            m_fullImageStop = std::stop_source{};
+                            m_source->requestFullImage(m_id, m_requestId,
+                                                       m_fullImageStop.get_token());
                         }
                     } else {
                         fail(QStringLiteral("Pinned image source is unavailable"));
@@ -531,7 +553,11 @@ class PinnedImageReply final : public adqt::widgets::AdImageReply {
 
   private:
     void cancelRequest() {
-        if (!isFinished() && m_source && !m_targetSize.isEmpty())
+        if (isFinished())
+            return;
+        if (m_targetSize.isEmpty())
+            m_fullImageStop.request_stop();
+        else if (m_source)
             m_source->cancelPreview(m_requestId);
     }
 
@@ -552,6 +578,7 @@ class PinnedImageReply final : public adqt::widgets::AdImageReply {
     QString m_id;
     quint64 m_requestId;
     QSize m_targetSize;
+    std::stop_source m_fullImageStop{std::nostopstate};
 };
 
 std::atomic<quint64> PinnedImageReply::s_nextRequestId{0};
@@ -969,14 +996,20 @@ void PinnedWindowManagementPageWidget::runEntryAction(EntryActionId action, cons
     case EntryActionId::ImageCompression:
         emit imageCompressionRequested(id);
         break;
-    case EntryActionId::CopyImagePath: {
-        const auto path = m_source ? m_source->imagePath(id) : std::nullopt;
-        history_page::copyImagePath(path.value_or(QString()), this);
-        break;
-    }
+    case EntryActionId::CopyImagePath:
     case EntryActionId::Reveal:
-        if (!m_source || !m_source->revealRecord(id))
-            history_page::showRevealFailure(this);
+        if (m_source) {
+            m_source->prepareFileAccess(id, [page = QPointer(this), action, id] {
+                if (!page || !page->m_source)
+                    return;
+                if (action == EntryActionId::CopyImagePath) {
+                    const auto path = page->m_source->imagePath(id);
+                    history_page::copyImagePath(path.value_or(QString()), page);
+                } else if (!page->m_source->revealRecord(id)) {
+                    history_page::showRevealFailure(page);
+                }
+            });
+        }
         break;
     default:
         break;

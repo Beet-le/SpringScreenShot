@@ -54,14 +54,14 @@ function(snow_shot_add_ocr_runtime_tests)
     )
     target_include_directories(snow-shot-ocr-recognition-service-tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
-        "${SNOW_DRAW_ENGINE_SOURCE_DIR}/include"
+        "${SNOW_DRAW_QT_SOURCE_DIR}/include"
     )
     target_compile_definitions(snow-shot-ocr-recognition-service-tests PRIVATE
         SNOW_TEST_OCR_EXECUTABLE="$<TARGET_FILE:snow_ocr_process>")
     target_link_libraries(snow-shot-ocr-recognition-service-tests PRIVATE
         snow_shot_diagnostics
         snow_shot_storage
-        snow_draw_engine_qt_canvas
+        snow_draw_qt
         Qt6::Core
         Qt6::Gui
         Qt6::Network
@@ -96,6 +96,8 @@ function(snow_shot_add_ocr_runtime_tests)
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
     add_test(NAME snow-shot-ocr-process-lifecycle-tests
         COMMAND snow-shot-ocr-recognition-service-tests --process-lifecycle)
+    add_test(NAME snow-shot-ocr-gpu-recovery-tests
+        COMMAND snow-shot-ocr-recognition-service-tests --gpu-recovery)
     add_executable(snow-shot-ocr-assets-tests
         tests/screenshot_ocr_assets_tests.cpp
         include/snow_shot/presentation/screenshotocrassets.h
@@ -133,7 +135,8 @@ function(snow_shot_add_ocr_runtime_tests)
     if(APPLE)
         set_tests_properties(snow-shot-ocr-managed-runtime-tests PROPERTIES LABELS "unit")
     endif()
-    set_tests_properties(snow-shot-ocr-process-lifecycle-tests PROPERTIES TIMEOUT 30
+    set_tests_properties(snow-shot-ocr-process-lifecycle-tests snow-shot-ocr-gpu-recovery-tests
+        PROPERTIES TIMEOUT 30 LABELS "unit"
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
     add_dependencies(snow-shot-ocr-recognition-service-tests snow_ocr_process)
     if(NOT SNOW_SHOT_BUILD_TESTS)

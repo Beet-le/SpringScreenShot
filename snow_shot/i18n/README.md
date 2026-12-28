@@ -24,6 +24,7 @@ menus, settings, tooltips, accessibility text, and status messages:
 | --- | --- |
 | 图像 | Image |
 | 截图 | Screenshot |
+| 上一次截图选区 | Last screenshot selection |
 | 滚动截图 | Scrolling screenshot |
 | 固定到屏幕 | Pin to screen |
 | 固定到屏幕管理 | Pin to screen management |
@@ -33,6 +34,8 @@ menus, settings, tooltips, accessibility text, and status messages:
 | 文本识别 | Text recognition |
 | 默认在原图上显示翻译结果 | Show translation on the original image by default |
 | 屏幕录制 | Screen recording |
+| 上一次录制区域 | Previous recording area |
+| 下一次录制区域 | Next recording area |
 | 系统音频 | System audio |
 | 全局快捷键 | Global shortcuts |
 | 悬浮工具栏 | Floating toolbar |
@@ -41,8 +44,15 @@ menus, settings, tooltips, accessibility text, and status messages:
 | 保存为文件 | Save as file |
 | 历史记录 | History |
 | 选区 | Selection |
+| 上一次选区 | Last selection |
+| 恢复上一次选区 | Restore last selection |
+| 恢复下一次选区 | Restore next selection |
 | 字体大小 | Font size |
 | 渲染 | Rendering |
+
+Use `Last selection` for the area used in the last screenshot. In Chinese, use
+`上一次` and `下一次` when navigating the history of screenshot selections or
+recording areas. Keep `Previous selection type` for cycling through selection types.
 
 Use `Stitch images` for the stitching action and `Image stitching` for the feature
 or window title. Keep official operating-system setting names and keyboard key

@@ -7,11 +7,16 @@ use rustc_hash::FxHashMap;
 use crate::CaptureTarget;
 use crate::backend::{
     self, CaptureBackend, CaptureBlitRegion, CaptureMode, CaptureSampleMetadata, MonitorCapturer,
-    SnapshotOperation,
+    PendingFrame, SnapshotOperation,
 };
 use crate::error::{CaptureError, CaptureResult};
 #[cfg(windows)]
 use crate::first_frame::{self, Acquisition, FirstFrameDeadline};
+#[cfg(windows)]
+pub use crate::platform::windows::wgc::SnapshotCleanup;
+#[cfg(not(windows))]
+type SnapshotCleanup = ();
+use crate::cursor_attachment::{CursorAttachStats, FrameCursor};
 use crate::frame::{CapturePixelFormat, DirtyRect, Frame};
 use crate::monitor::{MonitorId, MonitorKey};
 use crate::region::{CaptureRegion, MonitorLayout};
@@ -20,9 +25,15 @@ use crate::snapshot_diagnostics::{self, Attempt, AttemptGroup};
 use crate::system::CaptureOptions;
 use crate::window::{WindowId, WindowKey};
 use snow_core::timestamp::TickFormat;
-#[cfg(feature = "stage-timing")]
-use snow_cursor::CursorShapeState;
-use snow_cursor::{CursorProjector, CursorSampler, CursorSnapshot, CursorTargetInfo};
+use snow_cursor::{CursorSnapshot, CursorTargetInfo};
+
+/// Resources shared by monitor workers for a single desktop dispatch.
+/// Keep the context alive through frame delivery, then release it on the workers.
+#[cfg(windows)]
+#[derive(Debug, Default)]
+pub struct DesktopSnapshotContext {
+    pub(crate) devices: crate::platform::windows::d3d11::DesktopSnapshotDevices,
+}
 
 // Fixed Windows backends bypass automatic selection. Start their record
 // before creating/configuring the capturer so early errors are included.
@@ -92,24 +103,6 @@ impl FixedBackendAttempt {
             let _ = handled;
             result
         }
-    }
-}
-
-// Lossy stream queues cannot require that a consumer saw the first shape packet.
-// Keep one authentic shape and attach its Arc-backed pixels to every observation.
-fn retain_cursor_shape(
-    last: &mut Option<snow_cursor::CursorShape>,
-    sample: &mut snow_cursor::AttachedCursorSample,
-) {
-    use snow_cursor::CursorShapeState;
-    match &sample.shape {
-        CursorShapeState::Embedded(shape) => *last = Some(shape.clone()),
-        CursorShapeState::Cached(id) => {
-            if let Some(shape) = last.as_ref().filter(|shape| shape.shape_id == *id) {
-                sample.shape = CursorShapeState::Embedded(shape.clone());
-            }
-        }
-        CursorShapeState::Unavailable => {}
     }
 }
 
@@ -388,9 +381,7 @@ impl CaptureSessionBuilder {
             config,
             sequence: 0,
             runtime,
-            cursor_fallback_sampler: None,
-            cursor_projector: CursorProjector::new(),
-            latest_cursor_shape: None,
+            cursor: FrameCursor::default(),
             native,
             _conversion_pool: conversion_pool,
         })
@@ -407,20 +398,6 @@ pub struct CaptureTargetInfo {
     pub origin_y: i32,
     pub width: u32,
     pub height: u32,
-}
-
-/// Cursor-attach diagnostics for one frame. Only populated in builds
-/// with the `stage-timing` feature; all fields disappear otherwise.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct CursorAttachStats {
-    #[cfg(feature = "stage-timing")]
-    pub used_native: bool,
-    #[cfg(feature = "stage-timing")]
-    pub used_fallback: bool,
-    #[cfg(feature = "stage-timing")]
-    pub shape_cache_hit: bool,
-    #[cfg(feature = "stage-timing")]
-    pub shape_cache_miss: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -453,18 +430,6 @@ fn stamp_captured_frame(frame: &mut Frame, seq: u64, capture_duration: Duration)
 #[cfg(not(feature = "stage-timing"))]
 fn stamp_captured_frame(frame: &mut Frame, seq: u64) {
     frame.metadata.sequence = seq;
-}
-
-#[cfg(feature = "stage-timing")]
-fn observe_projected_cursor(
-    stats: &mut CursorAttachStats,
-    sample: &snow_cursor::AttachedCursorSample,
-) {
-    match sample.shape {
-        CursorShapeState::Embedded(_) => stats.shape_cache_miss = true,
-        CursorShapeState::Cached(_) => stats.shape_cache_hit = true,
-        CursorShapeState::Unavailable => {}
-    }
 }
 
 pub(crate) fn inspect_target_from_backend(
@@ -526,9 +491,7 @@ pub struct CaptureSession {
     sequence: u64,
     runtime: CaptureSessionRuntime,
     native: Option<Box<dyn MonitorCapturer>>,
-    cursor_fallback_sampler: Option<CursorSampler>,
-    cursor_projector: CursorProjector,
-    latest_cursor_shape: Option<snow_cursor::CursorShape>,
+    cursor: FrameCursor,
     // Drop the lease after the capture resources. Rayon shuts down idle workers
     // after the last lease without waiting on this thread.
     _conversion_pool: Option<crate::convert::ConversionPool>,
@@ -553,7 +516,7 @@ impl HistoryReuseSelection {
     }
 
     fn select(
-        reuse: Option<Frame>,
+        reuse: &mut Option<Frame>,
         last_history_seq: Option<u64>,
         cached_history: Option<Frame>,
     ) -> Self {
@@ -563,7 +526,7 @@ impl HistoryReuseSelection {
             .is_some_and(|(frame, last_seq)| frame.metadata.sequence == last_seq);
         if reuse_matches_history {
             return Self {
-                frame: reuse,
+                frame: reuse.take(),
                 source: HistoryReuseSource::Caller,
             };
         }
@@ -581,7 +544,7 @@ impl HistoryReuseSelection {
 
         if reuse.is_some() {
             return Self {
-                frame: reuse,
+                frame: reuse.take(),
                 source: HistoryReuseSource::Caller,
             };
         }
@@ -677,17 +640,13 @@ where
     }
 
     #[cfg(windows)]
-    fn park_snapshot(&mut self, output: &mut OutputHistoryCache<K>) -> bool {
-        if self.capturers.len() != 1
-            || !self
-                .capturers
-                .values_mut()
-                .all(|capturer| capturer.park_after_snapshot())
-        {
-            return false;
+    fn park_snapshot(&mut self, output: &mut OutputHistoryCache<K>) -> Option<SnapshotCleanup> {
+        if self.capturers.len() != 1 {
+            return None;
         }
+        let cleanup = self.capturers.values_mut().next()?.park_after_snapshot()?;
         output.clear();
-        true
+        Some(cleanup)
     }
 
     fn active_capture_access_count(&self) -> usize {
@@ -719,11 +678,14 @@ where
     fn select_reuse(
         &mut self,
         key: K,
-        reuse: Option<Frame>,
+        mut reuse: Option<Frame>,
     ) -> (HistoryReuseSelection, Option<u64>) {
         let last_history_seq = self.last_output_sequence.get(&key).copied();
-        let selection =
-            HistoryReuseSelection::select(reuse, last_history_seq, self.cached_frames.remove(&key));
+        let selection = HistoryReuseSelection::select(
+            &mut reuse,
+            last_history_seq,
+            self.cached_frames.remove(&key),
+        );
         (selection, last_history_seq)
     }
 
@@ -822,6 +784,22 @@ struct RegionCaptureRuntime {
 }
 
 impl RegionCaptureRuntime {
+    fn finish_output(&mut self, mut frame: Frame, cache: bool, previous_duplicate: bool) -> Frame {
+        self.output_history_seq = Some(frame.metadata.sequence);
+        if !cache || previous_duplicate {
+            frame.discard_recycled_buffer();
+        }
+        if cache {
+            // Keep a spare across one repeated frame. A second repeat releases it.
+            // Only the cached frame can own a spare. Clones share the current pixels.
+            let published = frame.clone();
+            self.output_frame = Some(frame);
+            published
+        } else {
+            frame
+        }
+    }
+
     fn get_or_create_capturer(
         &mut self,
         backend: Arc<dyn CaptureBackend>,
@@ -951,11 +929,11 @@ impl CaptureSessionRuntime {
     }
 
     #[cfg(windows)]
-    fn park_snapshot(&mut self) -> bool {
+    fn park_snapshot(&mut self) -> Option<SnapshotCleanup> {
         match self {
             Self::Monitor(runtime) => runtime.capturers.park_snapshot(&mut runtime.output),
             Self::Window(runtime) => runtime.capturers.park_snapshot(&mut runtime.output),
-            Self::Region(_) => false,
+            Self::Region(_) => None,
         }
     }
 }
@@ -1048,9 +1026,7 @@ impl CaptureSession {
     }
 
     fn clear_snapshot_cursor_state(&mut self) {
-        self.cursor_fallback_sampler = None;
-        self.cursor_projector = CursorProjector::new();
-        self.latest_cursor_shape = None;
+        self.cursor = FrameCursor::default();
     }
 
     /// Release all snapshot capture-time allocations and restore the
@@ -1071,11 +1047,17 @@ impl CaptureSession {
     fn prepare_target_resources(&mut self) -> CaptureResult<CaptureTargetInfo> {
         #[cfg(windows)]
         self.config.acquisition.check()?;
-        let target_info = self.inspect_target(&self.target)?;
         if let Some(native) = &mut self.native {
+            // The session already resolved the stream's initial transform. A subsequent
+            // topology change is delivered as a configuration event by the native producer.
+            let info = match native.retained_target_info() {
+                Some(info) => info,
+                None => inspect_target_from_backend(&self.backend, &self.target)?,
+            };
             native.prewarm_environment()?;
-            return Ok(target_info);
+            return Ok(info);
         }
+        let target_info = self.inspect_target(&self.target)?;
         match self.target.clone() {
             CaptureTarget::PrimaryMonitor | CaptureTarget::Monitor(_) => {
                 let monitor = self.resolve_monitor_target()?;
@@ -1187,6 +1169,7 @@ impl CaptureSession {
             #[cfg(windows)]
             None,
         )
+        .map(|(frame, _)| frame)
     }
 
     /// Acquire pixels while a shared Magnifier query runs, waiting only before
@@ -1204,6 +1187,7 @@ impl CaptureSession {
             #[cfg(windows)]
             None,
         )
+        .map(|(frame, _)| frame)
     }
 
     /// Capture a snapshot against a deadline started by the target's request owner.
@@ -1215,7 +1199,39 @@ impl CaptureSession {
         correction: Option<crate::color_effect::PendingScreenColorTransform>,
         deadline: FirstFrameDeadline,
     ) -> CaptureResult<Frame> {
-        self.capture_snapshot_impl(include_cursor, cancellation, correction, Some(deadline))
+        self.capture_snapshot_for_delivery(include_cursor, cancellation, correction, deadline)
+            .map(|(frame, _)| frame)
+    }
+
+    /// Close native capture access before returning. The monitor worker can
+    /// send the CPU frame before dropping the remaining inactive handles.
+    #[cfg(windows)]
+    pub fn capture_snapshot_for_delivery(
+        &mut self,
+        include_cursor: bool,
+        cancellation: snow_core::cancellation::CancellationToken,
+        correction: Option<crate::color_effect::PendingScreenColorTransform>,
+        deadline: FirstFrameDeadline,
+    ) -> CaptureResult<(Frame, SnapshotCleanup)> {
+        self.capture_snapshot_with_context(include_cursor, cancellation, correction, deadline, None)
+    }
+
+    /// A desktop dispatch can share passive resources across sibling outputs.
+    /// The target deadline remains valid across dispatches and layout retries.
+    #[cfg(windows)]
+    pub fn capture_snapshot_with_context(
+        &mut self,
+        include_cursor: bool,
+        cancellation: snow_core::cancellation::CancellationToken,
+        correction: Option<crate::color_effect::PendingScreenColorTransform>,
+        deadline: FirstFrameDeadline,
+        desktop: Option<&Arc<DesktopSnapshotContext>>,
+    ) -> CaptureResult<(Frame, SnapshotCleanup)> {
+        let acquisition = match desktop {
+            Some(context) => Acquisition::desktop_snapshot(deadline, context),
+            None => Acquisition::one_shot(deadline),
+        };
+        self.capture_snapshot_impl(include_cursor, cancellation, correction, Some(acquisition))
     }
 
     fn capture_snapshot_impl(
@@ -1223,8 +1239,8 @@ impl CaptureSession {
         include_cursor: bool,
         cancellation: snow_core::cancellation::CancellationToken,
         snapshot: Option<crate::color_effect::PendingScreenColorTransform>,
-        #[cfg(windows)] deadline: Option<FirstFrameDeadline>,
-    ) -> CaptureResult<Frame> {
+        #[cfg(windows)] acquisition: Option<Acquisition>,
+    ) -> CaptureResult<(Frame, SnapshotCleanup)> {
         if cancellation.is_canceled() {
             self.release_idle_resources();
             return Err(CaptureError::Canceled);
@@ -1242,19 +1258,28 @@ impl CaptureSession {
         };
         #[cfg(windows)]
         let result = {
-            let deadline = deadline.unwrap_or_else(|| FirstFrameDeadline::snapshot(&self.target));
-            deadline.bind_cancellation(cancellation.clone());
-            self.with_acquisition(Acquisition::one_shot(deadline), capture)
+            let acquisition = acquisition.unwrap_or_else(|| {
+                Acquisition::one_shot(FirstFrameDeadline::snapshot(&self.target))
+            });
+            if let Some(deadline) = acquisition.deadline() {
+                deadline.bind_cancellation(cancellation.clone());
+            }
+            self.with_acquisition(acquisition, capture)
         };
         #[cfg(not(windows))]
         let result = capture(self);
         self.config.pending_screen_color_transform = None;
         #[cfg(windows)]
-        let parked = result.is_ok()
+        let (parked, cleanup) = if result.is_ok()
             && self.config.mode == CaptureMode::Snapshot
-            && self.runtime.park_snapshot();
+            && let Some(cleanup) = self.runtime.park_snapshot()
+        {
+            (true, cleanup)
+        } else {
+            (false, SnapshotCleanup::default())
+        };
         #[cfg(not(windows))]
-        let parked = false;
+        let (parked, cleanup) = (false, ());
         // Native snapshots are already prepared. Re-enumerating after releasing
         // them would delay cancellation and could reject a valid captured frame
         // after its target moves or disappears.
@@ -1273,7 +1298,7 @@ impl CaptureSession {
             return Err(CaptureError::Canceled);
         }
         match (result, reset) {
-            (Ok(frame), Ok(())) => Ok(frame),
+            (Ok(frame), Ok(())) => Ok((frame, cleanup)),
             (Err(error), _) | (_, Err(error)) => Err(error),
         }
     }
@@ -1323,6 +1348,24 @@ impl CaptureSession {
                 Err(error)
             }
         }
+    }
+
+    pub(crate) fn capture_stream_frame(
+        &mut self,
+        reuse: Option<Frame>,
+        include_cursor: bool,
+    ) -> CaptureResult<(PendingFrame, Option<CursorAttachOutcome>)> {
+        #[cfg(target_os = "macos")]
+        if let Some(native) = &mut self.native {
+            native.set_cursor_visible(include_cursor)?;
+            return self.capture_native(reuse).map(|frame| (frame, None));
+        }
+        let (frame, cursor) = if include_cursor {
+            self.capture_with_cursor(reuse)?
+        } else {
+            (self.capture_frame(reuse)?, None)
+        };
+        Ok((frame.into(), cursor))
     }
 
     pub(crate) fn capture_with_cursor(
@@ -1421,60 +1464,13 @@ impl CaptureSession {
             _ => *target_info,
         };
 
-        #[cfg(feature = "stage-timing")]
-        let mut stats = CursorAttachStats::default();
-        #[cfg(not(feature = "stage-timing"))]
-        let stats = CursorAttachStats::default();
-        let target = cursor_target_info(&effective_target_info);
-        let mut snapshot = self.sample_native_cursor().ok().flatten();
-        #[cfg(feature = "stage-timing")]
-        {
-            stats.used_native = snapshot.is_some();
-        }
-
-        let native_has_shape = snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.shape.shape())
-            .is_some();
-        if (snapshot.is_none() || !native_has_shape)
-            && let Some(fallback) = self.sample_fallback_cursor()
-        {
-            // Native cursor metadata is frame-aligned and remains the
-            // authority for position/visibility. The global Win32 sampler
-            // only supplies the missing image when a backend has none.
-            let (resolved, used_fallback) = match snapshot {
-                Some(mut native) if fallback.shape.shape().is_some() => {
-                    native.shape = fallback.shape;
-                    (native, true)
-                }
-                Some(native) => (native, false),
-                None => (fallback, true),
-            };
-            snapshot = Some(resolved);
-            #[cfg(feature = "stage-timing")]
-            {
-                stats.used_fallback = used_fallback;
-            }
-            #[cfg(not(feature = "stage-timing"))]
-            let _ = used_fallback;
-        }
-
-        if let Some(snapshot) = snapshot {
-            if self.config.mode == CaptureMode::Continuous
-                && let Some(shape) = snapshot.shape.shape()
-            {
-                self.latest_cursor_shape = Some(shape.clone());
-            }
-            let mut sample = self.cursor_projector.project(&target, snapshot);
-            #[cfg(feature = "stage-timing")]
-            observe_projected_cursor(&mut stats, &sample);
-            if self.config.mode == CaptureMode::Continuous {
-                retain_cursor_shape(&mut self.latest_cursor_shape, &mut sample);
-            }
-            frame.metadata.cursor = Some(sample);
-        }
-
-        stats
+        let native = self.sample_native_cursor().ok().flatten();
+        self.cursor.attach(
+            &mut frame.metadata,
+            &cursor_target_info(&effective_target_info),
+            native,
+            self.config.mode,
+        )
     }
 
     fn sample_native_cursor(&mut self) -> CaptureResult<Option<CursorSnapshot>> {
@@ -1526,16 +1522,6 @@ impl CaptureSession {
             self.region_runtime_mut()
                 .get_or_create_capturer(backend, config, &entry.monitor)?;
         capturer.sample_cursor()
-    }
-
-    fn sample_fallback_cursor(&mut self) -> Option<CursorSnapshot> {
-        if self.cursor_fallback_sampler.is_none() {
-            self.cursor_fallback_sampler = CursorSampler::new().ok();
-        }
-
-        self.cursor_fallback_sampler
-            .as_mut()
-            .and_then(|sampler| sampler.sample().ok())
     }
 
     fn resolve_monitor_target(&self) -> CaptureResult<MonitorId> {
@@ -1747,28 +1733,33 @@ impl CaptureSession {
         self.config.acquisition = acquisition;
     }
 
+    fn capture_native(&mut self, reuse: Option<Frame>) -> CaptureResult<PendingFrame> {
+        if self.config.pending_screen_color_transform.is_some()
+            || !matches!(
+                self.config.windows.color_correction,
+                crate::color_effect::ColorCorrection::Disabled
+                    | crate::color_effect::ColorCorrection::Snapshot(None)
+            )
+        {
+            return Err(CaptureError::BackendUnavailable(
+                "Windows Magnifier correction is unsupported by this native backend".into(),
+            ));
+        }
+        let native = self.native.as_deref_mut().expect("native capture target");
+        let mut pending = native.capture_pending(reuse)?;
+        self.sequence = self.sequence.wrapping_add(1);
+        pending.frame.metadata.sequence = self.sequence;
+        pending.frame.metadata.backend_kind = native.backend_kind();
+        Ok(pending)
+    }
+
     fn do_capture_inner(&mut self, reuse: Option<Frame>) -> CaptureResult<Frame> {
         #[cfg(windows)]
         if self.config.mode == CaptureMode::Continuous {
             self.config.acquisition.check()?;
         }
-        if let Some(native) = &mut self.native {
-            if self.config.pending_screen_color_transform.is_some()
-                || !matches!(
-                    self.config.windows.color_correction,
-                    crate::color_effect::ColorCorrection::Disabled
-                        | crate::color_effect::ColorCorrection::Snapshot(None)
-                )
-            {
-                return Err(CaptureError::BackendUnavailable(
-                    "Windows Magnifier correction is unsupported by this native backend".into(),
-                ));
-            }
-            let mut frame = native.capture(reuse)?;
-            self.sequence = self.sequence.wrapping_add(1);
-            frame.metadata.sequence = self.sequence;
-            frame.metadata.backend_kind = native.backend_kind();
-            return Ok(frame);
+        if self.native.is_some() {
+            return self.capture_native(reuse)?.into_frame();
         }
         let pending = self.config.pending_screen_color_transform.is_some();
         let transform = if pending {
@@ -1890,7 +1881,7 @@ impl CaptureSession {
     fn do_capture_region(
         &mut self,
         region: CaptureRegion,
-        reuse: Option<Frame>,
+        mut reuse: Option<Frame>,
     ) -> CaptureResult<Frame> {
         let (entries, out_w, out_h, region_fully_covered, plan_changed) = {
             let backend = Arc::clone(&self.backend);
@@ -1909,7 +1900,7 @@ impl CaptureSession {
 
         let last_history_seq = self.region_runtime().output_history_seq;
         let history_reuse = HistoryReuseSelection::select(
-            reuse,
+            &mut reuse,
             last_history_seq,
             self.region_runtime_mut().output_frame.take(),
         );
@@ -1919,6 +1910,7 @@ impl CaptureSession {
             .map(|frame| frame.metadata.sequence);
         let cache_output_frame = history_reuse.should_cache_output();
         let mut out_frame = history_reuse.frame.unwrap_or_else(Frame::empty);
+        let previous_duplicate = out_frame.metadata.is_duplicate;
         let mut destination_has_history = matches!(
             (reuse_sequence, last_history_seq),
             (Some(reuse_seq), Some(last_seq)) if reuse_seq == last_seq
@@ -1929,7 +1921,14 @@ impl CaptureSession {
             && !out_frame.as_rgba_bytes().is_empty();
         self.region_runtime_mut().output_history_seq = None;
         if destination_has_history {
-            out_frame.ensure_capacity(out_w, out_h, self.config.output_pixel_format)?;
+            // Keep the last pixels until the first write. Partial updates copy
+            // history on demand, while complete writes can skip that copy.
+            if region_fully_covered
+                && entries.len() == 1
+                && let Some(returned) = reuse
+            {
+                out_frame.offer_recycled_buffer(returned);
+            }
         } else {
             // Capture replaces every covered pixel, and uncovered pixels are
             // cleared below. Shared stale storage need not be copied first.
@@ -1988,11 +1987,11 @@ impl CaptureSession {
                         out_frame.metadata.is_duplicate =
                             destination_has_history && sample.is_duplicate;
                         out_frame.metadata.dirty_rects = sample.dirty_rects;
-                        self.region_runtime_mut().output_history_seq = Some(seq);
-                        if cache_output_frame {
-                            self.region_runtime_mut().output_frame = Some(out_frame.clone());
-                        }
-                        return Ok(out_frame);
+                        return Ok(self.region_runtime_mut().finish_output(
+                            out_frame,
+                            cache_output_frame,
+                            previous_duplicate,
+                        ));
                     }
                     Ok(None) => {
                         self.region_runtime_mut()
@@ -2135,11 +2134,11 @@ impl CaptureSession {
         );
         out_frame.metadata.is_duplicate = all_duplicate;
         out_frame.metadata.dirty_rects = output_dirty_rects;
-        self.region_runtime_mut().output_history_seq = Some(seq);
-        if cache_output_frame {
-            self.region_runtime_mut().output_frame = Some(out_frame.clone());
-        }
-        Ok(out_frame)
+        Ok(self.region_runtime_mut().finish_output(
+            out_frame,
+            cache_output_frame,
+            previous_duplicate,
+        ))
     }
 }
 
@@ -2471,12 +2470,12 @@ mod tests {
         }
 
         #[cfg(windows)]
-        fn park_after_snapshot(&mut self) -> bool {
+        fn park_after_snapshot(&mut self) -> Option<SnapshotCleanup> {
             if !self.state.lock().unwrap().can_park {
-                return false;
+                return None;
             }
             self.release_capture_access();
-            true
+            Some(SnapshotCleanup::default())
         }
 
         fn capture_access_active(&self) -> bool {
@@ -2983,7 +2982,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(destination_has_history);
-            destination.ensure_rgba_capacity(4, 4)?;
+            if !destination_has_history {
+                destination.ensure_rgba_capacity(4, 4)?;
+            }
             destination.reset_metadata();
             Ok(Some(CaptureSampleMetadata {
                 capture_time: Some(Instant::now()),
@@ -3065,6 +3066,18 @@ mod tests {
             let dst_x = blit.dst_x as usize;
             let dst_y = blit.dst_y as usize;
             let incremental = self.incremental && destination_has_history;
+            if !incremental
+                && dst_x == 0
+                && dst_y == 0
+                && blit.width == destination.width()
+                && blit.height == destination.height()
+            {
+                destination.prepare_for_overwrite(
+                    blit.width,
+                    blit.height,
+                    destination.pixel_format(),
+                )?;
+            }
             let copy_w = if incremental { 1 } else { blit.width as usize };
             let copy_h = if incremental { 1 } else { blit.height as usize };
             let row_bytes = copy_w * 4;
@@ -3446,6 +3459,25 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn snapshot_delivery_closes_capture_before_returning_the_frame() -> CaptureResult<()> {
+        let state = Arc::new(Mutex::new(LifecycleState {
+            can_park: true,
+            ..Default::default()
+        }));
+        let mut session = lifecycle_session(Arc::clone(&state))?;
+        let deadline = FirstFrameDeadline::snapshot(&CaptureTarget::PrimaryMonitor);
+        let (frame, cleanup) =
+            session.capture_snapshot_for_delivery(false, Default::default(), None, deadline)?;
+        assert!(!state.lock().unwrap().active);
+        assert_eq!(session.active_capture_access_count(), 0);
+        assert!(session.monitor_output_cache_is_empty());
+        drop(cleanup);
+        assert_eq!(frame.dimensions(), (4, 4));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn snapshot_parks_prepared_capturer_with_no_access_or_frame_history() -> CaptureResult<()> {
         let state = Arc::new(Mutex::new(LifecycleState {
             can_park: true,
@@ -3693,6 +3725,68 @@ mod tests {
     }
 
     #[test]
+    fn recording_region_recycles_over_one_duplicate_and_releases_on_idle() -> CaptureResult<()> {
+        for idle in [false, true] {
+            let mut runtime = RegionCaptureRuntime::default();
+            let mut frame = Frame::from_rgba8(2, 2, vec![1; 16])?;
+            let lease = frame.shared_bytes();
+            let spare = Frame::from_rgba8(2, 2, vec![2; 16])?;
+            let storage = spare.as_bytes().as_ptr();
+            frame.offer_recycled_buffer(spare);
+            frame.metadata.is_duplicate = true;
+            let published = runtime.finish_output(frame, true, false);
+            assert_eq!(published.as_bytes().as_ptr(), lease.as_ptr());
+            assert!(!published.has_recycled_buffer());
+            let mut next = runtime.output_frame.take().unwrap();
+            assert!(next.has_recycled_buffer());
+            if idle {
+                let second = runtime.finish_output(next, true, true);
+                assert_eq!(second.as_bytes().as_ptr(), lease.as_ptr());
+                next = runtime.output_frame.take().unwrap();
+                assert!(!next.has_recycled_buffer());
+            } else {
+                next.prepare_for_overwrite(2, 2, next.pixel_format())?;
+                assert_eq!(next.as_bytes().as_ptr(), storage);
+                next.as_mut_bytes().fill(3);
+            }
+            assert_eq!(lease.as_slice(), &[1; 16]);
+            assert_eq!(published.as_bytes(), &[1; 16]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retained_history_survives_recycled_region_writes() -> CaptureResult<()> {
+        for incremental in [false, true] {
+            let monitor = MonitorId::from_parts(1, 2, 0, "recycle-monitor", true);
+            let observed = Arc::new(Mutex::new(Vec::new()));
+            let backend: Arc<dyn CaptureBackend> = Arc::new(RegionClearBehaviorBackend {
+                monitor: monitor.clone(),
+                observed_zero_before_write: observed.clone(),
+                fill_byte: 0x11,
+                incremental,
+            });
+            let mut session = CaptureSession::builder()
+                .target(CaptureTarget::Region(CaptureRegion::new(0, 0, 4, 4)?))
+                .with_backend(backend)
+                .capture_mode(CaptureMode::Continuous)
+                .build()?;
+            session.set_region_layout_for_test(mock_layout(&monitor, 0, 0, 4, 4));
+            let first = session.capture()?;
+            let held = first.shared_bytes();
+            let stale = Frame::from_rgba8(4, 4, vec![0xAB; 64])?;
+            let reusable = stale.as_bytes().as_ptr();
+            let next = session.capture_reuse(stale)?;
+            assert_eq!(held.as_slice(), &[0x11; 64]);
+            assert_eq!(next.as_bytes(), &[0x11; 64]);
+            assert_ne!(next.as_bytes().as_ptr(), held.as_ptr());
+            assert_eq!(observed.lock().unwrap().as_slice(), &[true, false]);
+            assert_eq!(next.as_bytes().as_ptr(), reusable);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn region_capture_preserves_shared_history_for_incremental_damage() -> CaptureResult<()> {
         let observed_zero_before_write = Arc::new(Mutex::new(Vec::new()));
         let monitor = MonitorId::from_parts(11, 13, 0, "incremental-monitor", true);
@@ -3873,6 +3967,46 @@ mod tests {
 
         let recorded = history_hints.lock().unwrap().clone();
         assert_eq!(recorded, vec![false, true, false]);
+        Ok(())
+    }
+
+    #[test]
+    fn returning_two_frames_restores_in_place_monitor_and_window_capture() -> CaptureResult<()> {
+        use crate::frame::FrameRecyclePool;
+
+        for target in [
+            CaptureTarget::PrimaryMonitor,
+            CaptureTarget::Window(WindowId::from_windows_handle(42)),
+        ] {
+            let hints = Arc::new(Mutex::new(Vec::new()));
+            let mut session = CaptureSession::builder()
+                .target(target)
+                .with_backend(Arc::new(MockBackend::new(hints.clone())))
+                .capture_mode(CaptureMode::Continuous)
+                .build()?;
+            let mut pool = FrameRecyclePool::new(4);
+            pool.put_local(Frame::from_rgba8(4, 4, vec![0; 64])?);
+
+            // The consumer falls behind for one capture, then returns both frames
+            // before the next readback. The session has cached the second frame.
+            let mut capture = || {
+                let frame = session.capture_frame(pool.take())?;
+                Ok::<_, CaptureError>(pool.lease(frame))
+            };
+            let first = capture()?;
+            let second = capture()?;
+            let storage = second.as_bytes().as_ptr();
+            drop(first);
+            drop(second);
+
+            for _ in 0..10 {
+                let next = capture()?;
+                assert_eq!(next.as_bytes().as_ptr(), storage);
+            }
+            let hints = hints.lock().unwrap();
+            assert_eq!(&hints[..2], &[false, false]);
+            assert_eq!(&hints[2..], &[true; 10]);
+        }
         Ok(())
     }
 
@@ -4077,10 +4211,14 @@ mod tests {
             .build()?;
         session.set_region_layout_for_test(mock_layout(&monitor, 0, 0, 4, 4));
 
-        let mut first = session.capture()?;
-        first.metadata.sequence = first.metadata.sequence.wrapping_add(1);
-        let second = session.capture_reuse(first)?;
-        let _third = session.capture_reuse(second)?;
+        let first = session.capture()?;
+        let held = first.shared_bytes();
+        let stale = Frame::from_rgba8(4, 4, vec![0xAB; 64])?;
+        let second = session.capture_reuse(stale)?;
+        assert!(second.metadata.is_duplicate);
+        assert_eq!(second.as_bytes().as_ptr(), held.as_ptr());
+        let third = session.capture_reuse(second)?;
+        assert_eq!(third.as_bytes().as_ptr(), held.as_ptr());
 
         let recorded = history_hints.lock().unwrap().clone();
         assert_eq!(recorded, vec![false, true, true]);
@@ -4322,32 +4460,5 @@ mod tests {
         assert_eq!(*desktop_calls.lock().unwrap(), 0);
         assert_eq!(*region_calls.lock().unwrap(), 1);
         Ok(())
-    }
-    #[test]
-    fn cursor_pixels_survive_superseding_the_first_shape_observation() {
-        use snow_cursor::{
-            AttachedCursorSample, CursorCompositionMode, CursorShape, CursorShapeState,
-        };
-        let shape =
-            CursorShape::from_rgba(0, 0, 1, 1, CursorCompositionMode::AlphaBlend, vec![255; 4]);
-        let mut last = None;
-        let mut first = AttachedCursorSample {
-            x: 0,
-            y: 0,
-            visible: true,
-            shape: CursorShapeState::Embedded(shape.clone()),
-        };
-        retain_cursor_shape(&mut last, &mut first);
-        drop(first);
-        let mut next = AttachedCursorSample {
-            x: 1,
-            y: 2,
-            visible: true,
-            shape: CursorShapeState::Cached(shape.shape_id),
-        };
-        retain_cursor_shape(&mut last, &mut next);
-        let actual = next.shape.embedded_shape().unwrap();
-        assert!(Arc::ptr_eq(&actual.shape_rgba, &shape.shape_rgba));
-        assert_eq!((next.x, next.y), (1, 2));
     }
 }

@@ -77,6 +77,7 @@ limited_integer!(HistoryPageSize, 1, 200);
 limited_integer!(TrailDuration, 100, 2000);
 limited_integer!(KeyboardSize, 32, 128);
 limited_integer!(WebcamSize, 50, 500);
+limited_integer!(WebcamFrameRate, 1, 30);
 limited_integer!(ProgressBarSize, 3, 32);
 limited_integer!(MouseHighlightRadius, 8, 128);
 limited_integer!(Percentage, 0, 100);
@@ -220,8 +221,8 @@ choices!(DocumentTarget {
     FocusedWindow,
     Monitor
 });
-input!(DocumentOpen { path: Option<String>, source: Option<DocumentSource>, source_id: Option<String>, target: Option<DocumentTarget>, monitor_id: Option<String>, scale: Option<DocumentScale>, capture_cursor: Option<bool>, delay_seconds: Option<DelaySeconds>, text: Option<String>, html: Option<String>, idempotency_key: Option<String>, as_job: Option<bool> });
-input!(DocumentRecapture { path: Option<String>, source: Option<DocumentSource>, source_id: Option<String>, target: Option<DocumentTarget>, monitor_id: Option<String>, scale: Option<DocumentScale>, capture_cursor: Option<bool>, delay_seconds: Option<DelaySeconds>, text: Option<String>, html: Option<String> });
+input!(DocumentOpen { path: Option<String>, source: Option<DocumentSource>, source_id: Option<String>, target: Option<DocumentTarget>, monitor_id: Option<String>, scale: Option<DocumentScale>, delay_seconds: Option<DelaySeconds>, text: Option<String>, html: Option<String>, idempotency_key: Option<String>, as_job: Option<bool> });
+input!(DocumentRecapture { path: Option<String>, source: Option<DocumentSource>, source_id: Option<String>, target: Option<DocumentTarget>, monitor_id: Option<String>, scale: Option<DocumentScale>, delay_seconds: Option<DelaySeconds>, text: Option<String>, html: Option<String> });
 input!(DocumentId {
     document_id: String
 });
@@ -248,7 +249,8 @@ choices!(DocumentCanvasTool {
     Spotlight,
     AutoFilter,
     RectangleEraser,
-    BrushEraser
+    BrushEraser,
+    SmartEraser
 });
 input!(DocumentTool {
     tool: DocumentCanvasTool
@@ -418,7 +420,6 @@ recording_options! {
     export_encoding_preset: ExportEncodingPreset,
     r#loop: bool,
     capture_toolbar: bool,
-    follow_mouse: bool,
     post_processing: bool,
     post_processing_effect: PostProcessingEffect,
     progress_bar_size: ProgressBarSize,
@@ -430,9 +431,11 @@ recording_options! {
     record_letters_and_symbols: bool,
     record_control_keys: bool,
     preserve_keyboard_shortcuts: bool,
+    merge_consecutive_text: bool,
     mouse_highlight: bool,
     webcam: bool,
     webcam_size: WebcamSize,
+    webcam_frame_rate: WebcamFrameRate,
     webcam_shape: WebcamShape,
     record_mouse_clicks: bool,
     record_mouse_scrolling: bool,
@@ -463,7 +466,8 @@ choices!(RecordingAction {
     Redo,
     Reset
 });
-input!(RecordingControl { recording_id: String, action: RecordingAction, payload: Option<Annotations> });
+input!(RecordingState { task_id: Option<String> });
+input!(RecordingControl { recording_id: String, task_id: Option<String>, action: RecordingAction, payload: Option<Annotations> });
 input!(PinnedId { id: String });
 input!(PinnedList { offset: Option<u32>, limit: Option<HistoryPageSize> });
 #[derive(Deserialize, JsonSchema)]
@@ -904,7 +908,7 @@ pub const TOOLS: &[(&str, &str, bool)] = &[
     ),
     (
         "snow_shot_recording_state",
-        "Read recording lifecycle state and revision.",
+        "Read the current recording and list owned export tasks, or inspect one export by task_id.",
         true,
     ),
     (
@@ -914,7 +918,7 @@ pub const TOOLS: &[(&str, &str, bool)] = &[
     ),
     (
         "snow_shot_recording_control",
-        "Pause, resume, finish, copy, or close an owned recording; cancel_render stops rendering, retry repeats it, keep_source preserves files, use_original_recording delivers the retained original after a preset upgrade fails, and discard explicitly removes them.",
+        "Control the current recording or supply an owned task_id, its recording_id and its revision to control an earlier export; cancel_render stops rendering, retry repeats it, keep_source preserves files, use_original_recording delivers the retained original after a preset upgrade fails, and discard explicitly removes them.",
         false,
     ),
     (
@@ -986,7 +990,6 @@ pub fn schema(name: &str, input: Option<Value>) -> Result<Map<String, Value>, se
         | "snow_shot_updates_status"
         | "snow_shot_document_list"
         | "snow_shot_job_list"
-        | "snow_shot_recording_state"
         | "snow_shot_group_list" => model::<Empty>(input),
         #[cfg(not(feature = "mini"))]
         "snow_shot_models_list" | "snow_shot_translation_catalog" => model::<Empty>(input),
@@ -1099,6 +1102,7 @@ pub fn schema(name: &str, input: Option<Value>) -> Result<Map<String, Value>, se
             }
             Ok(Map::new())
         }
+        "snow_shot_recording_state" => model::<RecordingState>(input),
         "snow_shot_recording_control" => model::<Revision<RecordingControl>>(input),
         "snow_shot_pinned_get" => model::<PinnedId>(input),
         "snow_shot_pinned_list" => model::<PinnedList>(input),
@@ -1135,6 +1139,21 @@ pub fn schema(name: &str, input: Option<Value>) -> Result<Map<String, Value>, se
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn recording_task_selectors_preserve_legacy_requests() {
+        for args in [json!({}), json!({"task_id": "export"})] {
+            assert!(schema("snow_shot_recording_state", Some(args)).is_ok());
+        }
+        let mut args =
+            json!({"recording_id": "recording", "action": "retry", "expected_revision": 4});
+        assert!(schema("snow_shot_recording_control", Some(args.clone())).is_ok());
+        args["task_id"] = json!("export");
+        assert!(schema("snow_shot_recording_control", Some(args.clone())).is_ok());
+        args["task_id"] = json!(4);
+        assert!(schema("snow_shot_recording_control", Some(args)).is_err());
+        assert!(schema("snow_shot_recording_state", Some(json!({"task_id": 4}))).is_err());
+    }
+
     #[test]
     fn recording_schema_matches_application_validation() {
         assert!(
@@ -1704,12 +1723,14 @@ mod keyboard_filter_tests {
         assert!(omitted.record_letters_and_symbols.0.is_none());
         assert!(omitted.record_control_keys.0.is_none());
         assert!(omitted.preserve_keyboard_shortcuts.0.is_none());
+        assert!(omitted.merge_consecutive_text.0.is_none());
         let published = model::<RecordingOptions>(None).unwrap();
         for key in [
             "record_number_keys",
             "record_letters_and_symbols",
             "record_control_keys",
             "preserve_keyboard_shortcuts",
+            "merge_consecutive_text",
         ] {
             assert_eq!(published["properties"][key]["type"], "boolean", "{key}");
             for value in [json!(true), json!(false)] {
@@ -1753,7 +1774,8 @@ mod webcam_tests {
                         "snow_shot_recording_start",
                         Some(json!({
                             "region": [0, 0, 320, 240],
-                            "options": {"webcam": true, "webcam_size": size, "webcam_shape": shape}
+                            "options": {"webcam": true, "webcam_size": size, "webcam_shape": shape,
+                                        "webcam_frame_rate": 12}
                         }))
                     )
                     .is_ok()
@@ -1765,6 +1787,9 @@ mod webcam_tests {
             ("webcam_size", json!(49)),
             ("webcam_size", json!(501)),
             ("webcam_size", json!(150.5)),
+            ("webcam_frame_rate", json!(0)),
+            ("webcam_frame_rate", json!(31)),
+            ("webcam_frame_rate", json!(12.5)),
             ("webcam_shape", json!("oval")),
         ] {
             let mut input = json!({"region": [0, 0, 320, 240], "options": {}});

@@ -1,9 +1,11 @@
 //! Immutable recording sources shared by preview and non-destructive trim exports.
 mod compact;
+mod discard;
 mod options;
 mod render;
+mod yuv;
 use crate::decoder::{
-    SourceVideoDecoder, normalize_decoded_video_frame, open_source_video_decoder,
+    SdrScaler, SourceVideoDecoder, normalize_decoded_video_frame, open_source_video_decoder,
 };
 use crate::error::{RecordingExportError as Error, Result};
 use crate::{ExportPerformanceConfig, StreamingEncoderConfig};
@@ -15,9 +17,7 @@ pub use options::{
 };
 use snow_core::cancellation::CancellationToken;
 use snow_memory::RasterBuffer;
-use snow_recording_model::{
-    FixedFrameTimeline, PlaybackSpeed, RenderMetadata, RetimedFrameTiming, TrimRange,
-};
+use snow_recording_model::{FixedFrameTimeline, PlaybackSpeed, RetimedFrameTiming, TrimRange};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -35,40 +35,45 @@ impl CaptureFile {
         Self::from_file(&std::fs::File::open(path)?)
     }
 
+    #[cfg(unix)]
     fn from_file(file: &std::fs::File) -> std::io::Result<Self> {
-        let metadata = file.metadata()?;
-        #[cfg(unix)]
-        let (volume, file_id) = {
-            use std::os::unix::fs::MetadataExt;
-            (metadata.dev(), u128::from(metadata.ino()))
-        };
-        #[cfg(windows)]
-        let (volume, file_id) = {
-            use std::os::windows::io::AsRawHandle;
-            use windows::Win32::Foundation::HANDLE;
-            use windows::Win32::Storage::FileSystem::{
-                FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
-            };
+        Self::from_metadata(&file.metadata()?)
+    }
 
-            let mut info = FILE_ID_INFO::default();
-            // The file owns a live handle and the buffer is the layout for FileIdInfo.
-            unsafe {
-                GetFileInformationByHandleEx(
-                    HANDLE(file.as_raw_handle()),
-                    FileIdInfo,
-                    (&raw mut info).cast(),
-                    std::mem::size_of_val(&info) as u32,
-                )
-            }
-            .map_err(std::io::Error::other)?;
-            (
-                info.VolumeSerialNumber,
-                u128::from_ne_bytes(info.FileId.Identifier),
-            )
+    #[cfg(windows)]
+    fn from_file(file: &std::fs::File) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
         };
+
+        let metadata = file.metadata()?;
+        let mut info = FILE_ID_INFO::default();
+        // The file owns a live handle and the buffer is the layout for FileIdInfo.
+        unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(file.as_raw_handle()),
+                FileIdInfo,
+                (&raw mut info).cast(),
+                std::mem::size_of_val(&info) as u32,
+            )
+        }
+        .map_err(std::io::Error::other)?;
         Ok(Self {
-            volume,
-            file_id,
+            volume: info.VolumeSerialNumber,
+            file_id: u128::from_ne_bytes(info.FileId.Identifier),
+            length: metadata.len(),
+            modified: metadata.modified()?,
+        })
+    }
+
+    #[cfg(unix)]
+    fn from_metadata(metadata: &std::fs::Metadata) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            volume: metadata.dev(),
+            file_id: u128::from(metadata.ino()),
             length: metadata.len(),
             modified: metadata.modified()?,
         })
@@ -177,11 +182,10 @@ pub struct ClipSource {
     pub duration_us: u64,
     /// Whole-file playback duration for delivery, including track offsets.
     pub(crate) playback_duration_us: u64,
-    pub metadata: Option<RenderMetadata>,
-    pub hdr: bool,
     original_video: Option<crate::presets::OriginalVideo>,
     capture_file: Option<CaptureFile>,
-    export_preset: Option<snow_recording_model::VideoEncodingSpeed>,
+    /// The encoded dimensions stay in config for decoder and MP4 validation.
+    animation_canvas: Option<(u32, u32)>,
     /// Only animated containers need an explicit variable-delay frame index.
     boundaries: Arc<[u64]>,
     /// Fixed presentation slots and the unrounded native media endpoint.
@@ -196,17 +200,27 @@ impl ClipSource {
             .open_verified(&self.path)
     }
 
-    /// None selects a self-contained deferred bundle. No source file is modified.
-    pub fn open(path: &Path, config: Option<StreamingEncoderConfig>) -> Result<Self> {
-        crate::ffmpeg_util::ensure_ffmpeg_initialized()?;
-        let Some(mut config) = config else {
-            let metadata = snow_recording_model::read_bundle_render_metadata(path)?
-                .ok_or_else(|| media_error("recording render metadata is missing"))?;
-            return Self::from_bundle(path, metadata, None);
-        };
+    pub fn open(path: &Path, config: StreamingEncoderConfig) -> Result<Self> {
         let capture_file = (config.format == crate::ExportFormat::Mp4)
             .then(|| CaptureFile::read(path).ok())
             .flatten();
+        Self::open_file(path, config, capture_file)
+    }
+
+    /// A capture already has a trusted identity from publication. Verify it
+    /// around opening FFmpeg and keep it for every subsequent export.
+    pub fn open_capture(config: StreamingEncoderConfig, original: &CaptureFile) -> Result<Self> {
+        let path = config.output_path.clone();
+        original.open_verified(&path)?;
+        Self::open_file(&path, config, Some(original.clone()))
+    }
+
+    fn open_file(
+        path: &Path,
+        mut config: StreamingEncoderConfig,
+        capture_file: Option<CaptureFile>,
+    ) -> Result<Self> {
+        crate::ffmpeg_util::ensure_ffmpeg_initialized()?;
         let mut input = open_input(path)?;
         let container_duration_us = input.duration().max(0) as u64;
         if let Some(original) = &capture_file
@@ -246,11 +260,9 @@ impl ClipSource {
                 config,
                 duration_us: timeline.duration_us(),
                 playback_duration_us: container_duration_us.max(timeline.duration_us()),
-                metadata: None,
-                hdr: false,
                 original_video: None,
                 capture_file: None,
-                export_preset: None,
+                animation_canvas: None,
                 boundaries: Arc::default(),
                 fixed_timeline: Some(timeline),
             });
@@ -261,15 +273,18 @@ impl ClipSource {
             .ok_or_else(|| media_error("recording has no video stream"))?;
         let video_index = stream.index();
         let time_base = stream.time_base();
-        let video_duration_us = stream.duration().rescale(time_base, (1, 1_000_000));
         let native_timeline = if !config.format.is_animated_image()
             && stream.duration() > 0
             && time_base.numerator() > 0
             && time_base.denominator() > 0
         {
+            // Decoder timestamps and audio share the movie clock. A capture can
+            // start with an empty edit before the first picture. Hold that picture
+            // through the gap and retain the full native endpoint for trims.
+            let end = stream.duration() as u64 + stream.start_time().max(0) as u64;
             Some(
                 FixedFrameTimeline::from_time_base(
-                    stream.duration() as u64,
+                    end,
                     time_base.numerator() as u32,
                     time_base.denominator() as u32,
                     config.fps,
@@ -282,23 +297,31 @@ impl ClipSource {
         let parameters = stream.parameters();
         // Container parameters already describe a finalized recording. Opening a
         // second decoder just for metadata would allocate unnecessary worker state.
-        let (width, height, hdr) = unsafe {
+        let (width, height) = unsafe {
             let video = &*parameters.as_ptr();
-            (
-                video.width.max(0) as u32,
-                video.height.max(0) as u32,
-                video.color_trc == ffmpeg::ffi::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084,
-            )
+            if matches!(
+                video.color_trc,
+                ffmpeg::ffi::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084
+                    | ffmpeg::ffi::AVColorTransferCharacteristic::AVCOL_TRC_ARIB_STD_B67
+            ) {
+                return Err(media_error("expected an SDR recording"));
+            }
+            (video.width.max(0) as u32, video.height.max(0) as u32)
         };
-        let original_video = crate::presets::OriginalVideo::read(&input, &stream, &config, hdr);
+        let original_video = crate::presets::OriginalVideo::read(&input, &stream, &config);
+        let animation_canvas = input
+            .metadata()
+            .get(crate::streaming::CANVAS_METADATA)
+            .filter(|_| config.format == crate::ExportFormat::Mp4)
+            .and_then(|value| {
+                crate::streaming::parse_animation_canvas(value, parameters.id(), (width, height))
+            });
         config.width = width;
         config.height = height;
         let mut boundaries = Vec::new();
-        let mut duration_us = if video_duration_us > 0 {
-            video_duration_us as u64
-        } else {
-            container_duration_us
-        };
+        let mut duration_us = native_timeline
+            .map(FixedFrameTimeline::duration_us)
+            .unwrap_or(container_duration_us);
         if config.format.is_animated_image() {
             let mut end = 0;
             for (stream, packet) in input.packets() {
@@ -334,81 +357,24 @@ impl ClipSource {
             path: path.into(),
             config,
             duration_us,
-            playback_duration_us: container_duration_us.max(duration_us),
-            metadata: None,
-            hdr,
+            // An unedited copy or preset upgrade preserves the container's
+            // presentation span, which may exclude the leading empty edit.
+            playback_duration_us: if container_duration_us > 0 {
+                container_duration_us
+            } else {
+                duration_us
+            },
             original_video,
             capture_file,
-            export_preset: None,
+            animation_canvas,
             boundaries: boundaries.into(),
             fixed_timeline,
         })
     }
 
-    pub(crate) fn from_bundle(
-        path: &Path,
-        metadata: RenderMetadata,
-        config: Option<StreamingEncoderConfig>,
-    ) -> Result<Self> {
-        let footer = snow_recording_model::read_recording_bundle_footer(path)?;
-        let saved = footer
-            .asset(snow_recording_model::BundleAssetKind::OutputSettings, None)
-            .map(|_| crate::deferred::read_bundle_profile(path, &footer))
-            .transpose()?;
-        let (stored, export_preset) =
-            saved.map_or((None, None), |(base, preset)| (Some(base), preset));
-        let config = config
-            .or(stored)
-            .ok_or_else(|| media_error("recording output settings are missing"))?;
-        Self::from_bundle_parts(path, metadata, config, export_preset, &footer)
-    }
-
-    pub(crate) fn from_bundle_with_config(
-        path: &Path,
-        metadata: RenderMetadata,
-        config: StreamingEncoderConfig,
-    ) -> Result<Self> {
-        let footer = snow_recording_model::read_recording_bundle_footer(path)?;
-        Self::from_bundle_parts(path, metadata, config, None, &footer)
-    }
-
-    fn from_bundle_parts(
-        path: &Path,
-        metadata: RenderMetadata,
-        config: StreamingEncoderConfig,
-        export_preset: Option<snow_recording_model::VideoEncodingSpeed>,
-        footer: &snow_recording_model::RecordingBundleFooter,
-    ) -> Result<Self> {
-        let description =
-            snow_recording_model::SourceDescription::deferred(&footer.manifest, &metadata)?;
-        let duration_us = description
-            .timeline
-            .duration_ms()
-            .checked_mul(1000)
-            .ok_or_else(|| media_error("recording duration exceeds the clip clock"))?;
-        let timeline = FixedFrameTimeline::new(duration_us, description.timeline.fps())
-            .map_err(media_error)?;
-        Ok(Self {
-            path: path.into(),
-            config,
-            duration_us,
-            playback_duration_us: duration_us,
-            original_video: None,
-            capture_file: None,
-            export_preset,
-            metadata: Some(metadata),
-            hdr: description.media.color == snow_media::ColorDescription::HDR10,
-            boundaries: Arc::default(),
-            fixed_timeline: Some(timeline),
-        })
-    }
-
     pub fn canvas(&self) -> (u32, u32) {
-        self.metadata
-            .as_ref()
-            .map_or((self.config.width, self.config.height), |metadata| {
-                (metadata.render.output_width, metadata.render.output_height)
-            })
+        self.animation_canvas
+            .unwrap_or((self.config.width, self.config.height))
     }
 
     pub fn frame_count(&self) -> u64 {
@@ -511,7 +477,8 @@ impl ClipSource {
             destination,
             token,
             progress,
-        )
+        )?;
+        Ok(())
     }
 }
 
@@ -528,26 +495,26 @@ pub struct VideoReader {
     decoder: SourceVideoDecoder,
     stream: usize,
     time_base: ffmpeg::Rational,
-    source_offset_us: i64,
+    first_picture_us: u64,
     input_eof: bool,
     decoder_drained: bool,
     current: Option<(u64, ffmpeg::frame::Video)>,
     next: Option<(u64, ffmpeg::frame::Video)>,
-    scaler: Option<ffmpeg::software::scaling::Context>,
+    scaler: SdrScaler,
     converted: ffmpeg::frame::Video,
-    tone_mapper: crate::hdr::ToneMapper,
-    webcam: Option<crate::webcam::WebcamReplay>,
-    webcam_overlay: snow_recording_effects::webcam::WebcamOverlay,
     hardware: bool,
+    decode_threads: u8,
+    rgba_threads: u8,
 }
 
 impl VideoReader {
     pub fn open(source: ClipSource, hardware: bool) -> Result<Self> {
-        Self::open_with_decoder(source, |_, _| (hardware, 2))
+        Self::open_with_decoder(source, 1, |_, _| (hardware, 2))
     }
 
     fn open_with_decoder(
         source: ClipSource,
+        rgba_threads: u8,
         decode: impl FnOnce(&ClipSource, ffmpeg::codec::Id) -> (bool, u8),
     ) -> Result<Self> {
         let input = open_input(&source.path)?;
@@ -561,19 +528,6 @@ impl VideoReader {
         // accept undersized coded surfaces without producing valid pixels.
         let hardware =
             hardware && u64::from(source.canvas().0) * u64::from(source.canvas().1) >= 256 * 256;
-        let source_offset_us = if let Some(metadata) = &source.metadata {
-            let mut index = snow_recording_model::VideoIndexReader::from_bundle(&source.path)?
-                .ok_or_else(|| media_error("clean source has no video index"))?;
-            let first = index
-                .next_frame()?
-                .ok_or_else(|| media_error("clean source video index is empty"))?;
-            let first_slot = (u128::from(first.timestamp_ms) * u128::from(metadata.timeline.fps()))
-                .div_ceil(1000) as u64;
-            source.boundary(first_slot) as i64
-                - source_start_us(stream.start_time().max(0), stream.time_base())
-        } else {
-            0
-        };
         let decoder = open_source_video_decoder(
             &parameters,
             &ExportPerformanceConfig {
@@ -583,17 +537,12 @@ impl VideoReader {
             },
             hardware,
         )?;
-        let webcam = if source.metadata.is_some() {
-            crate::webcam::WebcamReplay::open(&source.path, &CancellationToken::default())?
-        } else {
-            None
-        };
         Ok(Self {
-            webcam,
-            webcam_overlay: Default::default(),
             stream: stream.index(),
             time_base: stream.time_base(),
-            source_offset_us,
+            first_picture_us: source_start_us(stream.start_time().max(0), stream.time_base()).max(0)
+                as u64,
+            scaler: SdrScaler::new(rgba_threads)?,
             source,
             input,
             decoder,
@@ -601,11 +550,19 @@ impl VideoReader {
             decoder_drained: false,
             current: None,
             next: None,
-            scaler: None,
             converted: ffmpeg::frame::Video::empty(),
-            tone_mapper: Default::default(),
             hardware,
+            decode_threads,
+            rgba_threads,
         })
+    }
+
+    fn reopen(&mut self, hardware: bool) -> Result<()> {
+        // Seeking and decoder fallback keep the worker counts chosen for this export or preview.
+        *self = Self::open_with_decoder(self.source.clone(), self.rgba_threads, |_, _| {
+            (hardware, self.decode_threads)
+        })?;
+        Ok(())
     }
 
     fn decode_next(
@@ -617,9 +574,8 @@ impl VideoReader {
             let mut frame = ffmpeg::frame::Video::empty();
             match self.decoder.decoder.receive_frame(&mut frame) {
                 Ok(()) => {
-                    let at = source_start_us(frame.timestamp().unwrap_or(0), self.time_base)
-                        .saturating_add(self.source_offset_us)
-                        .max(0) as u64;
+                    let at = source_start_us(frame.timestamp().unwrap_or(0), self.time_base).max(0)
+                        as u64;
                     return Ok(Some((at, frame)));
                 }
                 Err(ffmpeg::Error::Eof) => {
@@ -655,7 +611,7 @@ impl VideoReader {
     pub fn read(&mut self, at: u64, token: &CancellationToken) -> Result<()> {
         let result = self.read_inner(at, token);
         if result.is_err() && self.hardware && !token.is_canceled() {
-            *self = Self::open(self.source.clone(), false)?;
+            self.reopen(false)?;
             return self.read_inner(at, token);
         }
         result
@@ -665,7 +621,7 @@ impl VideoReader {
         let previous = self.current.as_ref().map(|(at, _)| *at);
         let result = self.read_next_inner(token);
         if result.is_err() && self.hardware && !token.is_canceled() {
-            *self = Self::open(self.source.clone(), false)?;
+            self.reopen(false)?;
             if let Some(at) = previous {
                 self.read_inner(at, token)?;
                 if self.current.as_ref().map(|(pts, _)| *pts) != Some(at) {
@@ -708,21 +664,15 @@ impl VideoReader {
     }
 
     fn read_inner(&mut self, at: u64, token: &CancellationToken) -> Result<()> {
-        if let Some(webcam) = &mut self.webcam {
-            let image = webcam.frame_at(at / 1000, token)?;
-            self.webcam_overlay
-                .prepare(image.as_deref(), webcam.style(), self.source.canvas());
-        }
+        // Don't seek back into an empty edit for each leading playback slot.
+        let at = at.max(self.first_picture_us);
         if self.needs_seek(at) {
             // Animation frames depend on previous disposal/composition state.
-            if self.source.config.format.is_animated_image() && self.source.metadata.is_none() {
-                *self = Self::open(self.source.clone(), self.hardware)?;
+            if self.source.config.format.is_animated_image() {
+                self.reopen(self.hardware)?;
             } else {
                 self.input
-                    .seek(
-                        (at as i64 - self.source_offset_us).max(0),
-                        ..(at as i64 - self.source_offset_us).max(0),
-                    )
+                    .seek(at as i64, ..at as i64)
                     .map_err(media_error)?;
                 self.decoder.decoder.flush();
                 self.input_eof = false;
@@ -794,55 +744,33 @@ impl VideoReader {
             .as_ref()
             .ok_or_else(|| media_error("no current frame"))?
             .1;
-        let frame = if self.source.hdr {
-            self.tone_mapper.convert(frame)?
-        } else {
-            frame
-        };
-        if self
-            .scaler
-            .as_ref()
-            .is_none_or(|s| s.input().format != frame.format())
-        {
-            self.scaler = Some(
-                ffmpeg::software::scaling::Context::get(
-                    frame.format(),
-                    frame.width(),
-                    frame.height(),
-                    ffmpeg::format::Pixel::RGBA,
-                    frame.width(),
-                    frame.height(),
-                    ffmpeg::software::scaling::Flags::BILINEAR,
-                )
-                .map_err(media_error)?,
-            );
-            let scaler = self.scaler.as_mut().unwrap();
-            unsafe {
-                let coefficients = ffmpeg::ffi::sws_getCoefficients(frame.color_space() as i32);
-                let status = ffmpeg::ffi::sws_setColorspaceDetails(
-                    scaler.as_mut_ptr(),
-                    coefficients,
-                    i32::from(
-                        crate::hdr::is_rgb(frame.format())
-                            || frame.color_range() == ffmpeg::color::Range::JPEG,
-                    ),
-                    coefficients,
-                    1,
-                    0,
-                    1 << 16,
-                    1 << 16,
-                );
-                if status < 0 {
-                    return Err(media_error(ffmpeg::Error::from(status)));
-                }
-            }
+        let (width, height) = self.source.canvas();
+        if frame.width() < width || frame.height() < height {
+            return Err(media_error(
+                "decoded picture is smaller than the recording canvas",
+            ));
         }
-        self.scaler
-            .as_mut()
-            .unwrap()
-            .run(frame, &mut self.converted)
-            .map_err(media_error)?;
-        Ok(())
+        self.scaler.convert(
+            frame,
+            &mut self.converted,
+            (frame.width(), frame.height()),
+            ffmpeg::software::scaling::Flags::BILINEAR,
+        )
+    }
+
+    /// Borrow tightly packed decoded rows, copying only when the coded stride
+    /// includes padding. The caller may paint a timer before resizing.
+    fn packed_rgba<'a>(&'a mut self, scratch: &'a mut RasterBuffer) -> &'a mut [u8] {
+        let (width, height) = self.source.canvas();
+        let row = width as usize * 4;
+        let len = row * height as usize;
+        if self.converted.stride(0) == row {
+            &mut self.converted.data_mut(0)[..len]
+        } else {
+            scratch.resize_for_overwrite(len);
+            self.copy_prepared_rgba(scratch);
+            scratch
+        }
     }
 
     fn copy_prepared_rgba(&self, pixels: &mut [u8]) {
@@ -853,11 +781,6 @@ impl VideoReader {
             pixels[y * len..(y + 1) * len]
                 .copy_from_slice(&self.converted.data(0)[y * stride..y * stride + len]);
         }
-        self.webcam_overlay
-            .draw_to(&mut snow_recording_effects::surface::RgbaSurface {
-                pixels,
-                dimensions: (width, height),
-            });
     }
 }
 
@@ -868,8 +791,10 @@ pub use audio::AudioReader;
 mod tests {
     use super::*;
     use crate::StreamingEncoder;
-    use crate::{ExportExecutionMode, ExportFormat, SoftwareH264Priority};
-    use snow_recording_model::{VideoCodec, VideoEncodeConfig, VideoEncodingSpeed};
+    use crate::{ExportExecutionMode, ExportFormat};
+    use snow_recording_model::{
+        PlaybackOverlay, VideoCodec, VideoEncodeConfig, VideoEncodingSpeed,
+    };
 
     fn fixture(directory: &Path, format: ExportFormat) -> StreamingEncoderConfig {
         StreamingEncoderConfig {
@@ -879,9 +804,7 @@ mod tests {
             height: 24,
             fps: 10,
             codec: VideoCodec::H264,
-            prefer_hardware_h264: false,
             execution_mode: ExportExecutionMode::SoftwareOnly,
-            software_h264_priority: SoftwareH264Priority::X264First,
             video: VideoEncodeConfig {
                 quality: 100,
                 speed: VideoEncodingSpeed::UltraFast,
@@ -900,6 +823,21 @@ mod tests {
             .encoder
             .as_ref()
             .unwrap()
+    }
+
+    fn artifact_with_preset(
+        plan: ClipExportPlan,
+        preset: &crate::presets::AppliedPreset,
+    ) -> ClipExportArtifact {
+        let name = preset.encoder_name();
+        ClipExportArtifact {
+            plan,
+            video: Some(options::EncodedVideo {
+                name: name.to_owned(),
+                hardware: !matches!(name, "libx264" | "libx265"),
+                applied_preset: Some(preset.clone()),
+            }),
+        }
     }
 
     // A capture can contain frequent intra pictures (e.g. around recovery boundaries).
@@ -969,7 +907,7 @@ mod tests {
             }
         }
         encoder.finish_at_duration_ms(563).unwrap();
-        let source = Arc::new(ClipSource::open(&config.output_path, Some(config.clone())).unwrap());
+        let source = Arc::new(ClipSource::open(&config.output_path, config.clone()).unwrap());
         let full = source.range(0, source.frame_count()).unwrap();
         let plan = |speed: Option<VideoEncodingSpeed>, range| {
             ClipExportPlan::new(
@@ -993,10 +931,7 @@ mod tests {
         let disabled_cut = plan(None, cut_range);
         let compact_cut = plan(Some(VideoEncodingSpeed::VeryFast), cut_range);
         assert!(!compact_cut.same_output(&disabled_cut));
-        let disabled_artifact = ClipExportArtifact {
-            plan: disabled_cut,
-            applied_preset: Some(base.clone()),
-        };
+        let disabled_artifact = artifact_with_preset(disabled_cut, base);
         assert!(!disabled_artifact.matches(&compact_cut));
         let upgrade = plan(Some(VideoEncodingSpeed::Medium), full);
         assert!(upgrade.is_preset_upgrade());
@@ -1050,6 +985,38 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let audio = read_packets(&config.output_path);
+        let overlay = ClipExportPlan::new(
+            source.clone(),
+            full,
+            &ClipExportOptions {
+                playback_overlay: PlaybackOverlay::ProgressBar {
+                    rgba: [255; 4],
+                    height: 4,
+                },
+                export_preset: ClipExportPreset::HigherEffort(VideoEncodingSpeed::Medium),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!overlay.reuses_source() && !overlay.is_preset_upgrade());
+        assert!(!overlay.same_output(&upgrade));
+        let overlay_path = dir.path().join("overlay.mp4");
+        let cancel = CancellationToken::default();
+        assert!(
+            overlay
+                .clone()
+                .export(&overlay_path, &cancel, |_| cancel.cancel())
+                .is_err()
+        );
+        assert!(!overlay_path.exists());
+        overlay
+            .export(&overlay_path, &Default::default(), |_| {})
+            .unwrap();
+        let rendered = ClipSource::open(&overlay_path, config.clone()).unwrap();
+        assert!(encoder_preset(&rendered).matches_tier(VideoEncodingSpeed::Medium));
+        assert_eq!(rendered.duration_us, source.duration_us);
+        assert_eq!(read_packets(&overlay_path), audio);
+        assert_eq!(std::fs::read(&config.output_path).unwrap(), original);
         let cut = plan(
             Some(VideoEncodingSpeed::Medium),
             source.range(1, 3).unwrap(),
@@ -1059,7 +1026,7 @@ mod tests {
         cut.clone()
             .export(&edited_path, &Default::default(), |_| {})
             .unwrap();
-        let edited = ClipSource::open(&edited_path, Some(config.clone())).unwrap();
+        let edited = ClipSource::open(&edited_path, config.clone()).unwrap();
         assert_eq!(
             edited.original_video.as_ref().unwrap().display_matrix,
             Some(matrix)
@@ -1075,14 +1042,14 @@ mod tests {
         upgrade
             .upgrade_original(&Default::default(), |_| {})
             .unwrap();
-        let result = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+        let result = ClipSource::open(&config.output_path, config.clone()).unwrap();
         assert_eq!(
             result.original_video.as_ref().unwrap().display_matrix,
             Some(matrix)
         );
         assert_eq!(
             result.original_video.as_ref().unwrap().export_preset,
-            Some(VideoEncodingSpeed::Medium as u8)
+            Some(VideoEncodingSpeed::Medium)
         );
         assert!(with_medium(result.clone(), full).reuses_source());
         assert!(encoder_preset(&result).higher_than(base));
@@ -1109,7 +1076,7 @@ mod tests {
             .unwrap();
         encoder.finish_at_pts(1).unwrap();
         let original = std::fs::read(&config.output_path).unwrap();
-        let source = Arc::new(ClipSource::open(&config.output_path, Some(config.clone())).unwrap());
+        let source = Arc::new(ClipSource::open(&config.output_path, config.clone()).unwrap());
         let range = source.range(0, source.frame_count()).unwrap();
         let plan = ClipExportPlan::new(
             source,
@@ -1142,7 +1109,7 @@ mod tests {
             .push_rgba_frame_at_pts(0, &[50; 32 * 24 * 4])
             .unwrap();
         encoder.finish_at_pts(3).unwrap();
-        let source = Arc::new(ClipSource::open(&config.output_path, Some(config.clone())).unwrap());
+        let source = Arc::new(ClipSource::open(&config.output_path, config.clone()).unwrap());
         let range = source.range(0, source.frame_count()).unwrap();
         let upgrade = ClipExportPlan::new(
             source,
@@ -1160,23 +1127,20 @@ mod tests {
         let trim =
             crate::playback::ClipExportTask::start_delivery(upgrade.clone(), copy.clone(), true)
                 .unwrap();
-        let render = crate::DeferredRenderTask::start_upgrade(upgrade).unwrap();
+        let render = crate::playback::ClipExportTask::start_upgrade(upgrade).unwrap();
         let started = std::time::Instant::now();
         loop {
             let trim_progress = trim.snapshot();
             let render_progress = render.snapshot();
-            if trim_progress.state != 0
-                && render_progress.state != crate::DeferredRenderState::Running
-            {
+            if trim_progress.state != 0 && render_progress.state != 0 {
                 assert_eq!(trim_progress.state, 3);
-                assert_eq!(render_progress.state, crate::DeferredRenderState::Failed);
+                assert_eq!(render_progress.state, 3);
                 assert!(trim_progress.source_changed && render_progress.source_changed);
                 break;
             }
             assert!(started.elapsed() < std::time::Duration::from_secs(10));
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert!(matches!(render.wait(), Err(Error::SourceChanged)));
         assert!(!copy.exists() && !config.output_path.exists());
     }
 
@@ -1189,7 +1153,7 @@ mod tests {
             .push_rgba_frame_at_pts(0, &[32; 32 * 24 * 4])
             .unwrap();
         encoder.finish_at_pts(3).unwrap();
-        let source = Arc::new(ClipSource::open(&config.output_path, Some(config.clone())).unwrap());
+        let source = Arc::new(ClipSource::open(&config.output_path, config.clone()).unwrap());
         let range = source.range(0, source.frame_count()).unwrap();
         let plan = ClipExportPlan::new(
             source,
@@ -1261,6 +1225,130 @@ mod tests {
         assert_eq!(std::fs::read(&saved).unwrap(), bytes);
     }
 
+    fn chroma_stripe(config: &StreamingEncoderConfig) -> ffmpeg::frame::Video {
+        use ffmpeg::format::Pixel;
+        // A single Cb column exposes any horizontal shift from a YUV -> RGB -> YUV round trip.
+        let mut frame = ffmpeg::frame::Video::new(Pixel::YUV420P, config.width, config.height);
+        frame.data_mut(0).fill(126);
+        frame.data_mut(1).fill(128);
+        frame.data_mut(2).fill(128);
+        let stride = frame.stride(1);
+        for row in frame.data_mut(1).chunks_exact_mut(stride) {
+            row[32] = 176;
+        }
+        frame
+    }
+
+    #[test]
+    fn playback_export_preserves_chroma_strokes_outside_the_overlay() {
+        use ffmpeg::color::TransferCharacteristic;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = fixture(dir.path(), ExportFormat::Mp4);
+        (config.width, config.height) = (320, 192);
+        config.video.speed = VideoEncodingSpeed::VeryFast;
+        let mut encoder = StreamingEncoder::create(config.clone()).unwrap();
+        let frame = chroma_stripe(&config);
+        encoder.push_prepared_video_frame_at_pts(0, frame).unwrap();
+        encoder.finish_at_pts(5).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
+        let token = CancellationToken::default();
+        let progress = PlaybackOverlay::ProgressBar {
+            height: 7,
+            rgba: [22, 119, 255, 255],
+        };
+        for (name, playback_overlay) in [
+            ("progress", progress),
+            #[cfg(any(windows, target_os = "macos"))]
+            ("timer", PlaybackOverlay::PlaybackTime { rgba: [255; 4] }),
+        ] {
+            let output = dir.path().join(format!("{name}.mp4"));
+            let options = ClipExportOptions {
+                playback_overlay,
+                ..Default::default()
+            };
+            source
+                .export_with_options(
+                    source.range(0, 5).unwrap(),
+                    &options,
+                    &output,
+                    &token,
+                    |_| {},
+                )
+                .unwrap();
+            let clip = ClipSource::open(&output, config.clone()).unwrap();
+            assert_eq!(clip.frame_count(), 5);
+            let mut reader = VideoReader::open(clip, false).unwrap();
+            for at in [0, 200_000, 400_000] {
+                reader.read(at, &token).unwrap();
+                let decoded = reader.current_frame().unwrap();
+                assert_eq!(
+                    decoded.color_transfer_characteristic(),
+                    TransferCharacteristic::BT709
+                );
+                assert_eq!(decoded.chroma_location(), ffmpeg::chroma::Location::Left);
+                let stripe = &decoded.data(1)[31..34];
+                for (&sample, expected) in stripe.iter().zip([128, 176, 128]) {
+                    assert!(
+                        sample.abs_diff(expected) <= 3,
+                        "{name} at {at} changed Cb samples {stripe:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ordinary_srgb_trim_preserves_left_sited_chroma() {
+        use ffmpeg::format::Pixel;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = fixture(dir.path(), ExportFormat::Mp4);
+        (config.width, config.height) = (320, 192);
+        config.video.speed = VideoEncodingSpeed::VeryFast;
+        let mut encoder = StreamingEncoder::builder(config.clone())
+            .srgb_input()
+            .create()
+            .unwrap();
+        assert_eq!(encoder.input_pixel_format(), Pixel::YUV420P);
+        let frame = chroma_stripe(&config);
+        for pts in 0..4 {
+            encoder
+                .push_prepared_video_frame_ref_at_pts(pts, &frame)
+                .unwrap();
+        }
+        encoder.finish_at_pts(4).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
+        let token = CancellationToken::default();
+        let output = dir.path().join("trim.mp4");
+        source
+            .export(source.range(1, 4).unwrap(), &output, &token, |_| {})
+            .unwrap();
+        let trimmed = ClipSource::open(&output, config).unwrap();
+        let mut reader = VideoReader::open(trimmed, false).unwrap();
+        reader.read(0, &token).unwrap();
+        let decoded = reader.current_frame().unwrap();
+        assert_eq!(
+            decoded.color_transfer_characteristic(),
+            ffmpeg::color::TransferCharacteristic::IEC61966_2_1
+        );
+        assert_eq!(decoded.chroma_location(), ffmpeg::chroma::Location::Left);
+        assert_eq!(decoded.format(), Pixel::YUV420P);
+        let stripe = &decoded.data(1)[31..34];
+        for (&sample, expected) in stripe.iter().zip([128, 176, 128]) {
+            assert!(
+                sample.abs_diff(expected) <= 3,
+                "trimmed Cb samples {stripe:?}"
+            );
+        }
+        let mut rgba = Vec::new();
+        reader.copy_rgba(&mut rgba).unwrap();
+        let blue = [63, 64, 65].map(|x: usize| rgba[4 * x + 2]);
+        assert!(
+            blue[0].abs_diff(blue[2]) <= 6 && blue[1] > blue[0].saturating_add(30),
+            "preview blue samples {blue:?}"
+        );
+    }
+
     #[test]
     fn compact_trim_budgets_busy_excerpt_and_preserves_srgb() {
         let dir = tempfile::tempdir().unwrap();
@@ -1286,7 +1374,7 @@ mod tests {
             encoder.push_rgba_frame_at_pts(pts, &rgba).unwrap();
         }
         encoder.finish_at_pts(410).unwrap();
-        let source = Arc::new(ClipSource::open(&config.output_path, Some(config.clone())).unwrap());
+        let source = Arc::new(ClipSource::open(&config.output_path, config.clone()).unwrap());
         let options = ClipExportOptions {
             export_preset: ClipExportPreset::HigherEffort(VideoEncodingSpeed::Medium),
             ..Default::default()
@@ -1305,12 +1393,19 @@ mod tests {
         assert!(rate(&busy) > rate(&quiet));
         let disabled = plan(busy.range, &ClipExportOptions::default());
         assert!(disabled.trim_encoding(&config, &token).unwrap().is_none());
+        #[cfg(target_os = "macos")]
+        {
+            let ordinary = dir.path().join("ordinary-trim.mp4");
+            disabled.export(&ordinary, &token, |_| {}).unwrap();
+            let trimmed = ClipSource::open(&ordinary, config.clone()).unwrap();
+            assert!(trimmed.original_video.unwrap().srgb);
+        }
         let mut resized = config.clone();
         resized.width /= 2;
         assert!(busy.trim_encoding(&resized, &token).unwrap().is_none());
         let output = dir.path().join("trim.mp4");
         quiet.clone().export(&output, &token, |_| {}).unwrap();
-        let trimmed = ClipSource::open(&output, Some(config.clone())).unwrap();
+        let trimmed = ClipSource::open(&output, config.clone()).unwrap();
         assert!(trimmed.original_video.unwrap().srgb);
         assert_eq!(trimmed.duration_us, quiet.range.duration_us());
 
@@ -1324,42 +1419,25 @@ mod tests {
                 },
             )
         };
-        let previous = ClipExportArtifact {
-            plan: high(VideoEncodingSpeed::VerySlow),
-            applied_preset: crate::presets::AppliedPreset::parse("hevc_videotoolbox:2"),
-        };
-        assert!(previous.matches(&high(VideoEncodingSpeed::VerySlow)));
-        assert!(!previous.matches(&high(VideoEncodingSpeed::Placebo)));
+        for (encoder, equivalent) in [
+            ("hevc_videotoolbox:2", true),
+            ("h264_mf:1", true),
+            ("h264_nvenc:6", false),
+        ] {
+            let previous = artifact_with_preset(
+                high(VideoEncodingSpeed::VerySlow),
+                &crate::presets::AppliedPreset::parse(encoder).unwrap(),
+            );
+            assert!(previous.matches(&high(VideoEncodingSpeed::VerySlow)));
+            assert_eq!(
+                previous.matches(&high(VideoEncodingSpeed::Placebo)),
+                equivalent
+            );
+        }
     }
 
     #[test]
-    fn compact_quality_checks_late_pictures_and_cancellation() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut config = fixture(directory.path(), ExportFormat::Mp4);
-        let mut write = |name: &str, last: u8| {
-            config.output_path = directory.path().join(name);
-            let mut encoder = StreamingEncoder::create(config.clone()).unwrap();
-            for (pts, value) in [(0, 32), (4, 32), (8, last)] {
-                encoder
-                    .push_rgba_frame_at_pts(pts, &[value; 32 * 24 * 4])
-                    .unwrap();
-            }
-            encoder.finish_at_pts(10).unwrap();
-            ClipSource::open(&config.output_path, Some(config.clone())).unwrap()
-        };
-        let source = write("reference.mp4", 224);
-        let other = write("other.mp4", 32);
-        let token = CancellationToken::default();
-        assert!(compact::meets_quality(&source, &source.path, &token, |_| {}).unwrap());
-        assert!(!compact::meets_quality(&source, &other.path, &token, |_| {}).unwrap());
-        assert!(matches!(
-            compact::meets_quality(&source, &source.path, &token, |_| token.cancel()),
-            Err(Error::ExportCanceled)
-        ));
-    }
-
-    #[test]
-    fn maximum_keeps_original_when_smaller_encodes_damage_detail() {
+    fn maximum_uses_one_compact_pass_and_publishes_the_smaller_video() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = fixture(dir.path(), ExportFormat::Mp4);
         (config.width, config.height, config.fps) = (256, 144, 30);
@@ -1375,7 +1453,7 @@ mod tests {
         }
         encoder.finish_at_pts(20).unwrap();
         let original = std::fs::read(&config.output_path).unwrap();
-        let source = Arc::new(ClipSource::open(&config.output_path, Some(config.clone())).unwrap());
+        let source = Arc::new(ClipSource::open(&config.output_path, config.clone()).unwrap());
         let full = source.range(0, source.frame_count()).unwrap();
         let plan = |speed| {
             ClipExportPlan::new(
@@ -1389,28 +1467,117 @@ mod tests {
             .unwrap()
         };
         let token = CancellationToken::default();
-        let ordinary = dir.path().join("ordinary.mp4");
-        plan(VideoEncodingSpeed::VerySlow)
-            .export(&ordinary, &token, |_| {})
-            .unwrap();
-        assert!(ordinary.metadata().unwrap().len() < original.len() as u64);
-        assert!(!compact::meets_quality(&source, &ordinary, &token, |_| {}).unwrap());
-        let output = dir.path().join("maximum.mp4");
-        let mut previous = 0.0;
-        let outcome = plan(VideoEncodingSpeed::Placebo)
-            .deliver(&output, false, &token, |progress| {
-                assert!(progress >= previous);
-                previous = progress;
-            })
-            .unwrap();
-        assert!(matches!(outcome, ClipExportOutcome::ReusedSource));
-        assert!(!output.exists());
+        for preset in [VideoEncodingSpeed::VerySlow, VideoEncodingSpeed::Placebo] {
+            let output = dir.path().join(format!("{preset:?}.mp4"));
+            let mut progress = Vec::new();
+            let outcome = plan(preset)
+                .deliver(&output, false, &token, |value| progress.push(value))
+                .unwrap();
+            assert!(matches!(outcome, ClipExportOutcome::Written(_)));
+            assert!(output.metadata().unwrap().len() < original.len() as u64);
+            let result = ClipSource::open(&output, config.clone()).unwrap();
+            assert!(encoder_preset(&result).matches_tier(preset));
+            let input = ffmpeg::format::input(&output).unwrap();
+            assert_eq!(
+                input
+                    .streams()
+                    .best(ffmpeg::media::Type::Video)
+                    .unwrap()
+                    .frames(),
+                20
+            );
+            assert!(progress.windows(2).all(|v| v[0] <= v[1]));
+            assert_eq!(progress.last(), Some(&100.0));
+        }
         assert_eq!(std::fs::read(&config.output_path).unwrap(), original);
+
+        // Automatic replacement keeps the configured quality. On high-entropy
+        // input, a forced bitrate cap can exhaust the buffer halfway through.
+        let reference = dir.path().join("reference.mp4");
+        std::fs::write(&reference, original).unwrap();
+        let open = |path: &Path| {
+            let clip = ClipSource::open(path, config.clone()).unwrap();
+            VideoReader::open(clip, false).unwrap()
+        };
+        plan(VideoEncodingSpeed::Placebo)
+            .upgrade_original(&token, |_| {})
+            .unwrap();
+        let (mut before, mut after) = (open(&reference), open(&config.output_path));
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for i in 0..20 {
+            let at = source.boundary(i);
+            before.read(at, &token).unwrap();
+            after.read(at, &token).unwrap();
+            before.copy_rgba(&mut a).unwrap();
+            after.copy_rgba(&mut b).unwrap();
+            // This grayscale fixture needs only one channel. Bound gross detail
+            // loss without tying the test to exact bytes from one x264 version.
+            let squared_error: u64 = a
+                .iter()
+                .zip(&b)
+                .step_by(4)
+                .map(|(x, y)| u64::from(x.abs_diff(*y)).pow(2))
+                .sum();
+            assert!(squared_error <= 8 * 8 * (a.len() / 4) as u64, "picture {i}");
+        }
     }
 
     #[test]
-    fn software_fallback_cache_respects_the_new_base_preset() {
-        use VideoEncodingSpeed::{Medium, UltraFast, VeryFast, VerySlow};
+    fn full_mp4_reuses_only_known_base_preset_aliases() {
+        use VideoEncodingSpeed::{Medium, Placebo, UltraFast, VeryFast, VerySlow};
+        let dir = tempfile::tempdir().unwrap();
+        let config = fixture(dir.path(), ExportFormat::Mp4);
+        let mut encoder = StreamingEncoder::create(config.clone()).unwrap();
+        encoder
+            .push_rgba_frame_at_pts(0, &[32; 32 * 24 * 4])
+            .unwrap();
+        encoder.finish_at_pts(3).unwrap();
+        let mut capture = ClipSource::open(&config.output_path, config.clone()).unwrap();
+        capture.config.execution_mode = ExportExecutionMode::HardwarePreferred;
+        let full = capture.range(0, capture.frame_count()).unwrap();
+        for (name, base, target, alias) in [
+            ("h264_amf:0", VeryFast, UltraFast, true),
+            ("h264_mf:1", VerySlow, Placebo, true),
+            ("h264_videotoolbox:2", Placebo, VerySlow, true),
+            ("h264_videotoolbox:11", Medium, Placebo, true),
+            ("h264_nvenc:6", VerySlow, Placebo, false),
+            ("libx264:8", VerySlow, Placebo, false),
+            ("unknown", VerySlow, Placebo, false),
+        ] {
+            capture.config.video.speed = base;
+            capture.original_video.as_mut().unwrap().encoder =
+                crate::presets::AppliedPreset::parse(name);
+            let mut config = capture.config.clone();
+            config.video.speed = target;
+            let plan = |export_preset| {
+                ClipExportPlan::from_config(
+                    Arc::new(capture.clone()),
+                    full,
+                    config.clone(),
+                    &ClipExportOptions {
+                        export_preset,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            };
+            assert_eq!(
+                plan(ClipExportPreset::Disabled).reuses_source(),
+                alias,
+                "{name}"
+            );
+            // Even an alias needs the first requested compact pass.
+            assert_eq!(
+                plan(ClipExportPreset::HigherEffort(target)).is_preset_upgrade(),
+                alias,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn hardware_and_software_fallback_cache_respect_the_new_base_preset() {
+        use VideoEncodingSpeed::{Medium, Placebo, UltraFast, VeryFast, VerySlow};
 
         let directory = tempfile::tempdir().unwrap();
         let mut config = fixture(directory.path(), ExportFormat::Mp4);
@@ -1419,11 +1586,10 @@ mod tests {
             .push_rgba_frame_at_pts(0, &[32; 32 * 24 * 4])
             .unwrap();
         encoder.finish_at_pts(3).unwrap();
-        let source = Arc::new(ClipSource::open(&config.output_path, Some(config.clone())).unwrap());
+        let source = Arc::new(ClipSource::open(&config.output_path, config.clone()).unwrap());
         let range = source.range(0, 2).unwrap();
-        config.prefer_hardware_h264 = true;
         config.execution_mode = ExportExecutionMode::HardwarePreferred;
-        let plan = |base| {
+        let plan = |base, export_preset| {
             let mut config = config.clone();
             config.video.speed = base;
             ClipExportPlan::from_config(
@@ -1431,18 +1597,35 @@ mod tests {
                 range,
                 config,
                 &ClipExportOptions {
-                    export_preset: ClipExportPreset::HigherEffort(Medium),
+                    export_preset,
                     ..Default::default()
                 },
             )
             .unwrap()
         };
-        let artifact = ClipExportArtifact {
-            plan: plan(VeryFast),
-            applied_preset: crate::presets::AppliedPreset::parse("libx264:5"),
-        };
-        assert!(artifact.matches(&plan(UltraFast)));
-        assert!(!artifact.matches(&plan(VerySlow)));
+        let compact = ClipExportPreset::HigherEffort(Medium);
+        for encoder in ["libx264:5", "h264_nvenc:4", "h264_amf:1"] {
+            let artifact = artifact_with_preset(
+                plan(VeryFast, compact),
+                &crate::presets::AppliedPreset::parse(encoder).unwrap(),
+            );
+            assert!(artifact.matches(&plan(UltraFast, compact)));
+            assert!(!artifact.matches(&plan(VerySlow, compact)));
+        }
+        let disabled = ClipExportPreset::Disabled;
+        let artifact = artifact_with_preset(
+            plan(VerySlow, disabled),
+            &crate::presets::AppliedPreset::parse("h264_mf:2").unwrap(),
+        );
+        assert!(artifact.matches(&plan(Placebo, disabled)));
+        assert!(!artifact.matches(&plan(Medium, disabled)));
+        assert!(!artifact.matches(&plan(Placebo, compact)));
+        let capped = artifact_with_preset(
+            plan(VerySlow, compact),
+            &crate::presets::AppliedPreset::parse("h264_mf:1").unwrap(),
+        );
+        assert!(capped.matches(&plan(VerySlow, ClipExportPreset::HigherEffort(Placebo))));
+        assert!(!capped.matches(&plan(VerySlow, disabled)));
     }
 
     #[test]
@@ -1519,54 +1702,81 @@ mod tests {
             assert_eq!(original.0 > 0, frames[0] > 0);
             assert_eq!(original.3.len(), frames.len());
             assert_eq!(original.2.map(|(start, _)| start), with_audio.then_some(0));
-            let source =
-                Arc::new(ClipSource::open(&config.output_path, Some(config.clone())).unwrap());
+            let source = Arc::new(ClipSource::open(&config.output_path, config.clone()).unwrap());
             let duration_ms = original.4 as u64 / 1000;
-            if with_audio {
-                assert!(duration_ms > source.duration_us / 1000);
-            }
+            assert_eq!(source.duration_us, original.1 as u64);
             let range = source.range(0, source.frame_count()).unwrap();
-            let plan = ClipExportPlan::new(
-                source,
-                range,
-                &ClipExportOptions {
-                    export_preset: ClipExportPreset::HigherEffort(VideoEncodingSpeed::Medium),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            assert!(plan.is_preset_upgrade());
-            let maximum = ClipExportPlan::new(
-                plan.source.clone(),
-                plan.range,
-                &ClipExportOptions {
-                    export_preset: ClipExportPreset::HigherEffort(VideoEncodingSpeed::Placebo),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            for (preset, request) in [
-                (VideoEncodingSpeed::Medium, &plan),
-                (VideoEncodingSpeed::Placebo, &maximum),
+            let plan = |preset| {
+                ClipExportPlan::new(
+                    source.clone(),
+                    range,
+                    &ClipExportOptions {
+                        export_preset: ClipExportPreset::HigherEffort(preset),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            };
+            for preset in [
+                VideoEncodingSpeed::UltraFast,
+                VideoEncodingSpeed::Medium,
+                VideoEncodingSpeed::Placebo,
             ] {
+                let request = plan(preset);
+                assert!(request.is_preset_upgrade());
                 let copy = dir.path().join(format!("upgraded-{preset:?}.mp4"));
-                request
-                    .clone()
-                    .export(&copy, &Default::default(), |_| {})
-                    .unwrap();
+                request.export(&copy, &Default::default(), |_| {}).unwrap();
                 assert_eq!(read_timing(&copy), original);
-                let reopened = ClipSource::open(&copy, Some(config.clone())).unwrap();
+                let reopened = ClipSource::open(&copy, config.clone()).unwrap();
+                let video = reopened.original_video.unwrap();
+                assert_eq!(video.export_preset, Some(preset));
                 assert_eq!(
-                    reopened.original_video.unwrap().export_preset,
-                    Some(preset as u8)
+                    video.export_base,
+                    (config.video.speed > preset).then_some(config.video.speed)
                 );
             }
-            let task = crate::DeferredRenderTask::start_upgrade(plan).unwrap();
-            assert_eq!(task.snapshot().duration_ms, duration_ms);
-            assert_eq!(task.wait().unwrap().duration_ms, duration_ms);
+            let task =
+                crate::playback::ClipExportTask::start_upgrade(plan(VideoEncodingSpeed::Medium))
+                    .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while task.snapshot().state == 0 {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(task.snapshot().state, 1);
+            assert_eq!(plan(VideoEncodingSpeed::Medium).duration_ms(), duration_ms);
             assert_eq!(read_timing(&config.output_path), original);
-            let result = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+            let result = ClipSource::open(&config.output_path, config.clone()).unwrap();
             assert!(encoder_preset(&result).matches_tier(VideoEncodingSpeed::Medium));
+        }
+    }
+
+    #[test]
+    fn mp4_clip_targets_preserve_the_requested_execution_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(still_recording(dir.path(), 128, 128));
+        let range = source.range(0, source.frame_count()).unwrap();
+        for mode in [
+            ExportExecutionMode::HardwareOnly,
+            ExportExecutionMode::HardwarePreferred,
+            ExportExecutionMode::SoftwareOnly,
+        ] {
+            let options = ClipExportOptions {
+                target: Some(ClipExportTarget {
+                    format: ExportFormat::Mp4,
+                    maximum_size: (64, 64),
+                    fps: source.config.fps,
+                    codec: source.config.codec,
+                    video: source.config.video,
+                    execution_mode: mode,
+                    loop_images: false,
+                    audio_bitrate_kbps: 160,
+                }),
+                ..Default::default()
+            };
+            let plan = ClipExportPlan::new(source.clone(), range, &options).unwrap();
+            assert!(!plan.reuses_source());
+            assert_eq!(plan.config.execution_mode, mode);
         }
     }
 
@@ -1580,7 +1790,7 @@ mod tests {
             .push_rgba_frame_at_pts(0, &[50; 32 * 24 * 4])
             .unwrap();
         encoder.finish_at_pts(3).unwrap();
-        let source = Arc::new(ClipSource::open(&config.output_path, Some(config.clone())).unwrap());
+        let source = Arc::new(ClipSource::open(&config.output_path, config.clone()).unwrap());
         let range = source.range(0, source.frame_count()).unwrap();
         let mut target = ClipExportTarget {
             format: config.format,
@@ -1588,7 +1798,7 @@ mod tests {
             fps: config.fps,
             codec: config.codec,
             video: config.video,
-            hardware: config.prefer_hardware_h264,
+            execution_mode: config.execution_mode,
             loop_images: config.loop_animated_images,
             audio_bitrate_kbps: 160,
         };
@@ -1638,6 +1848,7 @@ mod tests {
             panic!("the selected base preset requires a render");
         };
         assert!(result.matches(&render));
+        assert_eq!(result.opened_video_encoder(), Some(("libx264", false)));
         let competing = dir.path().join("competing.mp4");
         let mut started = false;
         let result = render.deliver(&competing, false, &Default::default(), |_| {
@@ -1648,7 +1859,7 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(std::fs::read(competing).unwrap(), b"another writer");
-        let result = ClipSource::open(&output, Some(config)).unwrap();
+        let result = ClipSource::open(&output, config).unwrap();
         assert!(encoder_preset(&result).matches_tier(VideoEncodingSpeed::Medium));
     }
 
@@ -1661,14 +1872,13 @@ mod tests {
         let mut config = fixture(dir.path(), ExportFormat::Mp4);
         config.width = 320;
         config.height = 240;
-        config.prefer_hardware_h264 = true;
         config.execution_mode = ExportExecutionMode::HardwareOnly;
         let mut encoder = StreamingEncoder::create(config.clone()).unwrap();
         for i in 0..5 {
             push_intra_picture(&mut encoder, &config, i);
         }
         encoder.finish_at_duration_ms(500).unwrap();
-        let source = Arc::new(ClipSource::open(&config.output_path, Some(config.clone())).unwrap());
+        let source = Arc::new(ClipSource::open(&config.output_path, config.clone()).unwrap());
         let captured = encoder_preset(&source);
         assert_eq!(captured.encoder_name(), "h264_videotoolbox");
         let plan = |speed, range| {
@@ -1688,7 +1898,7 @@ mod tests {
         plan(VerySlow, full)
             .export(&upgraded_path, &Default::default(), |_| {})
             .unwrap();
-        let upgraded = ClipSource::open(&upgraded_path, Some(config)).unwrap();
+        let upgraded = ClipSource::open(&upgraded_path, config).unwrap();
         assert!(encoder_preset(&upgraded).higher_than(captured));
         assert_eq!(upgraded.duration_us, source.duration_us);
         let range = source.range(1, 3).unwrap();
@@ -1721,7 +1931,7 @@ mod tests {
                 .unwrap();
         }
         encoder.finish_at_pts(9).unwrap();
-        let source = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
         let range = TrimRange::new(150_000, 650_000, source.duration_us).unwrap();
         let options = ClipExportOptions {
             target: Some(ClipExportTarget {
@@ -1730,7 +1940,7 @@ mod tests {
                 fps: 10,
                 codec: config.codec,
                 video: config.video,
-                hardware: false,
+                execution_mode: ExportExecutionMode::SoftwareOnly,
                 loop_images: false,
                 audio_bitrate_kbps: 128,
             }),
@@ -1741,7 +1951,7 @@ mod tests {
         source
             .export_with_options(range, &options, &output.output_path, &token, |_| {})
             .unwrap();
-        let result = ClipSource::open(&output.output_path, Some(output.clone())).unwrap();
+        let result = ClipSource::open(&output.output_path, output.clone()).unwrap();
         assert_eq!(result.duration_us, 500_000);
         let mut video = VideoReader::open(result, false).unwrap();
         let mut rgba = Vec::new();
@@ -1762,7 +1972,7 @@ mod tests {
                 fps: output.fps,
                 codec: source.config.codec,
                 video: source.config.video,
-                hardware: false,
+                execution_mode: ExportExecutionMode::SoftwareOnly,
                 loop_images: true,
                 audio_bitrate_kbps: 0,
             }),
@@ -1777,7 +1987,7 @@ mod tests {
                 |_| {},
             )
             .unwrap();
-        ClipSource::open(&output.output_path, Some(output.clone())).unwrap()
+        ClipSource::open(&output.output_path, output.clone()).unwrap()
     }
 
     #[test]
@@ -1790,7 +2000,7 @@ mod tests {
             include_bytes!("../tests/fixtures/hevc-alpha.mp4"),
         )
         .unwrap();
-        let source = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
         let output = export_full_clip_as_apng(&source, directory.path());
         assert_eq!(output.canvas(), (64, 64));
         assert_eq!(output.frame_count(), 2);
@@ -1807,6 +2017,53 @@ mod tests {
                     .all(|(index, pixel)| pixel[3] == alpha[(index % 64) / 32]),
                 "unexpected alpha at {timestamp} microseconds"
             );
+        }
+    }
+
+    #[test]
+    fn apng_preserves_partial_alpha_erasures_and_unchanged_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = fixture(directory.path(), ExportFormat::Apng);
+        (config.width, config.height) = (103, 53);
+        let mut encoder = StreamingEncoder::create(config.clone()).unwrap();
+        let mut pixels = [17, 41, 77, 255].repeat(103 * 53);
+        let mut expected = Vec::new();
+        // Cover the last partial block, two far corners with transparent
+        // gaps, identical frames, and an erasure followed by a repaint.
+        for (i, color) in [
+            [0, 0, 0, 0],
+            [88, 66, 44, 128],
+            [88, 66, 44, 128],
+            [0, 0, 0, 0],
+            [11, 44, 99, 255],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let center = (25 * 103 + 32) * 4;
+            pixels[center..][..4].copy_from_slice(&color);
+            if i == 3 {
+                let last = pixels.len() - 4;
+                pixels[last..].copy_from_slice(&[33, 44, 55, 128]);
+            }
+            if i == 4 {
+                pixels[..4].fill(255);
+                let last = pixels.len() - 4;
+                pixels[last..].fill(255);
+            }
+            encoder.push_rgba_frame_at_pts(i as u64, &pixels).unwrap();
+            expected.push(pixels.clone());
+        }
+        encoder.finish_at_pts(expected.len() as u64).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
+        let mut reader = VideoReader::open(source, false).unwrap();
+        let mut actual = Vec::new();
+        for (index, rgba) in expected.iter().enumerate() {
+            reader
+                .read(index as u64 * 100_000, &CancellationToken::default())
+                .unwrap();
+            reader.copy_rgba(&mut actual).unwrap();
+            assert!(actual == *rgba, "APNG composition changed at frame {index}");
         }
     }
 
@@ -1838,15 +2095,41 @@ mod tests {
             encoder.push_rgba_frame_at_pts(pts, &pixels).unwrap();
         }
         encoder.finish_at_pts(12).unwrap();
-        let source = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
         let output = export_full_clip_as_apng(&source, directory.path());
         assert_eq!(output.frame_count(), 12);
-        let size = std::fs::metadata(&output.path).unwrap().len();
-        // Twelve sparse frames should fit within two uncompressed RGBA frames.
-        assert!(
-            size < (pixels.len() * 2) as u64,
-            "sparse APNG: {size} bytes"
-        );
+
+        // The first update spans both corners. Check that it blends over the retained
+        // background. Later H.264 frames can also change pixels outside the two patches.
+        let mut input = open_input(&output.path).unwrap();
+        let mut packets = input.packets();
+        let (_, first) = packets.next().unwrap();
+        let (_, update) = packets.next().unwrap();
+        // The demuxer starts each packet with fcTL. Its last two fields are dispose_op
+        // and blend_op, following the 8-byte chunk header and 24 bytes of frame data.
+        let control = |packet: &ffmpeg::Packet| {
+            let data = packet.data().unwrap();
+            assert_eq!(&data[4..8], b"fcTL");
+            (data[32], data[33])
+        };
+        assert_eq!(control(&first).0, 0, "APNG_DISPOSE_OP_NONE");
+        assert_eq!(control(&update).1, 1, "APNG_BLEND_OP_OVER");
+
+        let token = CancellationToken::default();
+        let mut original = VideoReader::open(source, false).unwrap();
+        let mut exported = VideoReader::open(output, false).unwrap();
+        let (mut expected, mut actual) = (Vec::new(), Vec::new());
+        for index in 0..12 {
+            let at = index * 100_000;
+            original.read(at, &token).unwrap();
+            exported.read(at, &token).unwrap();
+            original.copy_rgba(&mut expected).unwrap();
+            exported.copy_rgba(&mut actual).unwrap();
+            assert!(
+                actual == expected,
+                "APNG differs from decoded MP4 at frame {index}"
+            );
+        }
     }
 
     #[test]
@@ -1862,7 +2145,7 @@ mod tests {
                     .unwrap();
             }
             encoder.finish_at_pts(34).unwrap();
-            let clip = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+            let clip = ClipSource::open(&config.output_path, config.clone()).unwrap();
             let token = CancellationToken::default();
             for format in [ExportFormat::Gif, ExportFormat::Apng, ExportFormat::Webp] {
                 let mut output = fixture(directory.path(), format);
@@ -1874,7 +2157,7 @@ mod tests {
                         fps: output.fps,
                         codec: config.codec,
                         video: config.video,
-                        hardware: false,
+                        execution_mode: ExportExecutionMode::SoftwareOnly,
                         loop_images: true,
                         audio_bitrate_kbps: 0,
                     }),
@@ -1888,7 +2171,7 @@ mod tests {
                     |_| {},
                 )
                 .unwrap();
-                let result = ClipSource::open(&output.output_path, Some(output.clone())).unwrap();
+                let result = ClipSource::open(&output.output_path, output.clone()).unwrap();
                 assert_eq!(
                     &*result.boundaries,
                     &[0, 2_500_000, 3_400_000],
@@ -1914,7 +2197,7 @@ mod tests {
                 .unwrap();
         }
         encoder.finish_at_pts(42).unwrap();
-        let source = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
         let mut reader = VideoReader::open(source, false).unwrap();
         let token = CancellationToken::default();
         reader.read(0, &token).unwrap();
@@ -1960,7 +2243,7 @@ mod tests {
                         .1,
                 );
                 let path = retained.join(config.output_path.file_name().unwrap());
-                let source = ClipSource::open(&path, Some(config)).unwrap();
+                let source = ClipSource::open(&path, config).unwrap();
                 assert_eq!(source.duration_us, 100_000);
                 assert_eq!(source.config.fps, 0);
                 assert!(retained.join("timeline.txt").is_file());
@@ -2038,7 +2321,7 @@ mod tests {
                 );
             };
             inspect(&config.output_path);
-            let original = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+            let original = ClipSource::open(&config.output_path, config.clone()).unwrap();
             assert_eq!(original.frame_count(), 1000);
             assert_eq!(original.boundary(137), 137_000);
             for speed in [100, 200] {
@@ -2053,7 +2336,7 @@ mod tests {
                     )
                     .unwrap();
                 inspect(&dest);
-                let clip = ClipSource::open(&dest, Some(config.clone())).unwrap();
+                let clip = ClipSource::open(&dest, config.clone()).unwrap();
                 assert_eq!((clip.config.width, clip.config.height), (0, 0));
                 assert_eq!(clip.duration_us, 800_000 * 100 / u64::from(speed));
                 let mut reader = AudioReader::open(&clip).unwrap();
@@ -2095,7 +2378,7 @@ mod tests {
             }
             encoder.finish_at_pts(90).unwrap();
             let original = std::fs::read(&config.output_path).unwrap();
-            let source = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+            let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
             let destination = directory.path().join("sparse-trim.mp4");
             let token = CancellationToken::default();
             source
@@ -2114,7 +2397,7 @@ mod tests {
                 [0, 15, 45],
                 "{codec:?}: trim must retain sparse picture holds"
             );
-            let trimmed = ClipSource::open(&destination, Some(config.clone())).unwrap();
+            let trimmed = ClipSource::open(&destination, config.clone()).unwrap();
             assert_eq!(trimmed.duration_us, 2_000_000);
             assert_eq!(
                 trimmed.frame_count(),
@@ -2186,7 +2469,7 @@ mod tests {
         encoder.finish_at_duration_ms(3000).unwrap();
         let mut replay_config = config.clone();
         replay_config.audio.clear(); // Match the C API, which receives video options only.
-        let source = ClipSource::open(&config.output_path, Some(replay_config.clone())).unwrap();
+        let source = ClipSource::open(&config.output_path, replay_config.clone()).unwrap();
         let mut input = ffmpeg::format::input(&config.output_path).unwrap();
         let expected_rates: Vec<_> = input
             .streams()
@@ -2221,7 +2504,7 @@ mod tests {
         }
         legacy.write_trailer().unwrap();
         drop(legacy);
-        let legacy_source = ClipSource::open(&legacy_path, Some(replay_config)).unwrap();
+        let legacy_source = ClipSource::open(&legacy_path, replay_config).unwrap();
         for (track, rate) in legacy_source.config.audio.iter().zip(expected_rates) {
             assert_eq!(i64::from(track.bitrate_kbps), rate.clamp(8, 192));
         }
@@ -2243,7 +2526,7 @@ mod tests {
                 .unwrap();
             let mut output_config = config.clone();
             output_config.audio.clear();
-            let trimmed = ClipSource::open(&destination, Some(output_config)).unwrap();
+            let trimmed = ClipSource::open(&destination, output_config).unwrap();
             assert_eq!(trimmed.config.audio[1].channels, 1);
             assert_eq!(trimmed.config.audio[1].title, "Speech");
             assert!(trimmed.config.audio[0].default);
@@ -2287,7 +2570,7 @@ mod tests {
                     .unwrap();
             }
             encoder.finish_at_pts(colors.len() as u64).unwrap();
-            let source = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+            let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
             let token = CancellationToken::default();
             let mut reader = VideoReader::open(source.clone(), false).unwrap();
             let mut pixels = Vec::new();
@@ -2314,7 +2597,7 @@ mod tests {
                         |_| {},
                     )
                     .unwrap();
-                let output = ClipSource::open(&destination, Some(config.clone())).unwrap();
+                let output = ClipSource::open(&destination, config.clone()).unwrap();
                 let mut reader = VideoReader::open(output, false).unwrap();
                 reader.read(0, &token).unwrap();
                 reader.copy_rgba(&mut pixels).unwrap();
@@ -2330,47 +2613,442 @@ mod tests {
         }
     }
 
+    fn still_recording(dir: &Path, width: u32, height: u32) -> ClipSource {
+        let mut config = fixture(dir, ExportFormat::Mp4);
+        (config.width, config.height) = (width, height);
+        let mut encoder = StreamingEncoder::create(config.clone()).unwrap();
+        encoder
+            .push_rgba_frame_at_pts(0, &[40, 40, 40, 255].repeat((width * height) as usize))
+            .unwrap();
+        encoder.finish_at_duration_ms(5000).unwrap();
+        ClipSource::open(&config.output_path, config.clone()).unwrap()
+    }
+
     #[test]
-    fn legacy_matroska_input_remains_decodable_and_trimmable() {
-        // Legacy recordings use this input container. Creating Matroska during
-        // the test would require its intentionally omitted application muxer.
-        let bytes = include_bytes!("../tests/fixtures/legacy-matroska-h264.mkv");
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("legacy.mkv");
-        std::fs::write(&path, bytes).unwrap();
-        let mut config = fixture(directory.path(), ExportFormat::Mp4);
-        config.width = 16;
-        config.height = 16;
-        let source = ClipSource::open(&path, Some(config.clone())).unwrap();
-        assert_eq!((source.config.width, source.config.height), (16, 16));
-        assert_eq!(source.frame_count(), 3);
-        let full = source.range(0, source.frame_count()).unwrap();
+    fn playback_export_keeps_late_pictures_on_the_audio_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = fixture(dir.path(), ExportFormat::Mp4);
+        config.audio.push(crate::StreamingAudioConfig::default());
+        let mut encoder = StreamingEncoder::builder(config.clone())
+            .recoverable()
+            .create()
+            .unwrap();
+        for (pts, gray) in [(3, 50), (7, 130), (9, 210)] {
+            encoder
+                .push_rgba_frame_at_pts(pts, &[gray; 32 * 24 * 4])
+                .unwrap();
+        }
+        encoder
+            .push_audio_track_pcm_i16_at_frame(&config.audio[0].track_id, 0, &[0; 96_000])
+            .unwrap();
+        encoder.finish_at_duration_ms(1000).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
+        assert_eq!(source.frame_count(), 10);
+        assert_eq!(source.range(7, 10).unwrap().start_us, 700_000);
+        let output = dir.path().join("bar.mp4");
+        source
+            .export_with_options(
+                source.range(0, source.frame_count()).unwrap(),
+                &ClipExportOptions {
+                    playback_overlay: PlaybackOverlay::ProgressBar {
+                        rgba: [255, 0, 0, 255],
+                        height: 4,
+                    },
+                    ..Default::default()
+                },
+                &output,
+                &Default::default(),
+                |_| {},
+            )
+            .unwrap();
+        config.output_path = output.clone();
+        let clip = ClipSource::open(&output, config).unwrap();
+        assert_eq!(clip.duration_us, 1_000_000);
+        assert_eq!(clip.config.audio.len(), 1);
+        let mut reader = VideoReader::open(clip, false).unwrap();
+        let mut pixels = vec![];
+        for (at, gray) in [(0, 50), (600_000, 50), (700_000, 130), (900_000, 210)] {
+            reader.read(at, &Default::default()).unwrap();
+            reader.copy_rgba(&mut pixels).unwrap();
+            assert!(pixels[0].abs_diff(gray) < 12, "at {at} got {}", pixels[0]);
+        }
+    }
+
+    #[test]
+    fn animation_canvas_survives_reopening_hevc_with_default_mp4_settings() {
+        for (width, height, speed, coded) in [
+            (319, 239, VideoEncodingSpeed::UltraFast, (320, 240)),
+            (11, 9, VideoEncodingSpeed::UltraFast, (16, 16)),
+            (11, 9, VideoEncodingSpeed::Placebo, (32, 32)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = fixture(dir.path(), ExportFormat::Mp4);
+            (config.width, config.height) = (width, height);
+            config.codec = VideoCodec::H265;
+            config.video.speed = speed;
+            let path = config.output_path.clone();
+            let profile = StreamingEncoderConfig::mp4(path.clone(), 0, 0, config.fps);
+            let mut encoder = StreamingEncoder::builder(config)
+                .pad_animation_canvas()
+                .create()
+                .unwrap();
+            encoder
+                .push_rgba_frame_at_pts(0, &vec![128; (width * height * 4) as usize])
+                .unwrap();
+            encoder.finish_at_duration_ms(500).unwrap();
+
+            let source = ClipSource::open(&path, profile).unwrap();
+            assert_eq!((source.config.width, source.config.height), coded);
+            assert_eq!(source.canvas(), (width, height));
+        }
+    }
+
+    #[test]
+    fn animation_intermediate_preserves_odd_edges_through_playback_export() {
+        for (width, height, codec) in [
+            (33, 25, VideoCodec::H264),
+            (33, 24, VideoCodec::H264),
+            (32, 25, VideoCodec::H264),
+            (11, 9, VideoCodec::H265),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = fixture(dir.path(), ExportFormat::Mp4);
+            config.codec = codec;
+            (config.width, config.height) = (width, height);
+            let mut encoder = StreamingEncoder::builder(config.clone())
+                .pad_animation_canvas()
+                .create()
+                .unwrap();
+            let mut pixels = [32, 32, 32, 255].repeat((width * height) as usize);
+            for row in pixels.chunks_exact_mut(4 * width as usize) {
+                row[4 * (width as usize - 1)..].fill(225);
+            }
+            pixels[4 * (width * (height - 1)) as usize..].fill(225);
+            let returned = encoder
+                .push_raster_rgba_frame_at_pts(0, pixels.clone().into())
+                .unwrap();
+            assert_eq!(&returned[..], &pixels);
+            encoder.push_rgba_frame_at_pts(2, &pixels).unwrap();
+            encoder.finish_at_duration_ms(500).unwrap();
+            let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
+            assert_eq!(source.canvas(), (width, height));
+            let coded = if codec == VideoCodec::H265 {
+                (16, 16)
+            } else {
+                (width.next_multiple_of(2), height.next_multiple_of(2))
+            };
+            assert_eq!((source.config.width, source.config.height), coded);
+            let mut reader = VideoReader::open(source.clone(), false).unwrap();
+            reader.read(0, &Default::default()).unwrap();
+            let mut decoded = vec![];
+            reader.copy_rgba(&mut decoded).unwrap();
+            assert_eq!(decoded.len(), pixels.len());
+            assert!(decoded[4 * (width - 1) as usize] > 170);
+            assert!(decoded[4 * (width * (height - 1)) as usize] > 170);
+            for format in [ExportFormat::Gif, ExportFormat::Apng, ExportFormat::Webp] {
+                let output = dir.path().join(format!("bar.{}", format.file_extension()));
+                let options = ClipExportOptions {
+                    playback_overlay: PlaybackOverlay::ProgressBar {
+                        rgba: [255, 0, 0, 255],
+                        height: 4,
+                    },
+                    target: Some(ClipExportTarget {
+                        format,
+                        maximum_size: (320, 240),
+                        fps: 10,
+                        codec,
+                        video: config.video,
+                        execution_mode: format.encoder_mode(true),
+                        loop_images: false,
+                        audio_bitrate_kbps: 160,
+                    }),
+                    ..Default::default()
+                };
+                source
+                    .export_with_options(
+                        source.range(0, source.frame_count()).unwrap(),
+                        &options,
+                        &output,
+                        &Default::default(),
+                        |_| {},
+                    )
+                    .unwrap();
+                let mut profile = config.clone();
+                profile.format = format;
+                profile.output_path = output.clone();
+                let clip = ClipSource::open(&output, profile).unwrap();
+                assert_eq!(clip.canvas(), (width, height));
+                assert!(clip.frame_count() > 1);
+            }
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn resized_playback_timer_respects_the_recorded_keyboard_reservation() {
+        use snow_recording_effects::keyboard_overlay::{
+            KeyEvent, KeyboardOverlay, KeyboardOverlayConfig,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = fixture(dir.path(), ExportFormat::Mp4);
+        (config.width, config.height) = (1920, 180);
+        let style = KeyboardOverlayConfig {
+            font: None,
+            keycap_size: 64,
+            merge_consecutive_text: false,
+            background_rgba: [255, 0, 0, 255],
+            text_rgba: [255; 4],
+            border_rgba: [255; 4],
+            labels: Default::default(),
+        };
+        let rasterizer = snow_recording_effects::keyboard_rasterizer::create(&style).unwrap();
+        let mut keyboard = KeyboardOverlay::new((1920, 180), rasterizer)
+            .with_keycap_size(64)
+            .reserve_playback_time(true, &style)
+            .unwrap();
+        keyboard.model.event(KeyEvent {
+            action: snow_recording_model::input::KeyAction::Plain,
+            key: 65,
+            down: true,
+            at_ms: 0,
+            modifiers: vec![],
+            label: "A".into(),
+        });
+        let mut image = [24, 24, 24, 255].repeat(1920 * 180);
+        keyboard.draw(&mut image, 200).unwrap();
+        let mut encoder = StreamingEncoder::create(config.clone()).unwrap();
+        encoder.push_rgba_frame_at_pts(0, &image).unwrap();
+        encoder.finish_at_duration_ms(2000).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
+        for format in [ExportFormat::Apng, ExportFormat::Mp4] {
+            let output = dir
+                .path()
+                .join("timer")
+                .with_extension(format.file_extension());
+            let options = ClipExportOptions {
+                playback_overlay: PlaybackOverlay::PlaybackTime { rgba: [255; 4] },
+                target: Some(ClipExportTarget {
+                    format,
+                    maximum_size: (854, 480),
+                    fps: 10,
+                    codec: VideoCodec::H264,
+                    video: config.video,
+                    execution_mode: ExportExecutionMode::SoftwareOnly,
+                    loop_images: false,
+                    audio_bitrate_kbps: 160,
+                }),
+                ..Default::default()
+            };
+            source
+                .export_with_options(
+                    source.range(0, source.frame_count()).unwrap(),
+                    &options,
+                    &output,
+                    &Default::default(),
+                    |_| {},
+                )
+                .unwrap();
+            let mut config = config.clone();
+            config.format = format;
+            config.output_path = output.clone();
+            let clip = ClipSource::open(&output, config).unwrap();
+            assert_eq!(clip.canvas(), (854, 80));
+            let mut reader = VideoReader::open(clip, false).unwrap();
+            let mut pixels = vec![];
+            reader.read(0, &Default::default()).unwrap();
+            reader.copy_rgba(&mut pixels).unwrap();
+            let (timer, keys) = pixels.split_at(854 * 30 * 4);
+            assert!(timer.chunks_exact(4).any(|p| p[0] > 140 && p[1] > 140));
+            assert!(
+                keys.chunks_exact(4)
+                    .filter(|p| p[0] > 150 && p[1] < 80)
+                    .count()
+                    > 400
+            );
+            let initial: Vec<_> = timer.chunks_exact(4).map(|p| p[1] > 140).collect();
+            reader.read(1_000_000, &Default::default()).unwrap();
+            reader.copy_rgba(&mut pixels).unwrap();
+            let changed = pixels
+                .chunks_exact(4)
+                .zip(initial)
+                .filter(|(p, lit)| (p[1] > 140) != *lit)
+                .count();
+            assert!(
+                changed > 5,
+                "{format:?} must refresh the resized timer on a hold"
+            );
+        }
+    }
+
+    #[test]
+    fn playback_bar_reuses_only_the_clean_background_of_each_held_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = fixture(dir.path(), ExportFormat::Mp4);
+        // Padded decode rows use the same scratch buffer as the held resized image.
+        (config.width, config.height) = (318, 190);
+        let mut encoder = StreamingEncoder::create(config.clone()).unwrap();
+        for (pts, gray) in [(0, 64), (5, 192)] {
+            encoder
+                .push_rgba_frame_at_pts(pts, &[gray, gray, gray, 255].repeat(318 * 190))
+                .unwrap();
+        }
+        encoder.finish_at_pts(10).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
+        let token = CancellationToken::default();
+        for maximum_size in [(318, 190), (160, 96)] {
+            let output = dir.path().join(format!("bar-{}.mp4", maximum_size.0));
+            let options = ClipExportOptions {
+                speed: PlaybackSpeed::from_percent(50).unwrap(),
+                playback_overlay: PlaybackOverlay::ProgressBar {
+                    rgba: [255, 0, 0, 128],
+                    height: 8,
+                },
+                target: Some(ClipExportTarget {
+                    format: ExportFormat::Mp4,
+                    maximum_size,
+                    fps: config.fps,
+                    codec: config.codec,
+                    video: config.video,
+                    execution_mode: ExportExecutionMode::SoftwareOnly,
+                    loop_images: false,
+                    audio_bitrate_kbps: 160,
+                }),
+                ..Default::default()
+            };
+            source
+                .export_with_options(
+                    source.range(0, 10).unwrap(),
+                    &options,
+                    &output,
+                    &token,
+                    |_| {},
+                )
+                .unwrap();
+            let clip = ClipSource::open(&output, config.clone()).unwrap();
+            let (width, height) = clip.canvas();
+            assert_eq!(clip.frame_count(), 20);
+            let mut reader = VideoReader::open(clip, false).unwrap();
+            let mut pixels = vec![];
+            for index in 0..20 {
+                reader.read(index * 100_000, &token).unwrap();
+                reader.copy_rgba(&mut pixels).unwrap();
+                let gray: u8 = if index < 10 { 64 } else { 192 };
+                assert!(pixels[0].abs_diff(gray) < 12, "stale background at {index}");
+                if index >= 2 {
+                    // Translucent paint must be applied once, even late in a hold.
+                    let at = (((height - 4) * width + 4) * 4) as usize;
+                    assert!(pixels[at].abs_diff(128 + gray / 2) < 16, "red at {index}");
+                    assert!(pixels[at + 1].abs_diff(gray / 2) < 16, "green at {index}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn playback_bar_advances_over_a_held_picture_on_the_final_output_grid() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = still_recording(dir.path(), 128, 96);
+        let range = source.range(5, 45).unwrap();
+        for format in [
+            ExportFormat::Mp4,
+            ExportFormat::Gif,
+            ExportFormat::Apng,
+            ExportFormat::Webp,
+        ] {
+            let output = dir.path().join(format!("bar.{}", format.file_extension()));
+            let options = ClipExportOptions {
+                speed: PlaybackSpeed::from_percent(200).unwrap(),
+                playback_overlay: PlaybackOverlay::ProgressBar {
+                    rgba: [255, 0, 0, 255],
+                    height: 6,
+                },
+                target: Some(ClipExportTarget {
+                    format,
+                    maximum_size: (64, 48),
+                    fps: 5,
+                    codec: VideoCodec::H264,
+                    video: source.config.video,
+                    execution_mode: ExportExecutionMode::SoftwareOnly,
+                    loop_images: false,
+                    audio_bitrate_kbps: 160,
+                }),
+                ..Default::default()
+            };
+            source
+                .export_with_options(range, &options, &output, &Default::default(), |_| {})
+                .unwrap();
+            let mut profile = source.config.clone();
+            profile.format = format;
+            profile.fps = 5;
+            profile.output_path = output.clone();
+            let clip = ClipSource::open(&output, profile).unwrap();
+            assert_eq!(clip.canvas(), (64, 48));
+            assert!(
+                clip.duration_us.abs_diff(2_000_000) <= 10_000,
+                "{format:?} {}",
+                clip.duration_us
+            );
+            let mut reader = VideoReader::open(clip, false).unwrap();
+            let mut pixels = vec![];
+            for (at, min, max) in [(0, 0, 1), (1_000_000, 30, 38), (1_800_000, 63, 64)] {
+                reader.read(at, &Default::default()).unwrap();
+                reader.copy_rgba(&mut pixels).unwrap();
+                let red = |y: usize| {
+                    pixels
+                        .chunks_exact(4)
+                        .skip(64 * y)
+                        .take(64)
+                        .filter(|p| p[0] > 160 && p[1] < 90)
+                        .count()
+                };
+                let filled = red(43);
+                assert!((min..=max).contains(&filled), "{format:?} {at}: {filled}");
+                assert_eq!(red(40), 0);
+            }
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn playback_timer_reaches_the_exact_retimed_end_on_a_static_desktop() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = still_recording(dir.path(), 480, 128);
+        let output = dir.path().join("timer.mp4");
         let options = ClipExportOptions {
-            export_preset: ClipExportPreset::HigherEffort(VideoEncodingSpeed::Medium),
+            speed: PlaybackSpeed::from_percent(200).unwrap(),
+            playback_overlay: PlaybackOverlay::PlaybackTime { rgba: [255; 4] },
             ..Default::default()
         };
-        assert!(options.can_reuse_source(&source, full));
-        let token = CancellationToken::default();
-        let mut reader = VideoReader::open(source.clone(), false).unwrap();
-        let mut pixels = Vec::new();
-        let mut last = 0;
-        for at in [0, 100_000, 200_000] {
-            reader.read(at, &token).unwrap();
-            reader.copy_rgba(&mut pixels).unwrap();
-            assert!(pixels[0] > last + 40, "legacy source picture at {at}");
-            last = pixels[0];
-        }
-        let destination = directory.path().join("trimmed.mp4");
         source
-            .export(source.range(1, 3).unwrap(), &destination, &token, |_| {})
+            .export_with_options(
+                source.range(5, 45).unwrap(),
+                &options,
+                &output,
+                &Default::default(),
+                |_| {},
+            )
             .unwrap();
-        let trimmed = ClipSource::open(&destination, Some(config)).unwrap();
-        assert_eq!(trimmed.frame_count(), 2);
-        let mut reader = VideoReader::open(trimmed, false).unwrap();
-        reader.read(0, &token).unwrap();
-        reader.copy_rgba(&mut pixels).unwrap();
-        assert!((105..=135).contains(&pixels[0]));
-        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        let clip = ClipSource::open(&output, source.config.clone()).unwrap();
+        assert_eq!(clip.duration_us, 2_000_000);
+        let mut reader = VideoReader::open(clip, false).unwrap();
+        let mut badge = |at| {
+            let mut pixels = vec![];
+            reader.read(at, &Default::default()).unwrap();
+            reader.copy_rgba(&mut pixels).unwrap();
+            let mask: Vec<_> = pixels
+                .chunks_exact(4)
+                .take(480 * 80)
+                .map(|p| p[0] > 140)
+                .collect();
+            assert!(mask.iter().filter(|&&b| b).count() > 100);
+            mask
+        };
+        let start = badge(0);
+        let second = badge(1_000_000);
+        let end = badge(1_900_000);
+        for (a, b) in [(&start, &second), (&second, &end), (&start, &end)] {
+            assert!(a.iter().zip(b).filter(|(a, b)| a != b).count() > 20);
+        }
     }
 
     #[test]
@@ -2393,7 +3071,7 @@ mod tests {
                 encoder.push_rgba_frame_at_pts(pts, &pixels).unwrap();
             }
             encoder.finish_at_duration_ms(900).unwrap();
-            let source = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+            let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
             assert!(
                 source.duration_us.abs_diff(900_000) <= 10_000,
                 "{format:?}: {}",
@@ -2412,7 +3090,7 @@ mod tests {
                 config.output_path.exists(),
                 "export must preserve its source"
             );
-            let trimmed = ClipSource::open(&path, Some(config.clone())).unwrap();
+            let trimmed = ClipSource::open(&path, config.clone()).unwrap();
             assert!(
                 trimmed.duration_us.abs_diff(300_000) <= 10_000,
                 "{format:?}: {}",
@@ -2439,7 +3117,7 @@ mod tests {
                 )
                 .unwrap();
             assert!(second.exists());
-            let one = ClipSource::open(&second, Some(config.clone())).unwrap();
+            let one = ClipSource::open(&second, config.clone()).unwrap();
             assert!(
                 one.duration_us.abs_diff(source.boundary(1)) < 2000,
                 "one-frame {format:?}: {}",
@@ -2484,7 +3162,7 @@ mod tests {
                     .unwrap();
             }
             encoder.finish_at_duration_ms(900).unwrap();
-            let source = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+            let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
             let range = source.range(1, 8).unwrap();
             for percent in [25, 50, 75, 100, 125, 150, 175, 200, 300] {
                 let speed = PlaybackSpeed::from_percent(percent).unwrap();
@@ -2503,7 +3181,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(progress.last(), Some(&100.0));
                 assert!(progress.windows(2).all(|pair| pair[0] <= pair[1]));
-                let trimmed = ClipSource::open(&path, Some(config.clone())).unwrap();
+                let trimmed = ClipSource::open(&path, config.clone()).unwrap();
                 let expected = speed.output_duration_us(range.duration_us()).unwrap();
                 assert!(
                     trimmed.duration_us.abs_diff(expected) <= 10_000,
@@ -2540,7 +3218,7 @@ mod tests {
                 .unwrap();
         }
         encoder.finish_at_duration_ms(90).unwrap();
-        let source = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
         let path = directory.path().join("fast.gif");
         source
             .export_with_speed(
@@ -2551,7 +3229,7 @@ mod tests {
                 |_| {},
             )
             .unwrap();
-        let trimmed = ClipSource::open(&path, Some(config)).unwrap();
+        let trimmed = ClipSource::open(&path, config).unwrap();
         assert_eq!(trimmed.duration_us, 30_000);
         let mut reader = VideoReader::open(trimmed, false).unwrap();
         reader.read(0, &CancellationToken::default()).unwrap();
@@ -2575,7 +3253,7 @@ mod tests {
                 .unwrap();
         }
         encoder.finish_at_duration_ms(1000).unwrap();
-        let source = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
         for percent in [25, 300] {
             let path = directory.path().join(format!("retimed-{percent}.mp4"));
             source
@@ -2615,7 +3293,7 @@ mod tests {
             );
             let mut config = config.clone();
             config.output_path = path.clone();
-            let exported = ClipSource::open(&path, Some(config)).unwrap();
+            let exported = ClipSource::open(&path, config).unwrap();
             assert_eq!(exported.frame_count(), packets as u64);
         }
         let path = directory.path().join("four-slots.mp4");
@@ -2630,7 +3308,7 @@ mod tests {
             .unwrap();
         let mut output_config = config.clone();
         output_config.output_path = path.clone();
-        let exported = ClipSource::open(&path, Some(output_config)).unwrap();
+        let exported = ClipSource::open(&path, output_config).unwrap();
         assert_eq!(
             exported.frame_count(),
             4,
@@ -2652,7 +3330,7 @@ mod tests {
                     .unwrap();
             }
             encoder.finish_at_pts(12).unwrap();
-            let source = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+            let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
             for (first, end) in [(1, 2), (2, 4), (1, 6), (11, 12), (0, 12)] {
                 for percent in [25, 50, 75, 100, 125, 150, 175, 200, 300] {
                     let destination = directory
@@ -2692,7 +3370,7 @@ mod tests {
                     let expected_us = ((end - first) * 100 * 1_000_000)
                         .div_ceil(u64::from(fps) * u64::from(percent));
                     assert!(duration.abs_diff(expected_us as i64) <= 100);
-                    let exported = ClipSource::open(&destination, Some(config.clone())).unwrap();
+                    let exported = ClipSource::open(&destination, config.clone()).unwrap();
                     assert_eq!(exported.frame_count(), expected_frames);
                 }
             }
@@ -2713,7 +3391,7 @@ mod tests {
         encoder
             .finish_at_duration_us_cancelable(101_000, &CancellationToken::default())
             .unwrap();
-        let source = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
         assert_eq!(source.frame_count(), 7);
         for percent in [25, 50, 75, 100, 125, 150, 175, 200, 300] {
             let speed = PlaybackSpeed::from_percent(percent).unwrap();
@@ -2737,7 +3415,7 @@ mod tests {
                     |_| {},
                 )
                 .unwrap();
-            let output = ClipSource::open(&destination, Some(config.clone())).unwrap();
+            let output = ClipSource::open(&destination, config.clone()).unwrap();
             assert_eq!(output.frame_count(), 1);
             assert!(output.duration_us.abs_diff(timing.duration_us().unwrap()) <= 100);
         }
@@ -2762,7 +3440,7 @@ mod tests {
             encoder.push_rgba_frame_at_pts(index, &pixels).unwrap();
         }
         encoder.finish_at_duration_ms(1000).unwrap();
-        let source = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
         let range = source.range(2, 8).unwrap();
         let mut expected = Vec::new();
         for percent in [100, 25, 300] {
@@ -2778,7 +3456,7 @@ mod tests {
                 .unwrap();
             let mut output_config = config.clone();
             output_config.output_path = output.clone();
-            let output_source = ClipSource::open(&output, Some(output_config)).unwrap();
+            let output_source = ClipSource::open(&output, output_config).unwrap();
             let mut reader = VideoReader::open(output_source, false).unwrap();
             reader.read(0, &CancellationToken::default()).unwrap();
             let mut pixels = Vec::new();
@@ -2795,96 +3473,18 @@ mod tests {
     }
 
     #[test]
-    fn partial_hdr_trim_preserves_sparse_pictures_and_applies_output_color_policy() {
+    fn clips_reject_hdr_input_before_export() {
         let directory = tempfile::tempdir().unwrap();
-        let mut config = fixture(directory.path(), ExportFormat::Mp4);
-        config.codec = crate::VideoCodec::H265;
-        config.fps = 30;
+        let config = fixture(directory.path(), ExportFormat::Mp4);
         std::fs::write(
             &config.output_path,
             include_bytes!("../tests/fixtures/hdr10-sparse.mp4"),
         )
         .unwrap();
-        let source = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
-        assert!(source.hdr);
-        assert_eq!(source.duration_us, 3_000_000);
-        let copy = directory.path().join("hdr-copy.mp4");
-        source
-            .export(
-                source.range(0, source.frame_count()).unwrap(),
-                &copy,
-                &CancellationToken::default(),
-                |_| {},
-            )
-            .unwrap();
-        assert_eq!(
-            std::fs::read(copy).unwrap(),
-            include_bytes!("../tests/fixtures/hdr10-sparse.mp4")
-        );
-        let mut reference = VideoReader::open(source.clone(), false).unwrap();
-        let destination = directory.path().join("sparse-hdr-trim.mp4");
-        let token = CancellationToken::default();
-        source
-            .export(source.range(15, 75).unwrap(), &destination, &token, |_| {})
-            .unwrap();
-        let mut input = open_input(&destination).unwrap();
-        let video = input.streams().best(ffmpeg::media::Type::Video).unwrap();
-        let index = video.index();
-        let time_base = video.time_base();
-        let mut timestamps: Vec<_> = input
-            .packets()
-            .filter(|(stream, _)| stream.index() == index)
-            .map(|(_, packet)| packet.pts().unwrap().rescale(time_base, (1, 30)))
-            .collect();
-        timestamps.sort_unstable();
-        assert_eq!(timestamps, [0, 15, 45]);
-        let output = ClipSource::open(&destination, Some(config)).unwrap();
-        assert_eq!(output.hdr, cfg!(feature = "hdr-encoding"));
-        assert_eq!(output.duration_us, 2_000_000);
-        assert_eq!(output.frame_count(), 60);
-        let mut reader = VideoReader::open(output, false).unwrap();
-        for (at, expected) in [
-            (0, 256u16),
-            (500_000, 512),
-            (1_500_000, 768),
-            (1_999_999, 768),
-        ] {
-            reader.read(at, &token).unwrap();
-            let frame = reader.current_frame().unwrap();
-            if cfg!(feature = "hdr-encoding") {
-                assert_eq!(frame.format(), ffmpeg::format::Pixel::YUV420P10LE);
-                assert_eq!(
-                    frame.color_transfer_characteristic(),
-                    ffmpeg::color::TransferCharacteristic::SMPTE2084
-                );
-                let actual = u16::from_le_bytes(frame.data(0)[..2].try_into().unwrap());
-                assert!(
-                    actual.abs_diff(expected) <= 4,
-                    "{at}: {actual} vs {expected}"
-                );
-            } else {
-                assert_eq!(frame.format(), ffmpeg::format::Pixel::YUV420P);
-                assert_eq!(
-                    frame.color_transfer_characteristic(),
-                    ffmpeg::color::TransferCharacteristic::BT709
-                );
-                assert_eq!(frame.color_primaries(), ffmpeg::color::Primaries::BT709);
-                reference.read(at + 500_000, &token).unwrap();
-                let mut expected_rgba = Vec::new();
-                reference.copy_rgba(&mut expected_rgba).unwrap();
-                let mut actual_rgba = Vec::new();
-                reader.copy_rgba(&mut actual_rgba).unwrap();
-                assert!(
-                    actual_rgba
-                        .iter()
-                        .zip(&expected_rgba)
-                        .all(|(actual, expected)| actual.abs_diff(*expected) <= 4),
-                    "SDR trim must encode the tone-mapped pixels at {at}: {:?} vs {:?}",
-                    &actual_rgba[..4],
-                    &expected_rgba[..4]
-                );
-            }
-        }
+        assert!(matches!(
+            ClipSource::open(&config.output_path, config.clone()),
+            Err(Error::Decode(_))
+        ));
     }
 
     #[test]
@@ -2924,7 +3524,7 @@ mod tests {
             }
         }
         encoder.finish_at_duration_ms(2000).unwrap();
-        let source = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
         assert_eq!(
             source.duration_us, 2_000_000,
             "audio codec padding must not extend the video timeline"
@@ -2934,7 +3534,7 @@ mod tests {
         source
             .export(source.range(3, 13).unwrap(), &destination, &token, |_| {})
             .unwrap();
-        let trimmed = ClipSource::open(&destination, Some(config.clone())).unwrap();
+        let trimmed = ClipSource::open(&destination, config.clone()).unwrap();
         assert_eq!(trimmed.duration_us, 1_000_000);
         assert_eq!(trimmed.config.audio.len(), 2);
         assert_eq!(trimmed.config.audio[1].title, "Microphone");
@@ -2961,7 +3561,7 @@ mod tests {
         source
             .export(source.range(17, 20).unwrap(), &silence, &token, |_| {})
             .unwrap();
-        let silent = ClipSource::open(&silence, Some(config)).unwrap();
+        let silent = ClipSource::open(&silence, config).unwrap();
         let mut reader = AudioReader::open(&silent).unwrap();
         assert!(
             reader
@@ -2974,7 +3574,7 @@ mod tests {
     }
 
     #[test]
-    fn decoder_failure_reopens_software_without_reusing_stale_frames() {
+    fn preview_rejects_decoded_frames_smaller_than_the_recording_canvas() {
         let directory = tempfile::tempdir().unwrap();
         let config = fixture(directory.path(), ExportFormat::Mp4);
         let mut encoder = StreamingEncoder::create(config.clone()).unwrap();
@@ -2982,17 +3582,77 @@ mod tests {
             .push_rgba_frame_at_pts(0, &[20, 220, 20, 255].repeat(32 * 24))
             .unwrap();
         encoder.finish_at_duration_ms(500).unwrap();
-        let source = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+        let mut source = ClipSource::open(&config.output_path, config.clone()).unwrap();
+        source.config.height += 1;
         let mut reader = VideoReader::open(source, false).unwrap();
+        reader.read(0, &CancellationToken::default()).unwrap();
+        assert!(matches!(
+            reader.copy_rgba(&mut Vec::new()),
+            Err(Error::Decode(_))
+        ));
+    }
+
+    #[test]
+    fn animation_seeks_keep_export_workers_and_restore_the_selected_picture() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = fixture(directory.path(), ExportFormat::Gif);
+        let mut encoder = StreamingEncoder::create(config.clone()).unwrap();
+        for (pts, color) in [(0, [220, 20, 20, 255]), (12, [20, 220, 20, 255])] {
+            encoder
+                .push_rgba_frame_at_pts(pts, &color.repeat(32 * 24))
+                .unwrap();
+        }
+        encoder.finish_at_pts(18).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
+        let mut reader = VideoReader::open_with_decoder(source, 4, |_, _| (false, 1)).unwrap();
+        let token = CancellationToken::default();
+        let mut pixels = Vec::new();
+        for (at, channel) in [(1_200_000, 1), (0, 0)] {
+            assert!(reader.needs_seek(at));
+            reader.read(at, &token).unwrap();
+            reader.copy_rgba(&mut pixels).unwrap();
+            assert_eq!((reader.decode_threads, reader.rgba_threads), (1, 4));
+            assert!(pixels[channel] > 180);
+        }
+    }
+
+    #[test]
+    fn decoder_failure_reopens_software_without_reusing_stale_frames() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = fixture(directory.path(), ExportFormat::Mp4);
+        let mut encoder = StreamingEncoder::create(config.clone()).unwrap();
+        encoder
+            .push_rgba_frame_at_pts(0, &[20, 220, 20, 255].repeat(32 * 24))
+            .unwrap();
+        encoder
+            .push_rgba_frame_at_pts(2, &[220, 20, 20, 255].repeat(32 * 24))
+            .unwrap();
+        encoder.finish_at_duration_ms(500).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
+        let mut reader = VideoReader::open_with_decoder(source, 4, |_, _| (false, 1)).unwrap();
         // Inject a decoder failure before its first frame, through the same recovery
         // path used when a native decoder rejects a surface or device disappears.
         reader.hardware = true;
         reader.stream = usize::MAX;
-        reader.read(0, &CancellationToken::default()).unwrap();
+        let token = CancellationToken::default();
+        reader.read(0, &token).unwrap();
         assert!(!reader.hardware);
+        assert_eq!((reader.decode_threads, reader.rgba_threads), (1, 4));
         let mut pixels = Vec::new();
         reader.copy_rgba(&mut pixels).unwrap();
         assert!(pixels[1] > 180);
+
+        // The original-video export reads sequentially. A missing timestamp in its
+        // lookahead must also reopen in software and resume after the first picture.
+        reader.hardware = true;
+        let (_, next) = reader.next.as_mut().unwrap();
+        let expected_pts = next.timestamp().unwrap();
+        *next = ffmpeg::frame::Video::empty();
+        assert_eq!(reader.read_next(&token).unwrap(), Some(expected_pts));
+        assert!(!reader.hardware);
+        assert_eq!((reader.decode_threads, reader.rgba_threads), (1, 4));
+        reader.copy_rgba(&mut pixels).unwrap();
+        assert!(pixels[0] > 180);
     }
 
     #[test]
@@ -3004,7 +3664,7 @@ mod tests {
             .push_rgba_frame_at_pts(0, &[255; 32 * 24 * 4])
             .unwrap();
         encoder.finish_at_duration_ms(500).unwrap();
-        let source = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
         let original = std::fs::read(&config.output_path).unwrap();
         let token = CancellationToken::default();
         token.cancel();

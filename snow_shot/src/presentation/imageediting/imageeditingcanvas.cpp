@@ -1,26 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "snow_shot/presentation/imageeditingcanvas.h"
+#include "snow_shot/presentation/imageeditingwindow.h"
 #include "snow_shot/presentation/canvasstatusreadout.h"
+#include "snow_shot/shortcuts/shortcutresolver.h"
 #include "snow_shot/presentation/canvastexteditingpreferences.h"
 #include "snow_shot/presentation/screenshotcanvasrenderer.h"
 #include "snow_shot/telemetry/annotationusage.h"
-#include "snow_draw_engine_qt/snow_canvas_overlay_style.h"
+#include "snow_draw_qt/snow_canvas_overlay_style.h"
 #include <QPainter>
-#include <QCoreApplication>
 #include <QFontMetricsF>
 #include <QMouseEvent>
 #include <QEnterEvent>
 #include <QWheelEvent>
 #include <QPointer>
+#include <QRandomGenerator>
 #include <QKeyEvent>
 #include <QResizeEvent>
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace snow_shot::presentation {
 namespace {
 QString stripDistance(int pixels) {
-    return QCoreApplication::translate("ImageEditingWindow", "%1 px").arg(pixels);
+    return ImageEditingWindow::tr("%1 px").arg(pixels);
+}
+
+QRect stripDamage(const QRectF& view, const QRect& viewport) {
+    // Widen zero-width/height guides before clipping to the view.
+    return view.adjusted(-2, -2, 2, 2).intersected(viewport).toAlignedRect();
 }
 
 // Matches the drawing engine's Auto Filter success fill.
@@ -40,33 +48,49 @@ ImageEditingCanvas::ImageEditingCanvas(ImageEditingDocument& document, QWidget* 
     setClearBackgroundEnabled(false);
     setAttribute(Qt::WA_OpaquePaintEvent, false);
     setAutoFillBackground(false);
-    setWheelZoomEnabled(false);
     setMouseTracking(true);
     setMode(Mode::Pan);
     m_zoomReadout->setObjectName(QStringLiteral("imageEditingZoom"));
     m_zoomReadout->layoutIn(rect());
-    connect(&document, &ImageEditingDocument::baseImageChanged, this, [this] { syncImage(); });
+    connect(&document, &ImageEditingDocument::baseImageChanged, this,
+            &ImageEditingCanvas::syncImage);
 }
 ImageEditingCanvas::~ImageEditingCanvas() {
     setCustomRenderer(nullptr);
 }
 void ImageEditingCanvas::setMode(Mode mode) {
     m_stripDrag.reset();
+    refreshCropPreview();
     m_panning = false;
     m_mode = mode;
     setInteractionEnabled(mode == Mode::Draw);
-    setCursor(mode == Mode::Pan ? Qt::OpenHandCursor : Qt::CrossCursor);
+    restoreModeCursor();
     update();
 }
-void ImageEditingCanvas::syncImage() {
-    m_stripDrag.reset();
+void ImageEditingCanvas::restoreModeCursor() {
+    // Host gestures take precedence over tool cursors, including during engine refreshes.
+    constexpr auto host = SnowCanvasCursorLayer::Host;
+    if (m_panning)
+        setCursorForLayer(host, Qt::ClosedHandCursor);
+    else if (m_mode == Mode::Draw)
+        clearCursorForLayer(host);
+    else
+        setCursorForLayer(host, m_mode == Mode::Pan ? Qt::OpenHandCursor : Qt::CrossCursor);
+}
+void ImageEditingCanvas::syncImage(const QTransform& transform) {
+    cancelDrag();
     m_zoomReadout->dismiss();
     setContentClip(m_document.bounds());
     setDecorationRenderAreas({m_document.bounds(), m_document.bounds()});
-    if (!m_fitted)
+    if (m_viewMode == ViewMode::Initial ||
+        (m_viewMode == ViewMode::Fit && !transform.isIdentity())) {
         fit();
-    else
+    } else {
+        m_center = transform.map(m_center);
+        if (m_viewMode == ViewMode::ActualSize)
+            m_zoom = actualSizeZoom();
         syncCamera();
+    }
     update();
 }
 void ImageEditingCanvas::fit(bool showZoomReadout) {
@@ -76,13 +100,14 @@ void ImageEditingCanvas::fit(bool showZoomReadout) {
     m_center = bounds.center();
     m_zoom = std::min(std::max(1, width() - 48) / bounds.width(),
                       std::max(1, height() - 48) / bounds.height());
-    m_fitted = true;
+    m_viewMode = ViewMode::Fit;
     syncCamera(showZoomReadout);
 }
 void ImageEditingCanvas::actualSize() {
     if (m_document.bounds().isEmpty())
         return;
     m_zoom = actualSizeZoom();
+    m_viewMode = ViewMode::ActualSize;
     syncCamera(true);
 }
 double ImageEditingCanvas::actualSizeZoom() const {
@@ -122,7 +147,7 @@ bool ImageEditingCanvas::event(QEvent* event) {
     case QEvent::FocusOut:
     case QEvent::UngrabMouse:
     case QEvent::Hide:
-        cancelStripDrag();
+        cancelDrag();
         break;
     case QEvent::LanguageChange:
     case QEvent::FontChange:
@@ -140,9 +165,10 @@ void ImageEditingCanvas::mousePressEvent(QMouseEvent* event) {
     if (event->button() == Qt::MiddleButton ||
         (m_mode == Mode::Pan && event->button() == Qt::LeftButton)) {
         m_stripDrag.reset();
+        refreshCropPreview();
         m_panning = true;
         m_last = event->position();
-        setCursor(Qt::ClosedHandCursor);
+        restoreModeCursor();
         update(previous);
         event->accept();
         return;
@@ -158,6 +184,12 @@ void ImageEditingCanvas::mousePressEvent(QMouseEvent* event) {
         const QPoint sample(std::min(qFloor(pixel.x()), size.width() - 1),
                             std::min(qFloor(pixel.y()), size.height() - 1));
         m_stripDrag = StripDrag{pixel, pixel, size, sample};
+        if (isCropMode(m_mode)) {
+            m_stripDrag->effect = m_cropEffect;
+            if (m_cropEffect.style == ImageCropEffect::Style::TornPaper)
+                m_stripDrag->seed = QRandomGenerator::global()->generate();
+        }
+        refreshCropPreview();
         event->accept();
         update(QRegion(previous) | stripPreviewDamage());
         return;
@@ -165,9 +197,11 @@ void ImageEditingCanvas::mousePressEvent(QMouseEvent* event) {
     SnowCanvasWidget::mousePressEvent(event);
 }
 void ImageEditingCanvas::mouseMoveEvent(QMouseEvent* event) {
-    const auto previous = stripPreviewDamage();
+    const auto previous = m_stripDrag ? std::nullopt : previewStrip();
     m_pointerView = event->position();
     if (m_panning) {
+        if (m_viewMode == ViewMode::Fit)
+            m_viewMode = ViewMode::Manual;
         m_center -= (event->position() - m_last) / m_zoom;
         m_last = event->position();
         syncCamera();
@@ -175,13 +209,26 @@ void ImageEditingCanvas::mouseMoveEvent(QMouseEvent* event) {
         return;
     }
     if (m_stripDrag) {
+        const auto before = dragSelection(*m_stripDrag);
         m_stripDrag->last = pixelAt(event->position());
-        update(QRegion(previous) | stripPreviewDamage());
+        const auto after = dragSelection(*m_stripDrag);
+        if (before.last != after.last) {
+            refreshCropPreview();
+            update(stripMotionDamage(before, after));
+        }
         event->accept();
         return;
     }
     if (isStripMode(m_mode)) {
-        update(QRegion(previous) | stripPreviewDamage());
+        const auto current = previewStrip();
+        if (!previous || !current || previous->start != current->start) {
+            QRegion damage;
+            for (const auto& strip : {previous, current})
+                if (strip)
+                    damage += stripDamage(
+                        canvasToViewTransform().mapRect(m_document.stripBounds(*strip)), rect());
+            update(damage);
+        }
         event->accept();
         return;
     }
@@ -191,17 +238,16 @@ void ImageEditingCanvas::mouseReleaseEvent(QMouseEvent* event) {
     const auto previous = stripPreviewDamage();
     m_pointerView = event->position();
     if (m_panning) {
-        m_panning = false;
-        setCursor(m_mode == Mode::Pan ? Qt::OpenHandCursor : Qt::CrossCursor);
-        update(QRegion(previous) | stripPreviewDamage());
+        cancelDrag();
         event->accept();
         return;
     }
     if (m_stripDrag && event->button() == Qt::LeftButton) {
         auto drag = *m_stripDrag;
         m_stripDrag.reset();
+        refreshCropPreview();
         drag.last = pixelAt(event->position());
-        const auto strip = dragSelection(drag).edit();
+        const auto strip = dragEdit(drag);
         update(QRegion(previous) | stripPreviewDamage());
         event->accept();
         if (strip.canApply(drag.imageSize) && stripRequested)
@@ -240,47 +286,44 @@ void ImageEditingCanvas::wheelEvent(QWheelEvent* event) {
     const auto anchor = canvasToViewTransform().inverted().map(event->position());
     const double steps = event->pixelDelta().isNull() ? event->angleDelta().y() / 120.0
                                                       : event->pixelDelta().y() / 50.0;
+    m_viewMode = ViewMode::Manual;
     m_zoom = std::clamp(m_zoom * std::pow(1.15, steps), 1e-9, 1e6);
     m_center = anchor - (event->position() - QPointF(width() / 2.0, height() / 2.0)) / m_zoom;
     syncCamera(true);
     event->accept();
 }
 void ImageEditingCanvas::keyPressEvent(QKeyEvent* event) {
-    if (event->key() == Qt::Key_Escape && cancelStripDrag()) {
+    if (snow_shot::shortcuts::commandKey(*event) == Qt::Key_Escape && cancelDrag()) {
         event->accept();
-        return;
-    }
-    if (!hasActiveTextEditing() &&
-        (event->matches(QKeySequence::Undo) || event->matches(QKeySequence::Redo))) {
-        event->accept();
-        if (event->matches(QKeySequence::Redo))
-            redo();
-        else
-            undo();
         return;
     }
     SnowCanvasWidget::keyPressEvent(event);
 }
-bool ImageEditingCanvas::cancelStripDrag() {
-    if (!m_stripDrag)
+bool ImageEditingCanvas::cancelDrag() {
+    if (!m_panning && !m_stripDrag)
         return false;
     const auto previous = stripPreviewDamage();
     m_stripDrag.reset();
+    refreshCropPreview();
+    if (m_panning) {
+        m_panning = false;
+        restoreModeCursor();
+    }
     update(QRegion(previous) | stripPreviewDamage());
     return true;
 }
 bool ImageEditingCanvas::undo() {
-    cancelStripDrag();
+    cancelDrag();
     return historyRequested ? historyRequested(false) : m_document.undo();
 }
 bool ImageEditingCanvas::redo() {
-    cancelStripDrag();
+    cancelDrag();
     return historyRequested ? historyRequested(true) : m_document.redo();
 }
 void ImageEditingCanvas::resizeEvent(QResizeEvent* event) {
     SnowCanvasWidget::resizeEvent(event);
     m_zoomReadout->layoutIn(rect());
-    if (!m_fitted)
+    if (m_viewMode == ViewMode::Initial)
         fit();
     else
         syncCamera();
@@ -318,8 +361,23 @@ void ImageEditingCanvas::renderBeforeCanvas(QPainter& painter,
         painter.restore();
     }
 }
+bool ImageEditingCanvas::showsCropPreview(SnowCanvasRenderContext::Purpose purpose) const {
+    return purpose == SnowCanvasRenderContext::Purpose::Widget && !m_recognitionActive &&
+           !m_cropPreview.isEmpty();
+}
+
+bool ImageEditingCanvas::canCacheOriginalBackground(
+    SnowCanvasRenderContext::Purpose purpose) const {
+    return !showsCropPreview(purpose);
+}
+
 void ImageEditingCanvas::renderOriginalBackground(QPainter& painter,
                                                   const SnowCanvasRenderContext& context) {
+    if (showsCropPreview(context.purpose)) {
+        m_cropPreview.draw(painter, imageToCanvas() * context.canvasToViewTransform,
+                           context.exposedRegion);
+        return;
+    }
     // Filter replay and eraser restoration translate their painter into a bounded tile.
     // Compose the image projection with that view-to-tile transform to sample the same pixels.
     painter.setTransform(context.canvasToViewTransform, true);
@@ -331,6 +389,33 @@ ImageEditingStripSelection ImageEditingCanvas::dragSelection(const StripDrag& dr
     return ImageEditingStripSelection::fromDrag(m_mode, drag.imageSize,
                                                 rows ? drag.first.y() : drag.first.x(),
                                                 rows ? drag.last.y() : drag.last.x());
+}
+
+ImageEditingStrip ImageEditingCanvas::dragEdit(const StripDrag& drag) const {
+    auto strip = dragSelection(drag).edit();
+    strip.effect = drag.effect;
+    strip.seed = drag.seed;
+    return strip;
+}
+
+QTransform ImageEditingCanvas::imageToCanvas() const {
+    const auto bounds = m_document.bounds();
+    const auto size = m_document.image().size();
+    return QTransform::fromTranslate(bounds.x(), bounds.y())
+        .scale(bounds.width() / size.width(), bounds.height() / size.height());
+}
+
+void ImageEditingCanvas::refreshCropPreview() {
+    const bool dragging = m_stripDrag && isCropMode(m_mode);
+    if (!dragging && m_cropPreview.isEmpty())
+        return;
+    const auto strip = dragging ? dragEdit(*m_stripDrag) : ImageEditingStrip{};
+    const auto damage = m_cropPreview.update(m_document.image(), strip, m_document.cropHistory());
+    if (!damage.isEmpty() && !m_document.image().isNull()) {
+        const auto transform = imageToCanvas();
+        for (const auto& rect : damage)
+            updateBackdrop(transform.mapRect(QRectF(rect)));
+    }
 }
 
 std::optional<ImageEditingStrip> ImageEditingCanvas::previewStrip() const {
@@ -365,10 +450,30 @@ QRegion ImageEditingCanvas::stripPreviewDamage() const {
     if (!strip)
         return {};
     const auto view = canvasToViewTransform().mapRect(m_document.stripBounds(*strip));
-    // Widen a zero-width/height guide before clipping it to the view.
-    QRegion damage(view.adjusted(-2, -2, 2, 2).intersected(rect()).toAlignedRect());
+    QRegion damage(stripDamage(view, rect()));
     if (strip->expands() && strip->length() > 0)
         damage |= expansionLabelRect(view, stripDistance(strip->length())).toAlignedRect();
+    return damage;
+}
+
+QRegion ImageEditingCanvas::stripMotionDamage(const ImageEditingStripSelection& before,
+                                              const ImageEditingStripSelection& after) const {
+    // The fill changes only between the two moving guides, even across the anchor.
+    // Edge pixels and their filter dependencies are invalidated by refreshCropPreview.
+    const auto transform = canvasToViewTransform();
+    const ImageEditingStripSelection changed{before.mode, before.last, after.last};
+    const auto span = transform.mapRect(m_document.stripBounds(changed.selectedStrip()));
+    QRegion damage(stripDamage(span, rect()));
+    const QFontMetricsF metrics(font(), this);
+    for (const auto& strip : {before.selectedStrip(), after.selectedStrip()}) {
+        if (!strip.length())
+            continue;
+        const auto view = transform.mapRect(m_document.stripBounds(strip));
+        const auto text = stripDistance(strip.length());
+        const auto label = strip.expands() ? expansionLabelRect(view, text)
+                                           : metrics.boundingRect(view, Qt::AlignCenter, text);
+        damage += stripDamage(label, rect());
+    }
     return damage;
 }
 

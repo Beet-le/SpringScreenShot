@@ -7,7 +7,7 @@
 #include "snow_shot/presentation/screenshotrecognitionsessioncontroller.h"
 #include "snow_shot/presentation/screenshottextannotationgeometry.h"
 #include "snow_shot/storage/settingsadapters.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 #include <QApplication>
 #include <QScopedValueRollback>
 #include <QTextDocument>
@@ -171,7 +171,7 @@ void ScreenshotPinnedWindow::synchronizeQuickTextAnnotationToolbar() {
         return;
     QScopedValueRollback<bool> synchronizing(m_synchronizingQuickTextAnnotation, true);
     const bool enabled =
-        isVisible() && !m_closing && !m_destroying && !isLiveWindow() && !animatedImage() &&
+        isVisible() && !isClosing() && !m_destroying && !isLiveWindow() && !animatedImage() &&
         m_hiddenTextSelection && !m_ocrMode && m_recognitionContent &&
         m_recognitionContent->isVisible() && m_canvas &&
         (!m_editController || !m_editController->editMode()) &&

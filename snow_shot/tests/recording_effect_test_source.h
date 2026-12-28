@@ -14,6 +14,7 @@ struct RecordingEffectTestState {
     quint64 generation = 0;
     quint64 revision = 0;
     QSize output;
+    QSize recordingSize;
     uint32_t keyboardSize = 0;
     QByteArray keyboardFontFamily;
     QByteArray keyboardCjkFontFamily;
@@ -27,6 +28,7 @@ struct RecordingEffectTestState {
     bool recordLettersAndSymbols = true;
     bool recordControlKeys = true;
     bool preserveKeyboardShortcuts = true;
+    bool mergeConsecutiveText = false;
     uint32_t trailDurationMs = 0;
     uint32_t keyboardBackground = 0;
     uint32_t keyboardForeground = 0;
@@ -92,6 +94,7 @@ class RecordingEffectTestSource final : public RecordingEffectsSource {
         state->recordLettersAndSymbols = config.record_letters_and_symbols != 0;
         state->recordControlKeys = config.record_control_keys != 0;
         state->preserveKeyboardShortcuts = config.preserve_keyboard_shortcuts != 0;
+        state->mergeConsecutiveText = config.merge_consecutive_text != 0;
         state->trailDurationMs = config.trail_duration_ms;
         state->keyboardBackground = config.keyboard_background_rgba;
         state->keyboardForeground = config.keyboard_text_rgba;
@@ -102,6 +105,8 @@ class RecordingEffectTestSource final : public RecordingEffectsSource {
         state->webcamOrientation = config.webcam_orientation;
         state->webcamOffset = QPoint(static_cast<int>(config.webcam_offset_left),
                                      static_cast<int>(config.webcam_offset_bottom));
+        state->recordingSize =
+            QSize(static_cast<int>(config.output_width), static_cast<int>(config.output_height));
         state->output = QSize(qRound(config.width * config.canvas_scale),
                               qRound(config.height * config.canvas_scale));
         if (state->autoPublish)

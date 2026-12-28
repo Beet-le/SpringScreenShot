@@ -47,7 +47,7 @@ void applySemanticSlot(const AdTooltip::SemanticSlotStyle& slot, QColor* textCol
 TooltipVisualStyle resolveTooltipVisualStyle(const TooltipStyleInput& input,
                                              const adqt::theme::ResolvedTheme& resolved) {
   const adqt::theme::ThemeMapToken& map = resolved.values;
-  const adqt::theme::ThemeSeedToken& seed = resolved.config;
+  const adqt::theme::ThemeConfig& seed = resolved.config;
 
   TooltipVisualStyle style;
   style.surfaceBackground = toColor(map.colorBgSpotlight, QColor("#141414"));
@@ -67,6 +67,23 @@ TooltipVisualStyle resolveTooltipVisualStyle(const TooltipStyleInput& input,
                std::max(0, qRound(map.sizeXS)), std::max(0, qRound(map.sizeSM / 2.0)));
   style.metrics.textFont = input.baseFont;
   style.metrics.textFont.setPixelSize(std::max(12, qRound(map.fontSize)));
+
+  if (input.hasShortcut) {
+    auto& metrics = style.metrics;
+    const int height = qRound(map.fontHeight);
+    metrics.shortcutHeight = qRound(map.fontHeightSM);
+    metrics.shortcutGap = qRound(map.sizeXS);
+    metrics.shortcutRowGap = qRound(map.sizeXXS);
+    metrics.shortcutPadding = qRound(map.sizeSM / 2);
+    metrics.popupMinimumHeight =
+        std::max(metrics.popupMinimumHeight, height + 2 * metrics.shortcutRowGap);
+    metrics.borderRadius = metrics.popupMinimumHeight / 2;
+    const int vertical = (metrics.popupMinimumHeight - height) / 2;
+    const int leading = qRound(map.sizeSM);
+    const int trailing = metrics.shortcutPadding;
+    metrics.padding = QMargins(input.rightToLeft ? trailing : leading, vertical,
+                               input.rightToLeft ? leading : trailing, vertical);
+  }
 
   const AdTooltip::ComponentTokens& tokens = input.componentTokens;
   if (tokens.popupMaximumWidth.has_value()) {
@@ -122,12 +139,6 @@ TooltipVisualStyle resolveTooltipVisualStyle(const TooltipStyleInput& input,
   }
 
   return style;
-}
-
-TooltipVisualStyle resolveTooltipVisualStyle(const TooltipStyleInput& input) {
-  const adqt::theme::ResolvedTheme resolved =
-      adqt::theme::makeResolvedTheme(adqt::theme::makeTheme());
-  return resolveTooltipVisualStyle(input, resolved);
 }
 
 }  // namespace adqt::widgets::detail

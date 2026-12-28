@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(all(test, any(windows, target_os = "macos")))]
 use snow_capture::backend::AutoBackendPolicy;
+#[cfg(windows)]
+use snow_capture::capture_session::DesktopSnapshotContext;
 use snow_capture::color_effect::{ColorCorrection, PendingScreenColorTransform};
 use snow_capture::cursor_snapshot::ScreenshotCursorSnapshot;
 use snow_capture::error::{CaptureError, FirstFrameTimeoutKind};
@@ -55,26 +57,6 @@ pub enum SnowCapturePixelFormat {
 pub struct SnowCaptureRegionSessionImpl {
     session: CaptureSession,
     frame: Frame,
-}
-
-pub struct SnowCaptureWindowSessionImpl {
-    session: CaptureSession,
-    frame: Frame,
-}
-
-pub struct SnowCaptureMonitorSessionImpl {
-    session: CaptureSession,
-    entry: MonitorEntry,
-    frame: Option<SnapshotFrame>,
-}
-
-#[repr(C)]
-pub struct SnowCaptureMonitorSessionConfig {
-    device_name_utf8: *const c_char,
-    capture_retry_count: usize,
-    pixel_format: u8,
-    reserved: [u8; 31],
-    pub exclusions: SnowCaptureExclusions,
 }
 
 pub struct SnowCaptureCancellationTokenImpl {
@@ -142,6 +124,25 @@ pub unsafe extern "C" fn snow_capture_cursor_snapshot_destroy(
     if !snapshot.is_null() {
         drop(unsafe { Box::from_raw(snapshot) });
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_capture_cursor_snapshot_position(
+    snapshot: *const SnowCaptureCursorSnapshotImpl,
+    x: *mut f64,
+    y: *mut f64,
+) -> u8 {
+    let Some((px, py)) = (unsafe { snapshot.as_ref() }).and_then(|s| s.snapshot.position()) else {
+        return 0;
+    };
+    if x.is_null() || y.is_null() {
+        return 0;
+    }
+    unsafe {
+        *x = px;
+        *y = py;
+    }
+    1
 }
 
 #[unsafe(no_mangle)]
@@ -214,7 +215,7 @@ pub struct SnowCaptureFrameInfo {
     pub rgba_len: usize,
 }
 
-/// Produces an immutable, display-local replacement patch without changing the desktop frame.
+/// Returns final replacement pixels for a display or the independent focused window.
 /// A successful hidden/out-of-frame observation returns a null lease.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn snow_capture_screenshot_result_cursor_patch(
@@ -224,24 +225,29 @@ pub unsafe extern "C" fn snow_capture_screenshot_result_cursor_patch(
     out_info: *mut SnowCaptureFrameInfo,
     out_lease: *mut *mut SnowCaptureFrameLeaseImpl,
 ) -> u8 {
+    let target = unsafe { result.as_ref() }.and_then(|result| {
+        if index == usize::MAX {
+            result
+                .focused_window
+                .as_ref()
+                .map(|w| (w.frame.as_ref(), w.x, w.y))
+        } else {
+            result
+                .frames
+                .get(index)
+                .map(|d| (d.frame.as_ref(), d.entry.x, d.entry.y))
+        }
+    });
     if out_info.is_null() || out_lease.is_null() {
         set_last_error("cursor patch outputs must not be null");
         return 0;
     }
-    unsafe {
-        *out_lease = ptr::null_mut();
-    }
-    let (Some(display), Some(snapshot)) = (
-        (unsafe { result.as_ref() }).and_then(|r| r.frames.get(index)),
-        unsafe { snapshot.as_ref() },
-    ) else {
-        set_last_error("cursor patch display or snapshot is unavailable");
+    unsafe { *out_lease = ptr::null_mut() };
+    let (Some((frame, x, y)), Some(snapshot)) = (target, unsafe { snapshot.as_ref() }) else {
+        set_last_error("cursor patch target or snapshot is unavailable");
         return 0;
     };
-    let Some(patch) = snapshot
-        .snapshot
-        .patch(&display.frame, display.entry.x, display.entry.y)
-    else {
+    let Some(patch) = snapshot.snapshot.patch(frame, x, y) else {
         clear_last_error();
         return 1;
     };
@@ -283,16 +289,6 @@ pub struct SnowCaptureRegionSessionConfig {
     pub pixel_format: u8,
     pub reserved: [u8; 29],
     pub exclusions: SnowCaptureExclusions,
-}
-
-#[repr(C)]
-pub struct SnowCaptureWindowSessionConfig {
-    hwnd: isize,
-    capture_retry_count: usize,
-    wgc_update_mode: u8,
-    capture_backend: u8,
-    pixel_format: u8,
-    reserved: [u8; 29],
 }
 
 #[repr(C)]
@@ -905,133 +901,6 @@ fn session_mut<'a>(
 }
 
 // Dispatch to every monitor before waiting, so independent displays prepare concurrently.
-fn select_monitor_entry(
-    entries: Vec<MonitorEntry>,
-    device_name: &str,
-) -> Result<MonitorEntry, String> {
-    entries
-        .into_iter()
-        .find(|entry| entry.id.name() == device_name)
-        .ok_or_else(|| format!("capture monitor is unavailable: {device_name}"))
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn snow_capture_monitor_session_create(
-    config: *const SnowCaptureMonitorSessionConfig,
-) -> *mut SnowCaptureMonitorSessionImpl {
-    let result = (|| {
-        let config = unsafe { config.as_ref() }.ok_or("monitor session config is null")?;
-        if config.device_name_utf8.is_null() {
-            return Err("monitor device name is null".to_owned());
-        }
-        let name = unsafe { CStr::from_ptr(config.device_name_utf8) }
-            .to_str()
-            .map_err(|error| error.to_string())?;
-        if name.is_empty() {
-            return Err("monitor device name is empty".to_owned());
-        }
-        let options = snapshot_options(
-            config.capture_retry_count,
-            0,
-            parse_pixel_format(config.pixel_format)?,
-        )?;
-        let options = unsafe { apply_exclusions(options, config.exclusions)? };
-        let system = CaptureSystem::builder()
-            .build()
-            .map_err(|error| error.to_string())?;
-        let entry = select_monitor_entry(build_monitor_entries(&system)?, name)?;
-        let session = system
-            .open_session(CaptureTarget::Monitor(entry.id.clone()), options)
-            .map_err(|error| error.to_string())?;
-        Ok(SnowCaptureMonitorSessionImpl {
-            session,
-            entry,
-            frame: None,
-        })
-    })();
-    match result {
-        Ok(session) => {
-            clear_last_error();
-            Box::into_raw(Box::new(session))
-        }
-        Err(error) => {
-            set_last_error(error);
-            ptr::null_mut()
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn snow_capture_monitor_session_destroy(
-    session: *mut SnowCaptureMonitorSessionImpl,
-) {
-    if !session.is_null() {
-        drop(unsafe { Box::from_raw(session) });
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn snow_capture_monitor_session_capture(
-    session: *mut SnowCaptureMonitorSessionImpl,
-    out_info: *mut SnowCaptureFrameInfo,
-) -> u8 {
-    let result = (|| -> Result<(), CaptureFailure> {
-        let session = unsafe { session.as_mut() }.ok_or("monitor session is null")?;
-        if out_info.is_null() {
-            return Err("monitor frame out_info is null".into());
-        }
-        session.frame = None;
-        let frame = session.session.capture_once()?;
-        if session.session.active_capture_access_count() != 0 {
-            return Err("capture access remained active after one-shot monitor capture".into());
-        }
-        let target = session
-            .session
-            .target_info_for_backend(frame.metadata().backend_kind())
-            .map_err(|error| error.to_string())?;
-        let mut entry = session.entry.clone();
-        entry.x = target.origin_x;
-        entry.y = target.origin_y;
-        session.frame = Some(SnapshotFrame {
-            entry,
-            frame: Arc::new(frame),
-        });
-        Ok(write_snapshot_frame_info(
-            session.frame.as_ref().unwrap(),
-            out_info,
-        )?)
-    })();
-    match result {
-        Ok(()) => {
-            clear_last_error();
-            1
-        }
-        Err(error) => {
-            set_capture_failure(error);
-            0
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn snow_capture_monitor_session_frame_retain(
-    session: *const SnowCaptureMonitorSessionImpl,
-) -> *mut SnowCaptureFrameLeaseImpl {
-    let frame = unsafe { session.as_ref() }.and_then(|session| session.frame.as_ref());
-    match frame {
-        Some(frame) => {
-            clear_last_error();
-            Box::into_raw(Box::new(SnowCaptureFrameLeaseImpl {
-                _frame: Arc::clone(&frame.frame),
-            }))
-        }
-        None => {
-            set_last_error("monitor session has no captured frame");
-            ptr::null_mut()
-        }
-    }
-}
-
 fn backend_kind_ptr(session: &SnowCaptureDesktopSessionImpl) -> *const c_char {
     match session.system.backend_kind().as_str() {
         "auto" => c"auto".as_ptr(),
@@ -1057,6 +926,11 @@ fn native_window_id(value: isize) -> Result<WindowId, String> {
         Ok(WindowId::from_windows_handle(value))
     }
 }
+
+#[cfg(windows)]
+use snow_capture::capture_session::SnapshotCleanup;
+#[cfg(not(windows))]
+type SnapshotCleanup = ();
 
 /// One physical target's snapshot, including work queued before its backend opens.
 struct TargetSnapshot {
@@ -1094,13 +968,29 @@ impl TargetSnapshot {
     }
 
     fn capture(self, session: &mut CaptureSession) -> Result<Frame, CaptureFailure> {
+        self.capture_for_delivery(
+            session,
+            #[cfg(windows)]
+            None,
+        )
+        .map(|(frame, _)| frame)
+    }
+
+    fn capture_for_delivery(
+        self,
+        session: &mut CaptureSession,
+        #[cfg(windows)] desktop: Option<&Arc<DesktopSnapshotContext>>,
+    ) -> Result<(Frame, SnapshotCleanup), CaptureFailure> {
         #[cfg(windows)]
-        let frame = session.capture_snapshot_with_deadline(
+        let (frame, cleanup) = session.capture_snapshot_with_context(
             self.include_cursor,
             self.cancellation,
             self.correction,
             self.deadline,
-        );
+            desktop,
+        )?;
+        #[cfg(not(windows))]
+        let cleanup = ();
         #[cfg(not(windows))]
         let frame = match self.correction {
             Some(query) => session.capture_snapshot_with_color_query(
@@ -1109,8 +999,8 @@ impl TargetSnapshot {
                 query,
             ),
             None => session.capture_snapshot(self.include_cursor, self.cancellation),
-        };
-        let mut frame = frame?;
+        }?;
+        let mut frame = frame;
         if session.active_capture_access_count() != 0 {
             session.release_capture_access();
             return Err("capture access remained active after one-shot capture".into());
@@ -1118,7 +1008,7 @@ impl TargetSnapshot {
         if self.include_cursor {
             frame.composite_attached_cursor();
         }
-        Ok(frame)
+        Ok((frame, cleanup))
     }
 }
 
@@ -1837,20 +1727,33 @@ fn window_stream_backend() -> CaptureBackendKind {
     }
 }
 
+// Keep capture errors typed through both session discovery and worker startup.
+fn create_stream(
+    open: impl FnOnce() -> Result<SnowCaptureStreamImpl, CaptureFailure>,
+) -> *mut SnowCaptureStreamImpl {
+    match open() {
+        Ok(stream) => {
+            clear_last_error();
+            Box::into_raw(Box::new(stream))
+        }
+        Err(error) => {
+            set_capture_failure(error);
+            ptr::null_mut()
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn snow_capture_stream_create_window(
     config: *const SnowCaptureWindowStreamConfig,
 ) -> *mut SnowCaptureStreamImpl {
-    let result = (|| -> Result<_, CaptureFailure> {
+    create_stream(|| {
         let config = unsafe { read_window_stream_config(config) }?;
         let system = CaptureSystem::builder()
             .with_backend_kind(window_stream_backend())
-            .build()
-            .map_err(|error| error.to_string())?;
+            .build()?;
         let target = CaptureTarget::Window(native_window_id(config.window_id)?);
-        let session = system
-            .open_session(target.clone(), window_stream_options(config)?)
-            .map_err(|error| error.to_string())?;
+        let session = system.open_session(target.clone(), window_stream_options(config)?)?;
         let stream = CaptureStream::spawn(
             session,
             CaptureStreamConfig {
@@ -1869,17 +1772,7 @@ pub unsafe extern "C" fn snow_capture_stream_create_window(
             origin_y: 0,
             window_target: Some((system, target)),
         })
-    })();
-    match result {
-        Ok(stream) => {
-            clear_last_error();
-            Box::into_raw(Box::new(stream))
-        }
-        Err(error) => {
-            set_capture_failure(error);
-            ptr::null_mut()
-        }
-    }
+    })
 }
 
 fn stream_window_geometry(
@@ -1943,93 +1836,41 @@ pub unsafe extern "C" fn snow_capture_stream_frame_window_geometry(
 pub unsafe extern "C" fn snow_capture_stream_create_region(
     config: *const SnowCaptureStreamConfig,
 ) -> *mut SnowCaptureStreamImpl {
-    let config = match unsafe { read_stream_config(config) } {
-        Ok(config) => config,
-        Err(error) => {
-            set_last_error(error);
-            return ptr::null_mut();
-        }
-    };
-    let region = match CaptureRegion::new(config.x, config.y, config.width, config.height) {
-        Ok(region) => region,
-        Err(error) => {
-            set_last_error(error);
-            return ptr::null_mut();
-        }
-    };
-    let output_pixel_format = match parse_pixel_format(config.pixel_format) {
-        Ok(format) => format,
-        Err(error) => {
-            set_last_error(error);
-            return ptr::null_mut();
-        }
-    };
-    let wgc_update_mode = match parse_wgc_update_mode(config.wgc_update_mode) {
-        Ok(mode) => mode,
-        Err(error) => {
-            set_last_error(error);
-            return ptr::null_mut();
-        }
-    };
-    let capture_backend = match parse_capture_backend(config.capture_backend) {
-        Ok(backend) => backend,
-        Err(error) => {
-            set_last_error(error);
-            return ptr::null_mut();
-        }
-    };
-    let options = match unsafe {
-        apply_exclusions(
-            stream_capture_options(config, output_pixel_format, wgc_update_mode),
-            config.exclusions,
-        )
-    } {
-        Ok(options) => options,
-        Err(error) => {
-            set_last_error(error);
-            return ptr::null_mut();
-        }
-    };
-    let system = match CaptureSystem::builder()
-        .with_backend_kind(capture_backend)
-        .build()
-    {
-        Ok(system) => system,
-        Err(error) => {
-            set_last_error(error);
-            return ptr::null_mut();
-        }
-    };
-    let session = match system.open_session(CaptureTarget::Region(region), options) {
-        Ok(session) => session,
-        Err(error) => {
-            set_last_error(error);
-            return ptr::null_mut();
-        }
-    };
-    let stream_config = CaptureStreamConfig {
-        target_fps: config.target_fps,
-        buffer_depth: config.buffer_depth as usize,
-        max_consecutive_errors: config.max_consecutive_errors as usize,
-        adaptive_fps: config.adaptive_fps != 0,
-        min_fps: config.min_fps,
-        pause_on_resolution_change: false,
-        include_cursor: config.include_cursor != 0,
-    };
-    let stream = match CaptureStream::spawn(session, stream_config) {
-        Ok(stream) => stream,
-        Err(error) => {
-            set_capture_failure(error.into());
-            return ptr::null_mut();
-        }
-    };
-    clear_last_error();
-    Box::into_raw(Box::new(SnowCaptureStreamImpl {
-        stream,
-        origin_x: config.x,
-        origin_y: config.y,
-        window_target: None,
-    }))
+    create_stream(|| {
+        let config = unsafe { read_stream_config(config) }?;
+        let region = CaptureRegion::new(config.x, config.y, config.width, config.height)?;
+        let output_pixel_format = parse_pixel_format(config.pixel_format)?;
+        let wgc_update_mode = parse_wgc_update_mode(config.wgc_update_mode)?;
+        let capture_backend = parse_capture_backend(config.capture_backend)?;
+        let options = unsafe {
+            apply_exclusions(
+                stream_capture_options(config, output_pixel_format, wgc_update_mode),
+                config.exclusions,
+            )
+        }?;
+        let system = CaptureSystem::builder()
+            .with_backend_kind(capture_backend)
+            .build()?;
+        let session = system.open_session(CaptureTarget::Region(region), options)?;
+        let stream = CaptureStream::spawn(
+            session,
+            CaptureStreamConfig {
+                target_fps: config.target_fps,
+                buffer_depth: config.buffer_depth as usize,
+                max_consecutive_errors: config.max_consecutive_errors as usize,
+                adaptive_fps: config.adaptive_fps != 0,
+                min_fps: config.min_fps,
+                pause_on_resolution_change: false,
+                include_cursor: config.include_cursor != 0,
+            },
+        )?;
+        Ok(SnowCaptureStreamImpl {
+            stream,
+            origin_x: config.x,
+            origin_y: config.y,
+            window_target: None,
+        })
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2235,196 +2076,6 @@ pub unsafe extern "C" fn snow_capture_stream_stats(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn snow_capture_window_session_create(
-    config: *const SnowCaptureWindowSessionConfig,
-) -> *mut SnowCaptureWindowSessionImpl {
-    if config.is_null() {
-        set_last_error("window session config is null");
-        return ptr::null_mut();
-    }
-    let config = unsafe { &*config };
-    if config.hwnd == 0 {
-        set_last_error("window handle is null");
-        return ptr::null_mut();
-    }
-    let output_pixel_format = match parse_pixel_format(config.pixel_format) {
-        Ok(format) => format,
-        Err(error) => {
-            set_last_error(error);
-            return ptr::null_mut();
-        }
-    };
-    let options = match snapshot_options(
-        config.capture_retry_count,
-        config.wgc_update_mode,
-        output_pixel_format,
-    ) {
-        Ok(options) => options,
-        Err(error) => {
-            set_last_error(error);
-            return ptr::null_mut();
-        }
-    };
-    let capture_backend = match parse_capture_backend(config.capture_backend) {
-        Ok(backend) => backend,
-        Err(error) => {
-            set_last_error(error);
-            return ptr::null_mut();
-        }
-    };
-
-    let system = match CaptureSystem::builder()
-        .with_backend_kind(capture_backend)
-        .build()
-    {
-        Ok(system) => system,
-        Err(error) => {
-            set_last_error(error);
-            return ptr::null_mut();
-        }
-    };
-    let id = match native_window_id(config.hwnd) {
-        Ok(id) => id,
-        Err(error) => {
-            set_last_error(error);
-            return ptr::null_mut();
-        }
-    };
-    let target = CaptureTarget::Window(id);
-    let session = match system.open_session(target, options) {
-        Ok(session) => session,
-        Err(error) => {
-            set_last_error(error);
-            return ptr::null_mut();
-        }
-    };
-    clear_last_error();
-    Box::into_raw(Box::new(SnowCaptureWindowSessionImpl {
-        session,
-        frame: Frame::empty(),
-    }))
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn snow_capture_window_session_destroy(
-    session: *mut SnowCaptureWindowSessionImpl,
-) {
-    if !session.is_null() {
-        drop(unsafe { Box::from_raw(session) });
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn snow_capture_window_session_prepare(
-    session: *mut SnowCaptureWindowSessionImpl,
-) -> u8 {
-    if session.is_null() {
-        set_last_error("window session is null");
-        return 0;
-    }
-    let session = unsafe { &mut *session };
-    match session.session.prewarm_environment() {
-        Ok(_) => {
-            clear_last_error();
-            1
-        }
-        Err(error) => {
-            set_last_error(error);
-            0
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn snow_capture_window_session_capture(
-    session: *mut SnowCaptureWindowSessionImpl,
-    out_info: *mut SnowCaptureWindowFrameInfo,
-) -> u8 {
-    if out_info.is_null() {
-        set_last_error("window frame out_info is null");
-        return 0;
-    }
-    if session.is_null() {
-        set_last_error("window session is null");
-        return 0;
-    }
-    let session = unsafe { &mut *session };
-    if let Err(error) = session.session.capture_once_into(&mut session.frame) {
-        set_capture_failure(error.into());
-        return 0;
-    }
-    if session.session.active_capture_access_count() != 0 {
-        set_last_error("capture access remained active after one-shot window capture");
-        return 0;
-    }
-    let target = match session
-        .session
-        .target_info_for_backend(session.frame.metadata().backend_kind())
-    {
-        Ok(info) => info,
-        Err(error) => {
-            set_last_error(error);
-            return 0;
-        }
-    };
-    let frame = SnapshotWindowFrame {
-        x: target.origin_x,
-        y: target.origin_y,
-        frame: Arc::new(session.frame.clone()),
-    };
-    if let Err(error) = write_window_frame_info(&frame, out_info) {
-        set_last_error(error);
-        return 0;
-    }
-    clear_last_error();
-    1
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn snow_capture_window_session_frame_retain(
-    session: *const SnowCaptureWindowSessionImpl,
-) -> *mut SnowCaptureFrameLeaseImpl {
-    if session.is_null() {
-        set_last_error("window session is null");
-        return ptr::null_mut();
-    }
-    let session = unsafe { &*session };
-    if session.frame.as_bytes().is_empty() {
-        set_last_error("window session has no captured frame");
-        return ptr::null_mut();
-    }
-    clear_last_error();
-    Box::into_raw(Box::new(SnowCaptureFrameLeaseImpl {
-        _frame: Arc::new(session.frame.clone()),
-    }))
-}
-
-/// Clears the session-owned frame and returns the window session to its
-/// lightweight prepared state. Any previously retained frame lease remains
-/// valid until that lease is released.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn snow_capture_window_session_release_frame(
-    session: *mut SnowCaptureWindowSessionImpl,
-) -> u8 {
-    if session.is_null() {
-        set_last_error("window session is null");
-        return 0;
-    }
-    let session = unsafe { &mut *session };
-    session.frame = Frame::empty();
-    match session.session.reset_to_prepared() {
-        Ok(()) => {
-            clear_last_error();
-            1
-        }
-        Err(error) => {
-            set_last_error(error);
-            0
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn snow_capture_screenshot_result_display_count(
     result: *const SnowCaptureScreenshotResultImpl,
 ) -> usize {
@@ -2566,6 +2217,22 @@ pub mod macos;
 mod tests {
 
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stream_creation_preserves_discovery_timeout_status() {
+        let stream = create_stream(|| Err(CaptureError::FirstFrameTimeout.into()));
+        assert!(stream.is_null());
+        assert_eq!(
+            snow_capture_last_error_status(),
+            SnowCaptureErrorStatus::FirstFrameTimeout
+        );
+        assert!(unsafe { snow_capture_stream_create_region(ptr::null()) }.is_null());
+        assert_eq!(
+            snow_capture_last_error_status(),
+            SnowCaptureErrorStatus::Other
+        );
+    }
 
     #[test]
     fn first_frame_timeout_status_lasts_until_the_next_ffi_result() {
@@ -2900,10 +2567,6 @@ mod tests {
             let mut desktop: SnowCaptureDesktopSessionConfig = unsafe { std::mem::zeroed() };
             desktop.exclusions = exclusions;
             assert!(snow_capture_desktop_session_create(&desktop).is_null());
-            let mut monitor: SnowCaptureMonitorSessionConfig = unsafe { std::mem::zeroed() };
-            monitor.device_name_utf8 = c"test-display".as_ptr();
-            monitor.exclusions = exclusions;
-            assert!(unsafe { snow_capture_monitor_session_create(&monitor) }.is_null());
             let mut region: SnowCaptureRegionSessionConfig = unsafe { std::mem::zeroed() };
             region.width = 64;
             region.height = 64;
@@ -2966,7 +2629,7 @@ mod tests {
                         2,
                         1,
                         CursorCompositionMode::AlphaBlend,
-                        vec![255, 0, 0, 255, 20, 40, 60, 255],
+                        vec![255, 0, 0, 128, 20, 40, 60, 255],
                     )),
                 })
                 .unwrap(),
@@ -2985,8 +2648,64 @@ mod tests {
             );
             assert!(!lease.is_null());
             assert_eq!((&*result).frames[0].frame.as_bytes(), &[7; 16]);
+            let (mut x, mut y) = (0.0, 0.0);
+            assert_eq!(
+                snow_capture_cursor_snapshot_position(snapshot, &mut x, &mut y),
+                1
+            );
+            assert_eq!((x, y), (-10.0, 20.0));
+            assert_eq!(
+                snow_capture_cursor_snapshot_position(snapshot, ptr::null_mut(), &mut y),
+                0
+            );
+            let mut window_info = std::mem::zeroed::<SnowCaptureFrameInfo>();
+            let mut window_lease = ptr::null_mut();
+            assert_eq!(
+                snow_capture_screenshot_result_cursor_patch(
+                    result,
+                    snapshot,
+                    usize::MAX,
+                    &mut window_info,
+                    &mut window_lease,
+                ),
+                0
+            );
+            assert!(window_lease.is_null());
+            let window = SnapshotWindowFrame {
+                x: -11,
+                y: 19,
+                frame: Arc::new(Frame::from_bgra8(2, 2, vec![42; 16]).unwrap()),
+            };
+            let original = window.frame.clone();
+            (*result).focused_window = Some(window);
+            assert_eq!(
+                snow_capture_screenshot_result_cursor_patch(
+                    result,
+                    snapshot,
+                    usize::MAX,
+                    &mut window_info,
+                    &mut window_lease,
+                ),
+                1
+            );
+            assert!(!window_lease.is_null());
+            assert_eq!(
+                (
+                    window_info.x,
+                    window_info.y,
+                    window_info.width,
+                    window_info.height
+                ),
+                (0, 1, 2, 1)
+            );
+            assert_eq!(original.as_bytes(), &[42; 16]);
             snow_capture_screenshot_result_destroy(result);
             snow_capture_cursor_snapshot_destroy(snapshot);
+            assert_eq!(
+                std::slice::from_raw_parts(window_info.rgba_bytes, window_info.rgba_len),
+                &[5, 5, 224, 149, 60, 40, 20, 255]
+            );
+            snow_capture_frame_lease_release(window_lease);
             assert_eq!(
                 std::slice::from_raw_parts(info.rgba_bytes, info.rgba_len),
                 &[20, 40, 60, 255]
@@ -3003,6 +2722,11 @@ mod tests {
                 })
                 .unwrap(),
             };
+            assert_eq!(
+                snow_capture_cursor_snapshot_position(&hidden, &mut x, &mut y),
+                0
+            );
+            assert_eq!((x, y), (-10.0, 20.0));
             assert_eq!(
                 snow_capture_screenshot_result_cursor_patch(
                     result, &hidden, 0, &mut info, &mut lease
@@ -3112,13 +2836,6 @@ mod tests {
     }
 
     #[test]
-    fn window_frame_release_null_session_fails() {
-        let ok = unsafe { snow_capture_window_session_release_frame(ptr::null_mut()) };
-        assert_eq!(ok, 0);
-        assert!(!snow_capture_last_error_message().is_null());
-    }
-
-    #[test]
     fn region_session_rejects_null_and_empty_config() {
         assert!(unsafe { snow_capture_region_session_create(ptr::null()) }.is_null());
 
@@ -3135,40 +2852,6 @@ mod tests {
             reserved: [0; 29],
         };
         assert!(unsafe { snow_capture_region_session_create(&config) }.is_null());
-    }
-
-    #[test]
-    fn monitor_session_rejects_missing_names_without_opening_capture() {
-        assert!(unsafe { snow_capture_monitor_session_create(ptr::null()) }.is_null());
-        let mut config = SnowCaptureMonitorSessionConfig {
-            exclusions: Default::default(),
-            device_name_utf8: ptr::null(),
-            capture_retry_count: 1,
-            pixel_format: 0,
-            reserved: [0; 31],
-        };
-        assert!(unsafe { snow_capture_monitor_session_create(&config) }.is_null());
-        config.device_name_utf8 = c"".as_ptr();
-        assert!(unsafe { snow_capture_monitor_session_create(&config) }.is_null());
-        assert_eq!(
-            unsafe { snow_capture_monitor_session_capture(ptr::null_mut(), ptr::null_mut()) },
-            0
-        );
-        assert!(unsafe { snow_capture_monitor_session_frame_retain(ptr::null()) }.is_null());
-    }
-
-    #[test]
-    fn monitor_selection_requires_exact_device_identity() {
-        let first = test_entry();
-        let mut second = test_entry();
-        second.id = MonitorId::from_name(2, "secondary", false);
-        assert_eq!(
-            select_monitor_entry(vec![first.clone(), second.clone()], "secondary")
-                .unwrap()
-                .id,
-            second.id
-        );
-        assert!(select_monitor_entry(vec![first, second], "disconnected").is_err());
     }
 
     #[test]
@@ -3189,47 +2872,6 @@ mod tests {
         );
         assert_eq!(
             unsafe { snow_capture_region_session_prepare(ptr::null_mut()) },
-            0
-        );
-    }
-
-    #[test]
-    fn window_session_rejects_null_and_empty_config() {
-        assert!(unsafe { snow_capture_window_session_create(ptr::null()) }.is_null());
-
-        let config = SnowCaptureWindowSessionConfig {
-            hwnd: 0,
-            capture_retry_count: 1,
-            wgc_update_mode: 0,
-            capture_backend: 0,
-            pixel_format: 0,
-            reserved: [0; 29],
-        };
-        assert!(unsafe { snow_capture_window_session_create(&config) }.is_null());
-    }
-
-    #[test]
-    fn window_capture_rejects_null_handles() {
-        let mut info = SnowCaptureWindowFrameInfo {
-            version: WINDOW_FRAME_INFO_VERSION,
-            struct_size: std::mem::size_of::<SnowCaptureWindowFrameInfo>() as u32,
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-            stride_bytes: 0,
-            rgba_bytes: ptr::null(),
-            rgba_len: 0,
-            backend_kind: 0,
-            pixel_format: 0,
-            reserved: [0; 6],
-        };
-        assert_eq!(
-            unsafe { snow_capture_window_session_capture(ptr::null_mut(), &mut info) },
-            0
-        );
-        assert_eq!(
-            unsafe { snow_capture_window_session_prepare(ptr::null_mut()) },
             0
         );
     }
@@ -3562,14 +3204,6 @@ mod tests {
             pointer_sized_prefix + 32
         );
         assert_eq!(
-            std::mem::offset_of!(SnowCaptureMonitorSessionConfig, exclusions),
-            pointer_sized_prefix * 2 + 32
-        );
-        assert_eq!(
-            std::mem::size_of::<SnowCaptureMonitorSessionConfig>(),
-            pointer_sized_prefix * 6 + 32
-        );
-        assert_eq!(
             std::mem::offset_of!(SnowCaptureRegionSessionConfig, exclusions),
             16 + pointer_sized_prefix + 32
         );
@@ -3581,10 +3215,6 @@ mod tests {
         assert_eq!(
             std::mem::size_of::<SnowCaptureDesktopSessionConfig>(),
             pointer_sized_prefix * 5 + 32
-        );
-        assert_eq!(
-            std::mem::size_of::<SnowCaptureWindowSessionConfig>(),
-            pointer_sized_prefix * 2 + 32
         );
         assert_eq!(
             std::mem::size_of::<SnowCaptureRegionSessionConfig>(),
