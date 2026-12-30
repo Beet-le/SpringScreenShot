@@ -64,7 +64,7 @@ void recordSample(const UsageSample& sample) noexcept {
         ++buffer.dropped;
         return;
     }
-    buffer.samples[buffer.head++] = sample;
+    buffer.samples[static_cast<std::size_t>(buffer.head++)] = sample;
 }
 
 qsizetype takeSamples(std::span<UsageSample> out) noexcept {
@@ -123,8 +123,8 @@ class SystemNetworkProxyFactory final : public QNetworkProxyFactory {
 class UsageTelemetry final : public QObject {
   public:
     explicit UsageTelemetry(Options options)
-        : m_options(std::move(options)), m_useSystemProxy(m_options.useSystemProxy),
-          m_timer(new QTimer(this)) {
+        : m_options(std::move(options)), m_timer(new QTimer(this)),
+          m_useSystemProxy(m_options.useSystemProxy) {
         m_timer->setSingleShot(true);
         QObject::connect(m_timer, &QTimer::timeout, this, [this] { tick(); });
     }

@@ -2,6 +2,8 @@
 
 #include "snow_capture.h"
 
+#include <QtGlobal>
+
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
@@ -17,6 +19,14 @@ void require(bool condition, const char* message) {
 
 void screenshotSettingsResolveThroughOnePolicy() {
     using namespace snow_shot::presentation::capture;
+#ifdef Q_OS_LINUX
+    for (const auto* value : {"auto", "dxgi", "wgc", "gdi", "unknown", "",
+                              static_cast<const char*>(nullptr)}) {
+        require(nativeBackendForNormalScreenshot(screenshotApiModeFromValue(value)) ==
+                    SNOW_CAPTURE_BACKEND_AUTO,
+                "Linux must let the native X11 session choose its capture backend");
+    }
+#else
     for (const auto* value : {"auto", "unknown", "", static_cast<const char*>(nullptr)}) {
         require(nativeBackendForNormalScreenshot(screenshotApiModeFromValue(value)) ==
                     SNOW_CAPTURE_SCREENSHOT_BACKEND_DISPLAY_AUTO,
@@ -34,6 +44,7 @@ void screenshotSettingsResolveThroughOnePolicy() {
                     nativeBackendForNormalScreenshot(mode) == expected,
                 "explicit screenshot API settings must override Auto");
     }
+#endif
 }
 } // namespace
 

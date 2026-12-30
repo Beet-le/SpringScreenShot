@@ -44,7 +44,7 @@ if (VCPKG_TARGET_ARCHITECTURE STREQUAL "x86" OR VCPKG_TARGET_ARCHITECTURE STREQU
 endif()
 
 set(OPTIONS "--enable-pic --disable-doc --enable-runtime-cpudetect --disable-autodetect")
-if("snow-shot-minimal" IN_LIST FEATURES OR "snow-shot-macos-minimal" IN_LIST FEATURES)
+if("snow-shot-minimal" IN_LIST FEATURES OR "snow-shot-macos-minimal" IN_LIST FEATURES OR "snow-shot-linux-minimal" IN_LIST FEATURES)
     string(APPEND OPTIONS " --disable-everything")
 endif()
 
@@ -696,6 +696,23 @@ if("snow-shot-macos-minimal" IN_LIST FEATURES)
     )
 endif()
 
+if("snow-shot-linux-minimal" IN_LIST FEATURES)
+    if(NOT VCPKG_TARGET_IS_LINUX)
+        message(FATAL_ERROR "ffmpeg[snow-shot-linux-minimal] requires Linux")
+    endif()
+    string(APPEND OPTIONS
+        " --disable-network"
+        " --enable-decoder=h264,hevc,gif,png,apng,webp,webp_anim,aac,pcm_s16le,pcm_f32le"
+        " --enable-encoder=libx264,libx265,libwebp_anim,aac"
+        " --enable-muxer=mp4,gif,apng,webp"
+        " --enable-demuxer=mov,gif,apng,webp,webp_anim"
+        " --enable-parser=h264,hevc,aac,gif"
+        " --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,vp9_superframe"
+        " --enable-protocol=file"
+        " --enable-filter=abuffer,abuffersink,atempo"
+    )
+endif()
+
 set(OPTIONS_CROSS "--enable-cross-compile")
 
 # ffmpeg needs --cross-prefix option to use appropriate tools for cross-compiling.
@@ -919,7 +936,7 @@ if (NOT VCPKG_BUILD_TYPE OR VCPKG_BUILD_TYPE STREQUAL "debug")
     z_vcpkg_restore_pkgconfig_path()
 endif()
 
-if("snow-shot-minimal" IN_LIST FEATURES)
+if("snow-shot-minimal" IN_LIST FEATURES OR "snow-shot-linux-minimal" IN_LIST FEATURES)
     set(_snow_shot_ffmpeg_components
         "${CURRENT_BUILDTREES_DIR}/${TARGET_TRIPLET}-rel/config_components.h")
     if(NOT EXISTS "${_snow_shot_ffmpeg_components}")

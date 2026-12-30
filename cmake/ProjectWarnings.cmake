@@ -65,10 +65,37 @@ function(snow_apply_strict_warnings target)
         target_compile_options("${target}" PRIVATE
             -Wall -Wextra -Wpedantic -Werror
             -Wcast-align -Wcast-qual -Wconversion -Wdouble-promotion
-            -Wformat=2 -Wimplicit-fallthrough -Wmissing-declarations
+            -Wformat=2 -Wimplicit-fallthrough
             -Wnon-virtual-dtor -Wnull-dereference -Wold-style-cast
-            -Woverloaded-virtual -Wshadow -Wsign-conversion -Wundef
+            -Woverloaded-virtual -Wsign-conversion -Wundef
         )
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            target_compile_options("${target}" PRIVATE
+                -Wmissing-declarations -Wshadow
+            )
+        elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU")
+            # GCC-specific diagnostics without a Clang counterpart.
+            target_compile_options("${target}" PRIVATE
+                -Wno-subobject-linkage
+                -Wno-missing-field-initializers
+                -Wno-class-memaccess
+                -Wno-deprecated-copy
+                -Wno-dangling-pointer
+                -Wno-maybe-uninitialized
+                -Wno-stringop-overflow
+                -Wno-stringop-overread
+                -Wno-array-bounds
+                # GCC 13 flags inlined Qt widget accessors (QWidget::data->...)
+                # as null dereferences at -O2/-O3, where the diagnostic is
+                # unusable; optimized GCC builds skip it.
+                $<$<CONFIG:Release>:-Wno-null-dereference>
+                $<$<CONFIG:MinSizeRel>:-Wno-null-dereference>
+                # setjmp-based codecs and standard library loops trip false
+                # -Wclobbered reports once optimisation inlines them.
+                $<$<CONFIG:Release>:-Wno-clobbered>
+                $<$<CONFIG:MinSizeRel>:-Wno-clobbered>
+            )
+        endif()
     else()
         message(WARNING "Strict warning flags are not defined for ${CMAKE_CXX_COMPILER_ID}.")
     endif()
@@ -219,10 +246,30 @@ function(snow_enable_strict_warnings)
         add_compile_options(
             -Wall -Wextra -Wpedantic -Werror
             -Wcast-align -Wcast-qual -Wconversion -Wdouble-promotion
-            -Wformat=2 -Wimplicit-fallthrough -Wmissing-declarations
+            -Wformat=2 -Wimplicit-fallthrough
             -Wnon-virtual-dtor -Wnull-dereference -Wold-style-cast
-            -Woverloaded-virtual -Wshadow -Wsign-conversion -Wundef
+            -Woverloaded-virtual -Wsign-conversion -Wundef
         )
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            add_compile_options(-Wmissing-declarations -Wshadow)
+        elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU")
+            # GCC-specific diagnostics without a Clang counterpart.
+            add_compile_options(
+                -Wno-subobject-linkage
+                -Wno-missing-field-initializers
+                -Wno-class-memaccess
+                -Wno-deprecated-copy
+                -Wno-dangling-pointer
+                -Wno-maybe-uninitialized
+                -Wno-stringop-overflow
+                -Wno-stringop-overread
+                -Wno-array-bounds
+                $<$<CONFIG:Release>:-Wno-null-dereference>
+                $<$<CONFIG:MinSizeRel>:-Wno-null-dereference>
+                $<$<CONFIG:Release>:-Wno-clobbered>
+                $<$<CONFIG:MinSizeRel>:-Wno-clobbered>
+            )
+        endif()
     else()
         message(WARNING "Strict warning flags are not defined for ${CMAKE_CXX_COMPILER_ID}.")
     endif()

@@ -23,6 +23,11 @@ std::uint8_t nativeBackendForNormalScreenshot(ScreenshotApiMode mode) noexcept {
 #ifdef Q_OS_MACOS
     Q_UNUSED(mode);
     return SNOW_CAPTURE_BACKEND_SCREEN_CAPTURE_KIT;
+#elif defined(Q_OS_LINUX)
+    // Windows capture API preferences do not map to X11; let the native session
+    // choose the X11 SHM or Composite backend from the current display.
+    Q_UNUSED(mode);
+    return SNOW_CAPTURE_BACKEND_AUTO;
 #else
     switch (mode) {
     case ScreenshotApiMode::Dxgi:

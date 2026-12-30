@@ -64,6 +64,12 @@ UsageTool toolForCanvasTool(SnowCanvasTool tool) {
         return UsageTool::Magnifier;
     case SnowCanvasTool::SpeechBubble:
         return UsageTool::SpeechBubble;
+    case SnowCanvasTool::Bracket:
+        // The telemetry catalogue has no dedicated bracket dimension yet; it is a shape tool.
+        return UsageTool::Shape;
+    case SnowCanvasTool::SmartEraser:
+        // Smart erase is part of the eraser family for usage accounting.
+        return UsageTool::Eraser;
     }
     return UsageTool::Unknown;
 }

@@ -35,8 +35,11 @@ function(snow_workspace_configure_paths)
             include(SnowWindowsArchitecture)
             snow_configure_windows_architecture()
             set(_snow_default_triplet "${SNOW_WINDOWS_ARCHITECTURE}-windows")
+        elseif(SNOW_PLATFORM_LINUX)
+            set(_snow_default_triplet "${SNOW_LINUX_ARCHITECTURE}-linux-snow-shot")
         else()
-            set(_snow_default_triplet "x64-windows")
+            message(FATAL_ERROR
+                "Unsupported platform for vcpkg triplet selection: ${CMAKE_SYSTEM_NAME}")
         endif()
         set(VCPKG_TARGET_TRIPLET "${_snow_default_triplet}" CACHE STRING
             "vcpkg target triplet used by this build." FORCE)
@@ -131,7 +134,7 @@ function(snow_workspace_configure_options)
             "MSVC runtime used for static release builds." FORCE)
     endif()
 
-    if(SNOW_APPS_RELEASE_STATIC AND VCPKG_TARGET_TRIPLET MATCHES "^(x64|arm64)-windows$")
+    if(SNOW_APPS_RELEASE_STATIC AND VCPKG_TARGET_TRIPLET MATCHES "^(x64|arm64)-(windows|linux)$")
         message(WARNING
             "SNOW_APPS_RELEASE_STATIC is enabled with ${VCPKG_TARGET_TRIPLET}. "
             "Use the matching Snow Shot release preset for static vcpkg libraries.")

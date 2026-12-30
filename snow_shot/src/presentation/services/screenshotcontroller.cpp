@@ -132,7 +132,9 @@
 #include "snow_shot/presentation/screenshottoolbarwindow.h"
 #include "snow_shot/presentation/screenshotwheelinput.h"
 #include "snow_shot/presentation/screenshottoolcommandworkflow.h"
+#if SNOW_SHOT_HAS_RECORDING
 #include "snow_shot/presentation/screenrecordingcontroller.h"
+#endif
 #include "snow_shot/presentation/screenrecordingfolder.h"
 #include "snow_shot/presentation/windowshortcutmanager.h"
 #include "../pinned/screenshotpintoperfinstrumentation.h"
@@ -437,7 +439,9 @@ struct ScreenshotController::Impl final : public ScreenshotToolbarCommandSink,
     void createSelectionWorkflows();
     [[nodiscard]] bool ensureRecognitionFeature();
     [[nodiscard]] bool ensureScrollingFeature();
+#if SNOW_SHOT_HAS_RECORDING
     [[nodiscard]] bool ensureRecordingFeature();
+#endif
     [[nodiscard]] bool ensureExportFeature();
     void restoreSelectionPreferences();
     [[nodiscard]] bool ensureCanvasSamplingUi();
@@ -1046,10 +1050,14 @@ struct ScreenshotController::Impl final : public ScreenshotToolbarCommandSink,
 #ifdef Q_OS_MACOS
     std::optional<snow_shot::presentation::AppPermissionSnapshot> m_recordingPreviewPermissions;
 #endif
+#if SNOW_SHOT_HAS_RECORDING
     std::unique_ptr<ScreenRecordingController> m_screenRecordingController;
+#endif
     bool m_constructingRecognitionFeature = false;
     bool m_constructingScrollingFeature = false;
+#if SNOW_SHOT_HAS_RECORDING
     bool m_constructingRecordingFeature = false;
+#endif
     bool m_constructingExportFeature = false;
     bool m_constructingCanvasSamplingUi = false;
 };
@@ -1836,6 +1844,7 @@ bool ScreenshotController::Impl::ensureScrollingFeature() {
     return m_scrollingCaptureController != nullptr;
 }
 
+#if SNOW_SHOT_HAS_RECORDING
 bool ScreenshotController::Impl::ensureRecordingFeature() {
     if (m_screenRecordingController != nullptr) {
         return true;
@@ -1863,6 +1872,7 @@ bool ScreenshotController::Impl::ensureRecordingFeature() {
 #endif
     return m_screenRecordingController != nullptr;
 }
+#endif
 
 bool ScreenshotController::Impl::ensureCanvasSamplingUi() {
     if (m_canvasColorSampling != nullptr) {
@@ -6655,6 +6665,7 @@ bool ScreenshotController::Impl::prepareHistoryCandidate(
 }
 
 void ScreenshotController::Impl::startScreenRecording() {
+#if SNOW_SHOT_HAS_RECORDING
     snow_shot::presentation::recording::startScreenshotRecording(
         captureBounds(), m_geometry.canvasOrigin(),
         {owner, [this]() { return ensureRecordingFeature(); },
@@ -6666,6 +6677,7 @@ void ScreenshotController::Impl::startScreenRecording() {
              m_screenRecordingController->open(recordingRegion);
              emit owner.captureActivityChanged(QStringLiteral("recording-transition"), false);
          }});
+#endif
 }
 
 void ScreenshotController::Impl::setShapeStyleFromToolbar(const SnowCanvasShapeStyle& style,
@@ -7541,8 +7553,10 @@ void ScreenshotController::Impl::shutdown() {
     m_selectionExportUiServices.reset();
     m_exportService.reset();
     m_selectionSettings.reset();
+#if SNOW_SHOT_HAS_RECORDING
     m_screenRecordingController.reset();
     emit owner.captureActivityChanged(QStringLiteral("recording-transition"), false);
+#endif
     m_autoFilterController.reset();
     m_overlayCoordinator.reset();
     m_overlayEventAdapter.reset();
@@ -7630,6 +7644,14 @@ void ScreenshotController::setCaptureSuspended(bool suspended) {
 }
 
 bool ScreenshotController::blocksApplicationUpdate(bool includeCaptureSuspension) const {
+    bool recordingActive = false;
+#if SNOW_SHOT_HAS_RECORDING
+    recordingActive =
+        m_impl->m_screenRecordingController != nullptr &&
+        (m_impl->m_screenRecordingController->isOpen() ||
+         m_impl->m_screenRecordingController->isRecording() ||
+         m_impl->m_screenRecordingController->hasPendingExports());
+#endif
     return !m_impl->canBeginCapture(includeCaptureSuspension) || m_impl->m_filePinQueue.active() ||
            m_impl->clipboardPinPending() || m_impl->m_historyPinQueue.active() ||
            (m_impl->m_selectionExportUiServices &&
@@ -7638,15 +7660,16 @@ bool ScreenshotController::blocksApplicationUpdate(bool includeCaptureSuspension
            !m_impl->m_recognitionSaveJobs.isEmpty() ||
            m_impl->m_clipboardScope.pendingCount() > 0 ||
            static_cast<bool>(m_impl->m_cancelSaveDialog) ||
-           ScreenshotExportCoordinator::shared().pendingJobCount() > 0 ||
-           (m_impl->m_screenRecordingController != nullptr &&
-            (m_impl->m_screenRecordingController->isOpen() ||
-             m_impl->m_screenRecordingController->isRecording() ||
-             m_impl->m_screenRecordingController->hasPendingExports()));
+           ScreenshotExportCoordinator::shared().pendingJobCount() > 0 || recordingActive;
 }
 
 bool ScreenshotController::blocksMemoryTrimming(bool includeCaptureSuspension) const {
     const auto& state = *m_impl;
+    bool recordingActive = false;
+#if SNOW_SHOT_HAS_RECORDING
+    recordingActive = state.m_screenRecordingController &&
+                      state.m_screenRecordingController->blocksMemoryTrimming();
+#endif
     return !state.canBeginCapture(includeCaptureSuspension) || state.m_recaptureBusy ||
            state.m_globalMouseDrag.active() || state.clipboardPinPending() ||
            state.m_filePinBatch.active() || state.m_filePinQueue.active() ||
@@ -7658,8 +7681,7 @@ bool ScreenshotController::blocksMemoryTrimming(bool includeCaptureSuspension) c
            static_cast<bool>(state.m_cancelSaveDialog) ||
            (state.m_historyService && state.m_historyService->navigationInProgress()) ||
            (state.m_scrollingCaptureController && state.m_scrollingCaptureController->active()) ||
-           (state.m_screenRecordingController &&
-            state.m_screenRecordingController->blocksMemoryTrimming());
+           recordingActive;
 }
 
 bool ScreenshotController::captureAcquisitionActive() const {
@@ -7777,10 +7799,12 @@ bool ScreenshotController::handleActiveScreenshotShortcut(
     const auto state = m_impl->m_captureState.sessionState;
     if (!m_impl->m_captureState.active())
         return false;
+#if SNOW_SHOT_HAS_RECORDING
     if (action == snow_shot::presentation::GlobalShortcutAction::ScreenRecordCopy &&
         m_impl->m_screenRecordingController != nullptr &&
         m_impl->m_screenRecordingController->isOpen())
         return false;
+#endif
     const bool ready = (state == ScreenshotSessionState::OverlayVisible ||
                         state == ScreenshotSessionState::Editing) &&
                        !captureAcquisitionActive() &&
@@ -7925,8 +7949,10 @@ void ScreenshotController::captureAndCopySelection() {
 void ScreenshotController::setRecordingPermissionCheck(
     std::function<bool(bool, bool, bool, bool)> check) {
     m_impl->m_recordingPermissionCheck = std::move(check);
+#if SNOW_SHOT_HAS_RECORDING
     if (m_impl->m_screenRecordingController)
         m_impl->m_screenRecordingController->setPermissionCheck(m_impl->m_recordingPermissionCheck);
+#endif
 }
 
 #ifdef Q_OS_MACOS
@@ -7939,11 +7965,16 @@ void ScreenshotController::setRecordingPreviewPermissionSnapshot(
 #endif
 
 void ScreenshotController::prepareForSessionEnd(int timeoutMs) {
+#if SNOW_SHOT_HAS_RECORDING
     if (m_impl->m_screenRecordingController)
         m_impl->m_screenRecordingController->prepareForSessionEnd(timeoutMs);
+#else
+    Q_UNUSED(timeoutMs);
+#endif
 }
 
 void ScreenshotController::captureAndStartScreenRecording() {
+#if SNOW_SHOT_HAS_RECORDING
     using namespace snow_shot::presentation;
     if (!m_impl->canBeginCapture())
         return;
@@ -7960,9 +7991,11 @@ void ScreenshotController::captureAndStartScreenRecording() {
     if (!lifetime)
         return;
     static_cast<void>(m_impl->beginCapture({.action = CaptureAction::StartVideo}));
+#endif
 }
 
 void ScreenshotController::startOrStopScreenRecordingAndCopy() {
+#if SNOW_SHOT_HAS_RECORDING
     if (m_impl->m_screenRecordingController == nullptr) {
         captureAndStartScreenRecording();
         return;
@@ -7974,13 +8007,17 @@ void ScreenshotController::startOrStopScreenRecordingAndCopy() {
     } else {
         m_impl->m_screenRecordingController->stopRecordingAndCopy();
     }
+#endif
 }
 
 void ScreenshotController::openScreenRecordingFolder() {
-    if (m_impl->m_screenRecordingController)
+#if SNOW_SHOT_HAS_RECORDING
+    if (m_impl->m_screenRecordingController) {
         m_impl->m_screenRecordingController->openRecordingFolder();
-    else
-        static_cast<void>(snow_shot::presentation::recording::openScreenRecordingFolder());
+        return;
+    }
+#endif
+    static_cast<void>(snow_shot::presentation::recording::openScreenRecordingFolder());
 }
 
 std::optional<ScreenshotSelectionParams> ScreenshotController::selectionForRepeatCapture(
@@ -8907,7 +8944,11 @@ bool ScreenshotController::mcpPresentDocument(ScreenshotHistoryEntry entry,
 }
 
 ScreenRecordingController* ScreenshotController::automationRecordingController() {
+#if SNOW_SHOT_HAS_RECORDING
     return m_impl->ensureRecordingFeature() ? m_impl->m_screenRecordingController.get() : nullptr;
+#else
+    return nullptr;
+#endif
 }
 
 ScreenshotQrRecognitionPort* ScreenshotController::mcpQrRecognition() {

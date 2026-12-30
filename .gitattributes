@@ -6,3 +6,6 @@
 /scripts/static-qt-features.json text eol=lf
 /scripts/qtbase-timezone-without-cldr.patch text eol=lf
 /scripts/qtbase-graphicsview-exposed-rect.patch text eol=lf
+# Overlay ports are applied from the working tree by Linux builds; CRLF patches
+# would inject CRLF line endings into extracted configure scripts.
+/cmake/vcpkg-overlay-ports/** text eol=lf

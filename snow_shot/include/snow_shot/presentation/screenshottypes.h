@@ -50,6 +50,8 @@ enum class ScreenshotCaptureBackend {
     WindowsGraphicsCapture = 2,
     Gdi = 3,
     ScreenCaptureKit = 4,
+    X11Shm = 6,
+    X11Composite = 7,
 };
 
 enum class ScreenshotCapturePurpose {

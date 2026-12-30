@@ -18,6 +18,7 @@ add_compile_definitions(SNOW_SHOT_CONFIGURED_STORE_BUILD=${_SNOW_SHOT_CONFIGURED
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../cmake")
+include(SnowPlatform)
 include(RustStaticLibrary)
 include(SnowShotSourceDependencies)
 snow_configure_windows_architecture()
@@ -49,6 +50,23 @@ if(WIN32)
             "Verified ${SNOW_WINDOWS_PLATFORM} OCR assets are not prepared. Build the release OCR runtime, "
             "generate its audited asset manifest, then configure SNOW_SHOT_OCR_ASSET_MANIFEST to stage managed OCR assets.")
     endif()
+elseif(SNOW_PLATFORM_LINUX)
+    set(SNOW_SHOT_OCR_ASSET_MANIFEST
+        "${CMAKE_CURRENT_SOURCE_DIR}/packaging/snow-shot-ocr-asset-manifest-${SNOW_LINUX_PLATFORM}.json"
+        CACHE FILEPATH "Verified OCR asset manifest for the selected Linux platform.")
+    set(_snow_ocr_artifacts_directory "${CMAKE_CURRENT_SOURCE_DIR}/../artifacts")
+    if(EXISTS "${SNOW_SHOT_OCR_ASSET_MANIFEST}")
+        file(READ "${SNOW_SHOT_OCR_ASSET_MANIFEST}" _snow_ocr_manifest)
+        string(JSON _snow_ocr_manifest_platform GET "${_snow_ocr_manifest}" runtime platform)
+        if(NOT _snow_ocr_manifest_platform STREQUAL SNOW_LINUX_PLATFORM)
+            message(FATAL_ERROR
+                "OCR asset manifest platform ${_snow_ocr_manifest_platform} disagrees with ${SNOW_LINUX_PLATFORM}")
+        endif()
+    else()
+        message(WARNING
+            "Verified ${SNOW_LINUX_PLATFORM} OCR assets are not prepared. OCR entry points stay disabled "
+            "until a Linux OCR runtime and audited asset manifest are staged.")
+    endif()
 endif()
 
 set(CMAKE_AUTOUIC OFF)
@@ -70,6 +88,8 @@ endif()
 if(APPLE)
     set(SNOW_SELECTED_FILES_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos/selectedfiles.mm)
     set(SNOW_SELECTED_FILES_LIBRARIES "-framework AppKit" "-framework ApplicationServices")
+elseif(SNOW_PLATFORM_LINUX)
+    set(SNOW_SELECTED_FILES_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/linux/selectedfiles.cpp)
 else()
     set(SNOW_SELECTED_FILES_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/windows/selectedfiles.cpp)
 endif()
@@ -89,6 +109,13 @@ if(APPLE)
 endif()
 
 option(SNOW_SHOT_ENABLE_STRICT_COMPILE "Enable strict compiler warnings and treat warnings as errors." ON)
+option(SNOW_SHOT_ENABLE_RECORDING
+    "Build and link screen recording support." ON)
+if(SNOW_SHOT_ENABLE_RECORDING)
+    add_compile_definitions(SNOW_SHOT_HAS_RECORDING=1)
+else()
+    add_compile_definitions(SNOW_SHOT_HAS_RECORDING=0)
+endif()
 option(SNOW_SHOT_BUILD_TESTS "Build Snow Shot test executables." OFF)
 option(SNOW_SHOT_BUILD_RUNTIME_TESTS
     "Build focused OCR and crash diagnostics tests without unrelated test targets." OFF)
@@ -161,10 +188,12 @@ add_library(snow_shot_canvas_status_readout STATIC
 target_include_directories(snow_shot_canvas_status_readout PUBLIC include)
 target_link_libraries(snow_shot_canvas_status_readout PUBLIC Qt6::Widgets)
 
-add_library(snow_shot_recording_effects_source STATIC
-    src/presentation/recording/recordingeffectssource.cpp
-    src/presentation/recording/recordingeffectssource.h)
-target_link_libraries(snow_shot_recording_effects_source PUBLIC Qt6::Gui snow_recording_effects_c)
+if(SNOW_SHOT_ENABLE_RECORDING)
+    add_library(snow_shot_recording_effects_source STATIC
+        src/presentation/recording/recordingeffectssource.cpp
+        src/presentation/recording/recordingeffectssource.h)
+    target_link_libraries(snow_shot_recording_effects_source PUBLIC Qt6::Gui snow_recording_effects_c)
+endif()
 if(APPLE)
     add_library(snow_shot_macos_clipboard STATIC src/platform/macos/imageclipboard.mm)
     target_link_libraries(snow_shot_macos_clipboard PUBLIC Qt6::Gui
@@ -194,6 +223,11 @@ function(snow_shot_link_macos_window_platform target)
 endfunction()
 include(SnowTestCliGuard)
 include(SnowQtOffscreenTest)
+if(SNOW_PLATFORM_LINUX)
+    set(SNOW_SCROLL_INPUT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/linux/scrollinput.cpp")
+else()
+    set(SNOW_SCROLL_INPUT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/windows/scrollinput.cpp")
+endif()
 
 set(_snow_shot_static_qt_plugins
     # The full-color application icon embeds SVG images. QtSvg renders the
@@ -214,6 +248,9 @@ elseif(APPLE)
         Qt6::QCocoaIntegrationPlugin
         Qt6::QMacStylePlugin
         Qt6::QSecureTransportBackendPlugin)
+elseif(SNOW_PLATFORM_LINUX)
+    list(APPEND _snow_shot_static_qt_plugins
+        Qt6::QXcbIntegrationPlugin)
 endif()
 
 if(SNOW_SHOT_QT_STATIC)
@@ -304,33 +341,35 @@ if(NOT TARGET snow_capture_c)
     if(SNOW_SHOT_SCROLLING_PERF_DETAIL)
         list(APPEND _snow_scrolling_perf_features snow-stitch-images-c/perf-instrumentation)
     endif()
+    set(_snow_capture_rust_targets snow_capture_c snow_stitch_images_c)
+    set(_snow_capture_rust_packages snow-capture-c snow-stitch-images-c)
+    set(_snow_capture_rust_output_names snow_capture_c snow_stitch_images_c)
+    if(SNOW_SHOT_ENABLE_RECORDING AND NOT SNOW_PLATFORM_LINUX)
+        list(APPEND _snow_capture_rust_targets snow_ui_selector_c)
+        list(APPEND _snow_capture_rust_packages snow-ui-selector-c)
+        list(APPEND _snow_capture_rust_output_names snow_ui_selector_c)
+    endif()
     snow_add_rust_static_libraries(snow_shot_rust_ffi
         MANIFEST_DIR "${SNOW_SHOT_CAPTURE_CRATES_DIR}"
         NO_DEFAULT_FEATURES
         FEATURES ${_snow_scrolling_perf_features}
-        TARGETS
-            snow_capture_c
-            snow_ui_selector_c
-            snow_stitch_images_c
-        PACKAGES
-            snow-capture-c
-            snow-ui-selector-c
-            snow-stitch-images-c
-        OUTPUT_NAMES
-            snow_capture_c
-            snow_ui_selector_c
-            snow_stitch_images_c
+        TARGETS ${_snow_capture_rust_targets}
+        PACKAGES ${_snow_capture_rust_packages}
+        OUTPUT_NAMES ${_snow_capture_rust_output_names}
         STRIP_MSVC_DIRECTIVES
     )
+    unset(_snow_capture_rust_targets)
+    unset(_snow_capture_rust_packages)
+    unset(_snow_capture_rust_output_names)
 endif()
 
 # Selector framework requirements travel with the Rust static library on both Apple targets.
-if(APPLE)
+if(APPLE AND TARGET snow_ui_selector_c)
     target_link_libraries(snow_ui_selector_c INTERFACE
         "-framework ApplicationServices" "-framework CoreFoundation" "-framework CoreGraphics")
 endif()
 
-if(NOT TARGET snow_recording_c)
+if(SNOW_SHOT_ENABLE_RECORDING AND NOT TARGET snow_recording_c)
     snow_add_rust_static_library(snow_recording_c PACKAGE snow-recording-c
         MANIFEST_DIR "${SNOW_SHOT_CAPTURE_CRATES_DIR}" OUTPUT_NAME snow_recording_c)
 endif()
@@ -802,6 +841,8 @@ target_link_libraries(snow_shot_memory_optimization PUBLIC snow_shot_runtime_act
 if(APPLE)
     target_sources(snow_shot_memory_optimization PRIVATE src/platform/macos/memoryoptimization.mm)
     target_link_libraries(snow_shot_memory_optimization PRIVATE Qt6::Gui "-framework AppKit")
+elseif(SNOW_PLATFORM_LINUX)
+    target_sources(snow_shot_memory_optimization PRIVATE src/platform/linux/memoryoptimization.cpp)
 else()
     target_sources(snow_shot_memory_optimization PRIVATE src/platform/windows/memoryoptimization.cpp)
 endif()
@@ -950,6 +991,8 @@ target_link_libraries(snow_shot_window_shortcuts PUBLIC Qt6::Widgets PRIVATE Qt6
 target_link_libraries(snow_shot_window_shortcuts PUBLIC snow_shot_shortcuts)
 if(WIN32)
     target_sources(snow_shot_window_shortcuts PRIVATE src/platform/windows/windowshortcutinput.cpp)
+elseif(SNOW_PLATFORM_LINUX)
+    target_sources(snow_shot_window_shortcuts PRIVATE src/platform/linux/windowshortcutinput.cpp)
 endif()
 if(APPLE)
     target_sources(snow_shot_window_shortcuts PRIVATE src/platform/macos/windowshortcutinput.mm)
@@ -1150,6 +1193,10 @@ elseif(APPLE)
     list(APPEND SNOW_SHOT_GLOBAL_SHORTCUT_SOURCES
         src/platform/macos/globalshortcutbackend.cpp
         src/platform/macos/focusedfullscreenwindow.mm)
+elseif(SNOW_PLATFORM_LINUX)
+    find_package(X11 REQUIRED)
+    list(APPEND SNOW_SHOT_GLOBAL_SHORTCUT_SOURCES
+        src/platform/linux/globalshortcutbackend.cpp)
 endif()
 list(APPEND SNOW_SHOT_SETTINGS_SOURCES ${SNOW_SHOT_GLOBAL_SHORTCUT_SOURCES})
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/presentation/components/screenshothistorypagewidget.cpp"
@@ -1176,6 +1223,8 @@ if(WIN32)
 elseif(APPLE)
     target_sources(snow_shot_file_manager PRIVATE src/platform/macos/filemanagerbackend.mm)
     target_link_libraries(snow_shot_file_manager PRIVATE "-framework AppKit")
+elseif(SNOW_PLATFORM_LINUX)
+    target_sources(snow_shot_file_manager PRIVATE src/platform/linux/filemanagerbackend.cpp)
 endif()
 if(SNOW_SHOT_BUILD_TESTS)
     add_executable(snow-shot-file-manager-tests tests/file_manager_tests.cpp)
@@ -1243,10 +1292,17 @@ if(APPLE)
             LABELS "unit;macos" TIMEOUT 30)
     endif()
 endif()
-add_library(snow_shot_administrator STATIC
-    src/platform/windows/autostartregistration.cpp
-    src/platform/windows/shellcontextmenuregistration.cpp
-    src/platform/windows/administratorlaunch.cpp)
+if(SNOW_PLATFORM_LINUX)
+    add_library(snow_shot_administrator STATIC
+        src/platform/linux/autostartregistration.cpp
+        src/platform/windows/shellcontextmenuregistration.cpp
+        src/platform/windows/administratorlaunch.cpp)
+else()
+    add_library(snow_shot_administrator STATIC
+        src/platform/windows/autostartregistration.cpp
+        src/platform/windows/shellcontextmenuregistration.cpp
+        src/platform/windows/administratorlaunch.cpp)
+endif()
 target_include_directories(snow_shot_administrator PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(snow_shot_administrator PUBLIC Qt6::Core Qt6::Network)
 if(WIN32)
@@ -1408,6 +1464,7 @@ set_source_files_properties(
     src/presentation/styles/thememanager.cpp
     src/presentation/components/shortcutkeyrow.cpp
     src/platform/macos/globalshortcutbackend.cpp
+    src/platform/linux/globalshortcutbackend.cpp
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 target_include_directories(snow_shot_settings
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -1425,6 +1482,9 @@ target_link_libraries(snow_shot_settings PUBLIC
 )
 if(WIN32)
     target_link_libraries(snow_shot_settings PUBLIC advapi32 bcrypt dwmapi ntdll user32)
+endif()
+if(SNOW_PLATFORM_LINUX)
+    target_link_libraries(snow_shot_settings PRIVATE X11::X11)
 endif()
 
 add_library(snow_shot_collage_core STATIC
@@ -2043,7 +2103,6 @@ set(PROJECT_HEADERS
     include/snow_shot/presentation/screenshotuipreferences.h
     include/snow_shot/presentation/screenshotselectiondisplayunit.h
     include/snow_shot/presentation/screenrecordingareawindow.h
-    include/snow_shot/presentation/screenrecordingcontroller.h
     include/snow_shot/presentation/screenrecordingfolder.h
     include/snow_shot/presentation/screenrecordingshortcutcontroller.h
     include/snow_shot/presentation/screenrecordingtoolbarwindow.h
@@ -2104,6 +2163,8 @@ target_link_libraries(snow_shot_export_naming PUBLIC Qt6::Gui)
 if(APPLE)
     target_sources(snow_shot_export_naming PRIVATE src/platform/macos/screenshotwindownames.mm)
     target_link_libraries(snow_shot_export_naming PRIVATE "-framework AppKit" "-framework CoreGraphics")
+elseif(SNOW_PLATFORM_LINUX)
+    target_sources(snow_shot_export_naming PRIVATE src/platform/linux/screenshotwindownames.cpp)
 else()
     target_sources(snow_shot_export_naming PRIVATE src/platform/windows/screenshotwindownames.cpp)
     if(WIN32)
@@ -2183,7 +2244,7 @@ set(PROJECT_CXX_SOURCES
     src/platform/physicalcursor.cpp
     src/platform/windows/windowchrome.cpp
     src/platform/windows/windowcursorrefresh.h
-    src/platform/windows/scrollinput.cpp
+    ${SNOW_SCROLL_INPUT_SOURCES}
     src/presentation/components/contentcardwidget.cpp
     src/presentation/components/maincontentheaderwidget.cpp
     src/presentation/components/sidebarwidget.cpp
@@ -2334,24 +2395,15 @@ set(PROJECT_CXX_SOURCES
     src/presentation/toolbar/screenshottoolbarwindow.cpp
     src/presentation/recording/screenrecordingareawindow.cpp
     src/presentation/recording/recordingtrimtoolbar.cpp
-    src/presentation/recording/recordingexportprofile.cpp
-    src/presentation/recording/recordingtrimsession.cpp
-    src/presentation/recording/recordingclipexportjob.cpp
     src/presentation/recording/recordingexportcoordinator.cpp
     src/presentation/recording/recordingexporttask.cpp
     src/presentation/recording/recordingrenderdialog.cpp
     src/presentation/recording/recordingrenderdialog.h
-    src/presentation/recording/recordingrenderjob.cpp
-    src/presentation/recording/recordingrenderjob.h
-    src/presentation/recording/screenrecordingcontroller.cpp
     src/presentation/recording/recordingcolorsampler.cpp
     src/presentation/recording/recordingcolorsampler.h
     src/presentation/recording/screenrecordingfolder.cpp
     src/presentation/recording/recordingcountdownoverlay.cpp
     src/presentation/recording/recordingcountdownoverlay.h
-        src/presentation/recording/recordingeffectpreview.cpp
-        src/presentation/recording/recordingeffectpreview.h
-        src/presentation/recording/recordingeffectstyle.h
     src/presentation/recording/screenrecordingshortcutcontroller.cpp
     src/presentation/recording/screenrecordinggeometry.cpp
     src/presentation/recording/screenrecordingtoolbarwindow.cpp
@@ -2359,6 +2411,21 @@ set(PROJECT_CXX_SOURCES
     src/telemetry/usageevents.cpp
     src/telemetry/usagetelemetry.cpp
 )
+if(SNOW_SHOT_ENABLE_RECORDING)
+    # These presentation paths consume the native recording Rust FFI and are only
+    # compiled when screen recording is enabled for the target platform.
+    list(APPEND PROJECT_CXX_SOURCES
+        src/presentation/recording/recordingexportprofile.cpp
+        src/presentation/recording/recordingtrimsession.cpp
+        src/presentation/recording/recordingclipexportjob.cpp
+        src/presentation/recording/recordingrenderjob.cpp
+        src/presentation/recording/recordingrenderjob.h
+        include/snow_shot/presentation/screenrecordingcontroller.h
+        src/presentation/recording/screenrecordingcontroller.cpp
+        src/presentation/recording/recordingeffectpreview.cpp
+        src/presentation/recording/recordingeffectpreview.h
+        src/presentation/recording/recordingeffectstyle.h)
+endif()
 if(APPLE)
     list(APPEND PROJECT_CXX_SOURCES
         src/platform/macos/displaywakeobserver.mm
@@ -2367,6 +2434,10 @@ if(APPLE)
         src/platform/macos/systemtraymenu.mm
         src/platform/macos/windowcaptureexclusion.mm)
     list(APPEND PROJECT_HEADERS include/snow_shot/platform/macos/applicationactivation.h)
+elseif(SNOW_PLATFORM_LINUX)
+    list(APPEND PROJECT_CXX_SOURCES
+        src/platform/linux/windowcaptureexclusion.cpp
+        src/platform/linux/windowinputtransparent.cpp)
 endif()
 
 include(SnowSimd)
@@ -2435,6 +2506,10 @@ target_link_libraries(snow_shot PRIVATE
 include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/SnowShotUpdates.cmake")
 if(WIN32)
     target_link_libraries(snow_shot PRIVATE dwmapi ole32 oleaut32 shell32 uuid)
+elseif(SNOW_PLATFORM_LINUX)
+    # XShape lets the scrolling capture overlay pass pointer input through to the
+    # captured application.
+    target_link_libraries(snow_shot PRIVATE X11::X11 X11::Xext)
 endif()
 target_compile_definitions(snow_shot PRIVATE
     QT_MESSAGELOGCONTEXT
@@ -2621,9 +2696,11 @@ if(SNOW_SHOT_BUILD_TESTS)
         COMMAND snow-shot-recognition-image-tests -platform offscreen)
     set_tests_properties(snow-shot-recognition-image-tests PROPERTIES LABELS "unit" TIMEOUT 60)
 
-    if(WIN32 OR APPLE)
+    if(WIN32 OR APPLE OR SNOW_PLATFORM_LINUX)
         if(APPLE)
             set(_snow_shot_shortcut_platform_label macos)
+        elseif(SNOW_PLATFORM_LINUX)
+            set(_snow_shot_shortcut_platform_label linux)
         else()
             set(_snow_shot_shortcut_platform_label windows)
         endif()
@@ -2653,6 +2730,9 @@ if(SNOW_SHOT_BUILD_TESTS)
                 "${SNOW_SHOT_APPKIT_FRAMEWORK}"
                 "${SNOW_SHOT_CORE_GRAPHICS_FRAMEWORK}")
         endif()
+        if(SNOW_PLATFORM_LINUX)
+            target_link_libraries(snow-shot-global-shortcut-manager-tests PRIVATE X11::X11)
+        endif()
         unset(_snow_shot_shortcut_platform_label)
     endif()
 
@@ -2674,6 +2754,8 @@ if(SNOW_SHOT_BUILD_TESTS)
             "${SNOW_SHOT_CARBON_FRAMEWORK}"
             "${SNOW_SHOT_APPKIT_FRAMEWORK}"
             "${SNOW_SHOT_CORE_GRAPHICS_FRAMEWORK}")
+    elseif(SNOW_PLATFORM_LINUX)
+        target_link_libraries(snow-shot-global-mouse-tests PRIVATE X11::X11)
     endif()
     add_test(NAME snow-shot-global-mouse-tests COMMAND snow-shot-global-mouse-tests)
     add_test(NAME snow-shot-global-mouse-storage-tests
@@ -4379,6 +4461,8 @@ if(SNOW_SHOT_BUILD_TESTS)
     elseif(APPLE)
         set_source_files_properties(tests/radial_menu_tests.cpp PROPERTIES LANGUAGE OBJCXX)
         target_link_libraries(snow-shot-radial-menu-tests PRIVATE "-framework AppKit" "-framework Carbon" "-framework ApplicationServices")
+    elseif(SNOW_PLATFORM_LINUX)
+        target_link_libraries(snow-shot-radial-menu-tests PRIVATE X11::X11)
     endif()
     snow_shot_import_offscreen_platform(snow-shot-radial-menu-tests)
     snow_shot_add_translations(snow-shot-radial-menu-tests)
@@ -4422,6 +4506,9 @@ if(SNOW_SHOT_BUILD_TESTS)
             COMMAND snow-shot-window-group-switcher-tests -platform cocoa)
         set_tests_properties(snow-shot-window-group-switcher-native-tests PROPERTIES
             LABELS "interactive;macos" RUN_SERIAL TRUE TIMEOUT 60)
+    endif()
+    if(SNOW_PLATFORM_LINUX)
+        target_link_libraries(snow-shot-window-group-switcher-tests PRIVATE X11::X11)
     endif()
     if(WIN32)
         add_test(NAME snow-shot-window-group-switcher-native-tests
@@ -4869,19 +4956,6 @@ if(SNOW_SHOT_BUILD_TESTS)
         set_tests_properties(snow-shot-display-recovery-tests PROPERTIES LABELS "unit;windows"
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
 
-        add_executable(snow-shot-capture-policy-tests
-            tests/screenshot_capture_policy_tests.cpp
-            src/presentation/capture/screenshotcapturepolicy.cpp)
-        target_include_directories(snow-shot-capture-policy-tests PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/include"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/presentation/capture"
-            "${SNOW_SHOT_CAPTURE_CRATES_DIR}/crates/snow-capture-c/include")
-        target_link_libraries(snow-shot-capture-policy-tests PRIVATE Qt6::Gui)
-        add_test(NAME snow-shot-capture-policy-tests COMMAND snow-shot-capture-policy-tests)
-        set_tests_properties(snow-shot-capture-policy-tests PROPERTIES
-            LABELS "unit;windows" TIMEOUT 30
-            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
-
         add_executable(snow-shot-recapture-cursor-native-e2e-test
             tests/recapture_cursor_native_e2e_test.cpp
             include/snow_shot/presentation/screenshotcapturecoordinator.h
@@ -4936,6 +5010,25 @@ if(SNOW_SHOT_BUILD_TESTS)
             TIMEOUT 60
             ENVIRONMENT "QT_QPA_PLATFORM=windows")
     endif()
+
+    add_executable(snow-shot-capture-policy-tests
+        tests/screenshot_capture_policy_tests.cpp
+        src/presentation/capture/screenshotcapturepolicy.cpp)
+    target_include_directories(snow-shot-capture-policy-tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/presentation/capture"
+        "${SNOW_SHOT_CAPTURE_CRATES_DIR}/crates/snow-capture-c/include")
+    target_link_libraries(snow-shot-capture-policy-tests PRIVATE Qt6::Gui)
+    add_test(NAME snow-shot-capture-policy-tests COMMAND snow-shot-capture-policy-tests)
+    if(WIN32)
+        set(_snow_capture_policy_labels "unit;windows")
+    else()
+        set(_snow_capture_policy_labels "unit")
+    endif()
+    set_tests_properties(snow-shot-capture-policy-tests PROPERTIES
+        LABELS "${_snow_capture_policy_labels}" TIMEOUT 30
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+    unset(_snow_capture_policy_labels)
 
     add_executable(snow-shot-capture-workflow-tests
         tests/screenshot_capture_workflow_tests.cpp
@@ -9556,6 +9649,9 @@ if(SNOW_SHOT_BUILD_TESTS)
             tests/macos_capture_exclusion_probe.mm
             tests/macos_recording_modal_probe.mm)
         target_link_libraries(snow-shot-screen-recording-controller-tests PRIVATE "${SNOW_SHOT_APPKIT_FRAMEWORK}")
+    elseif(SNOW_PLATFORM_LINUX)
+        target_sources(snow-shot-screen-recording-controller-tests PRIVATE
+            src/platform/linux/windowcaptureexclusion.cpp)
     endif()
     target_compile_definitions(snow-shot-screen-recording-controller-tests PRIVATE SNOW_SHOT_TEST_HOOKS=1)
     target_compile_definitions(snow-shot-screen-recording-controller-tests PRIVATE
@@ -11672,7 +11768,6 @@ target_precompile_headers(snow_shot PRIVATE
 
 target_link_libraries(
     snow_shot PRIVATE
-        snow_recording_effects_c
         adqt_icon_core
         ant_design_icons_qt
         ant_design_qt
@@ -11681,8 +11776,6 @@ target_link_libraries(
         snow_shot_window_shortcuts
         snow_draw_qt
         snow_capture_c
-        snow_recording_c
-        snow_ui_selector_c
         snow_visual_region_detector_c
         snow_stitch_images_c
         opencv_wechat_qrcode
@@ -11691,6 +11784,14 @@ target_link_libraries(
         Qt6::Svg
         Qt6::Network
 )
+if(SNOW_SHOT_ENABLE_RECORDING)
+    target_link_libraries(snow_shot PRIVATE
+        snow_recording_effects_c
+        snow_recording_c)
+    if(NOT SNOW_PLATFORM_LINUX)
+        target_link_libraries(snow_shot PRIVATE snow_ui_selector_c)
+    endif()
+endif()
 
 target_compile_definitions(snow_shot PRIVATE
     $<$<CONFIG:Release>:QT_NO_DEBUG_OUTPUT>
@@ -12116,18 +12217,31 @@ foreach(_ocr_process_host_target IN ITEMS snow_shot snow-shot-ocr-recognition-se
         # builds must stage the same payload explicitly, otherwise the managed
         # asset pipeline finds no manifest and rejects every OCR request with
         # "Text recognition components could not be prepared".
+        set(_snow_ocr_stage_arguments)
         if(WIN32 AND EXISTS "${SNOW_SHOT_OCR_ASSET_MANIFEST}")
+            set(_snow_ocr_stage_arguments
+                -D "SNOW_OCR_PLATFORM=${SNOW_WINDOWS_PLATFORM}"
+                -D "SNOW_OCR_ARTIFACTS_DIR=${_snow_ocr_artifacts_directory}"
+            )
+        elseif(SNOW_PLATFORM_LINUX AND EXISTS "${SNOW_SHOT_OCR_ASSET_MANIFEST}")
+            set(_snow_ocr_stage_arguments
+                -D "SNOW_OCR_PLATFORM=${SNOW_LINUX_PLATFORM}"
+                -D "SNOW_OCR_ARTIFACTS_DIR=${_snow_ocr_artifacts_directory}"
+                -D "SNOW_OCR_RUNTIME=$<TARGET_FILE:snow_ocr_process>"
+            )
+        endif()
+        if(_snow_ocr_stage_arguments)
             add_custom_command(TARGET ${_ocr_process_host_target} POST_BUILD
                 COMMAND "${CMAKE_COMMAND}"
                     -D "SNOW_OCR_ASSET_MANIFEST=${SNOW_SHOT_OCR_ASSET_MANIFEST}"
-                    -D "SNOW_OCR_PLATFORM=${SNOW_WINDOWS_PLATFORM}"
-                    -D "SNOW_OCR_ARTIFACTS_DIR=${_snow_ocr_artifacts_directory}"
+                    ${_snow_ocr_stage_arguments}
                     -D "SNOW_OCR_DESTINATION=$<TARGET_FILE_DIR:${_ocr_process_host_target}>/assets/ocr"
                     -P "${CMAKE_CURRENT_SOURCE_DIR}/../cmake/StageSnowShotOcrAssets.cmake"
                 COMMENT "Staging verified OCR assets for ${_ocr_process_host_target}"
                 VERBATIM
             )
         endif()
+        unset(_snow_ocr_stage_arguments)
     endif()
 endforeach()
 unset(_ocr_process_host_target)
@@ -12311,10 +12425,37 @@ if(WIN32)
             CACHE INTERNAL "FFmpeg runtime files installed with Snow Shot.")
         unset(SNOW_RUNTIME_FILES)
     endif()
+elseif(SNOW_PLATFORM_LINUX)
+    find_package(PkgConfig REQUIRED)
+    set(_SNOW_SHOT_SAVED_PKG_CONFIG_PATH "$ENV{PKG_CONFIG_PATH}")
+    set(ENV{PKG_CONFIG_PATH} "${SNOW_FFMPEG_ROOT}/lib/pkgconfig")
+    pkg_check_modules(SNOW_SHOT_FFMPEG REQUIRED IMPORTED_TARGET GLOBAL
+        libavfilter libavformat libavcodec libswresample libswscale libavutil)
+    set(ENV{PKG_CONFIG_PATH} "${_SNOW_SHOT_SAVED_PKG_CONFIG_PATH}")
+    unset(_SNOW_SHOT_SAVED_PKG_CONFIG_PATH)
+    # The Rust recording and canvas bundles resolve their FFmpeg symbols from
+    # the shared libraries installed by the Linux vcpkg triplet.
+    foreach(_snow_rust_bundle IN ITEMS snow_shot_rust_ffi_bundle snow_shot_full_rust_ffi_bundle)
+        if(TARGET ${_snow_rust_bundle})
+            target_link_libraries(${_snow_rust_bundle} INTERFACE PkgConfig::SNOW_SHOT_FFMPEG)
+        endif()
+    endforeach()
+    unset(_snow_rust_bundle)
+    target_link_libraries(snow_shot PRIVATE PkgConfig::SNOW_SHOT_FFMPEG)
+    if(TARGET snow-shot-screen-recording-controller-tests)
+        target_link_libraries(snow-shot-screen-recording-controller-tests PRIVATE
+            PkgConfig::SNOW_SHOT_FFMPEG)
+    endif()
+    if(TARGET snow-shot-screenshot-canvas-renderer-tests)
+        target_link_libraries(snow-shot-screenshot-canvas-renderer-tests PRIVATE
+            PkgConfig::SNOW_SHOT_FFMPEG)
+    endif()
 endif()
 
-target_sources(snow_shot PRIVATE src/diagnostics/ffmpegdiagnostics.cpp)
-if(SNOW_SHOT_BUILD_TESTS)
+if(SNOW_SHOT_ENABLE_RECORDING)
+    target_sources(snow_shot PRIVATE src/diagnostics/ffmpegdiagnostics.cpp)
+endif()
+if(SNOW_SHOT_BUILD_TESTS AND SNOW_SHOT_ENABLE_RECORDING)
     add_executable(snow-shot-recording-diagnostics-tests
         tests/recording_diagnostics_tests.cpp src/diagnostics/ffmpegdiagnostics.cpp)
     target_link_libraries(snow-shot-recording-diagnostics-tests PRIVATE
@@ -12431,6 +12572,14 @@ install(TARGETS snow_shot
 install(PROGRAMS "$<TARGET_FILE:snow_ocr_process>"
     DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
+if(SNOW_PLATFORM_LINUX AND EXISTS "${SNOW_SHOT_OCR_ASSET_MANIFEST}")
+    # Linux OCR ships as a bundled runtime: bin/snow-ocr-process executes next
+    # to bin/assets/ocr, which carries the generated manifest and default model.
+    install(DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/assets/ocr"
+        DESTINATION "${CMAKE_INSTALL_BINDIR}/assets"
+        COMPONENT SnowShot
+    )
+endif()
 if(SNOW_SHOT_ENABLE_MCP)
     install(PROGRAMS "$<TARGET_FILE:snow_shot_mcp>"
         DESTINATION ${CMAKE_INSTALL_BINDIR}
@@ -12774,15 +12923,17 @@ if(APPLE)
 endif()
 
 if(SNOW_SHOT_BUILD_TESTS)
-    add_executable(snow-shot-videotoolbox-timing-tests tests/videotoolbox_timing_tests.cpp)
-    target_include_directories(snow-shot-videotoolbox-timing-tests PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/../cmake/vcpkg-overlay-ports/ffmpeg")
-    target_link_libraries(snow-shot-videotoolbox-timing-tests PRIVATE PkgConfig::SNOW_SHOT_FFMPEG)
-    set_target_properties(snow-shot-videotoolbox-timing-tests PROPERTIES AUTOMOC OFF AUTORCC OFF)
-    add_test(NAME snow-shot-videotoolbox-timing-tests COMMAND snow-shot-videotoolbox-timing-tests)
-    if(WIN32)
-        set_tests_properties(snow-shot-videotoolbox-timing-tests PROPERTIES
-            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${SNOW_FFMPEG_ROOT}/bin")
+    if(SNOW_SHOT_ENABLE_RECORDING)
+        add_executable(snow-shot-videotoolbox-timing-tests tests/videotoolbox_timing_tests.cpp)
+        target_include_directories(snow-shot-videotoolbox-timing-tests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/../cmake/vcpkg-overlay-ports/ffmpeg")
+        target_link_libraries(snow-shot-videotoolbox-timing-tests PRIVATE PkgConfig::SNOW_SHOT_FFMPEG)
+        set_target_properties(snow-shot-videotoolbox-timing-tests PROPERTIES AUTOMOC OFF AUTORCC OFF)
+        add_test(NAME snow-shot-videotoolbox-timing-tests COMMAND snow-shot-videotoolbox-timing-tests)
+        if(WIN32)
+            set_tests_properties(snow-shot-videotoolbox-timing-tests PROPERTIES
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${SNOW_FFMPEG_ROOT}/bin")
+        endif()
     endif()
 
     add_executable(snow-shot-pinned-placement-tests tests/pinned_placement_tests.cpp
@@ -14894,7 +15045,8 @@ foreach(_snow_target IN LISTS _snow_readout_consumers)
     if("${_snow_sources}" MATCHES "(screenshot(pinnedwindow|overlaywindow|recognitionwindow)|globalcanvascontroller|screenrecordingareawindow)\\.cpp")
         target_link_libraries(${_snow_target} PRIVATE snow_shot_crosshair_cursor)
     endif()
-    if("${_snow_sources}" MATCHES "(globalcanvascontroller|recordingeffectpreview)\\.cpp")
+    if(TARGET snow_shot_recording_effects_source AND
+       "${_snow_sources}" MATCHES "(globalcanvascontroller|recordingeffectpreview)\\.cpp")
         target_link_libraries(${_snow_target} PRIVATE snow_shot_recording_effects_source)
     endif()
 endforeach()
@@ -15125,6 +15277,8 @@ elseif(APPLE)
     target_link_libraries(snow_shot_live_window PRIVATE "-framework AppKit"
         "-framework ApplicationServices" "-framework QuartzCore" "-framework CoreVideo"
         "-framework IOSurface")
+elseif(SNOW_PLATFORM_LINUX)
+    target_sources(snow_shot_live_window PRIVATE src/platform/linux/livewindownative.cpp)
 endif()
 snow_shot_register_source_capability(live_window
     FULL_TARGET snow_shot_live_window MINI_TARGET snow_shot_live_window)

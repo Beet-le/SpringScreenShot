@@ -1,6 +1,8 @@
 #include "snow_shot/presentation/screenshotcontroller.h"
 #include "snow_shot/platform/windowcaptureexclusion.h"
+#if SNOW_SHOT_HAS_RECORDING
 #include "snow_shot/presentation/screenrecordingcontroller.h"
+#endif
 #include "snow_shot/presentation/screenrecordingareawindow.h"
 #include "snow_shot/presentation/systemtraycontroller.h"
 #include "snow_shot/storage/settingsadapters.h"
@@ -808,6 +810,7 @@ void scrollingToolbarFollowsSelectionDrag(ScrollingMode mode, SecondDisplayCanva
     checkSelection();
 }
 
+#if SNOW_SHOT_HAS_RECORDING
 void recordingHandoffPreservesEditableSelection() {
     for (const bool scrolling : {false, true}) {
         ScreenshotController controller;
@@ -937,6 +940,7 @@ void audioShortcutOpensWithoutCapturingTheDesktop() {
     require(checks == 1 && !controller.automationRecordingController()->isOpen(),
             "denying screen access keeps the video selector closed");
 }
+#endif
 
 void drainRetiredCaptureSurfaces() {
     QVector<QPointer<QWidget>> retired;
@@ -1440,9 +1444,13 @@ int runScreenshotControllerLifetimeTests(int argc, char** argv) {
             "controller lifetime tests require isolated storage");
 
     if (application.arguments().contains(QStringLiteral("--recording-shortcut-launch-tests"))) {
+#if SNOW_SHOT_HAS_RECORDING
         recordingFolderShortcut(application, temporary.path());
         recordingHandoffPreservesEditableSelection();
         audioShortcutOpensWithoutCapturingTheDesktop();
+#else
+        std::cout << "Screen recording support is disabled; skipping recording shortcut tests\n";
+#endif
         return 0;
     }
 

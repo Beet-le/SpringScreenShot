@@ -77,6 +77,30 @@ pub fn capture_once(target: &CaptureTarget) -> CaptureResult<Frame> {
     session.capture()
 }
 
+/// Inject mouse wheel events at a physical desktop position.
+///
+/// Positive `vertical_steps` scroll up and negative scroll down; positive
+/// `horizontal_steps` scroll right and negative left. Implemented through
+/// XTest on Linux X11; other platforms return `BackendUnavailable`.
+pub fn send_wheel_scroll(
+    x: i32,
+    y: i32,
+    vertical_steps: i32,
+    horizontal_steps: i32,
+) -> CaptureResult<()> {
+    #[cfg(target_os = "linux")]
+    {
+        platform::linux::input::send_wheel_scroll(x, y, vertical_steps, horizontal_steps)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (x, y, vertical_steps, horizontal_steps);
+        Err(error::CaptureError::BackendUnavailable(
+            "wheel scroll injection is supported only on Linux X11".into(),
+        ))
+    }
+}
+
 #[cfg(feature = "stage-timing")]
 pub mod pixel_counters;
 

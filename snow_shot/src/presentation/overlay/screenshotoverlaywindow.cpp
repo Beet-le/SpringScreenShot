@@ -20,6 +20,9 @@
 #include "snow_shot/platform/screenshotnative.h"
 #include <unistd.h>
 #endif
+#ifdef Q_OS_LINUX
+#include "snow_shot/platform/linux/windowinputtransparent.h"
+#endif
 #include <QGuiApplication>
 #include <QImage>
 #include <QScreen>
@@ -633,6 +636,11 @@ void ScreenshotOverlayWindow::updateScrollingInputTransparency() {
         snow_shot::platform::windows::setWindowInputTransparent(this, m_scrollingCaptureMode));
 #elif defined(Q_OS_MACOS)
     snow_shot::platform::setScreenshotInputTransparent(this, m_scrollingCaptureMode);
+#elif defined(Q_OS_LINUX)
+    // An empty X11 input shape passes manual and injected wheel input through the
+    // overlay to the application being captured.
+    static_cast<void>(
+        snow_shot::platform::linux::setWindowInputTransparent(this, m_scrollingCaptureMode));
 #endif
 }
 

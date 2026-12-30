@@ -1584,7 +1584,7 @@ void IconNumericValuePreviewButton::paintEvent(QPaintEvent* event) {
         contentColor = QColor(QStringLiteral("#262626"));
     }
     if (!isEnabled()) {
-        contentColor.setAlphaF(static_cast<float>(contentColor.alphaF() * 0.45F));
+        contentColor.setAlphaF(contentColor.alphaF() * 0.45F);
     }
 
     QPainter painter(this);

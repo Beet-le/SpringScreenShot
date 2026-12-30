@@ -43,8 +43,10 @@ const QString kWindowsWorkerName =
     QStringLiteral("snow-ocr-process-%1-%2.exe").arg(kCurrentRuntimeVersion, kWindowsPlatform);
 const QString kWindowsArchiveName =
     QStringLiteral("snow-ocr-runtime-%1-%2.zip").arg(kCurrentRuntimeVersion, kWindowsPlatform);
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
 const QString kWorkerName = QStringLiteral("snow-ocr-process");
+#endif
+#ifdef Q_OS_MACOS
 #if defined(Q_PROCESSOR_ARM_64)
 const QString kMacPlatform = QStringLiteral("macos-arm64");
 const QString kOtherMacPlatform = QStringLiteral("macos-x64");
@@ -55,6 +57,24 @@ const QString kMacPlatform = QStringLiteral("macos-x64");
 const QString kOtherMacPlatform = QStringLiteral("macos-arm64");
 const QByteArray kMacHeader = QByteArray::fromHex("cffaedfe07000001") + QByteArray(24, '\0');
 const QByteArray kOtherMacHeader = QByteArray::fromHex("cffaedfe0c000001") + QByteArray(24, '\0');
+#endif
+#elif defined(Q_OS_LINUX)
+#if defined(Q_PROCESSOR_ARM_64)
+const QString kLinuxPlatform = QStringLiteral("linux-arm64");
+const QString kOtherLinuxPlatform = QStringLiteral("linux-x64");
+// ELF64 little-endian ET_DYN header with e_machine = EM_AARCH64.
+const QByteArray kLinuxHeader = QByteArray::fromHex("7f454c4602010100") + QByteArray(8, '\0') +
+                                QByteArray::fromHex("0300b700");
+const QByteArray kOtherLinuxHeader = QByteArray::fromHex("7f454c4602010100") +
+                                     QByteArray(8, '\0') + QByteArray::fromHex("03003e00");
+#else
+const QString kLinuxPlatform = QStringLiteral("linux-x64");
+const QString kOtherLinuxPlatform = QStringLiteral("linux-arm64");
+// ELF64 little-endian ET_DYN header with e_machine = EM_X86_64.
+const QByteArray kLinuxHeader = QByteArray::fromHex("7f454c4602010100") + QByteArray(8, '\0') +
+                                QByteArray::fromHex("03003e00");
+const QByteArray kOtherLinuxHeader = QByteArray::fromHex("7f454c4602010100") +
+                                     QByteArray(8, '\0') + QByteArray::fromHex("0300b700");
 #endif
 #endif
 void require(bool condition, const char* message) {
@@ -213,9 +233,15 @@ void writeAssetManifest(const QString& root, bool completePayload,
                    QByteArray("korean-recognizer"), QStringLiteral("ppocrv5_korean_dict.txt"),
                    QByteArray("korean-dictionary")),
          }}};
-#ifdef Q_OS_MACOS
-    const QByteArray macProcess = kMacHeader + process;
-    writeFixture(QDir(root).filePath(kWorkerName), macProcess);
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
+#if defined(Q_OS_MACOS)
+    const QByteArray workerProcess = kMacHeader + process;
+    const QString platform = kMacPlatform;
+#else
+    const QByteArray workerProcess = kLinuxHeader + process;
+    const QString platform = kLinuxPlatform;
+#endif
+    writeFixture(QDir(root).filePath(kWorkerName), workerProcess);
     require(QFile::setPermissions(QDir(root).filePath(kWorkerName), QFileDevice::ReadOwner |
                                                                         QFileDevice::WriteOwner |
                                                                         QFileDevice::ExeOwner),
@@ -224,11 +250,11 @@ void writeAssetManifest(const QString& root, bool completePayload,
     manifest.insert(
         QStringLiteral("runtime"),
         QJsonObject{{QStringLiteral("version"), version},
-                    {QStringLiteral("platform"), kMacPlatform},
+                    {QStringLiteral("platform"), platform},
                     {QStringLiteral("delivery"), QStringLiteral("bundled")},
                     {QStringLiteral("protocol"), 8},
                     {QStringLiteral("executable"), kWorkerName},
-                    {QStringLiteral("files"), QJsonArray{assetFile(kWorkerName, macProcess)}}});
+                    {QStringLiteral("files"), QJsonArray{assetFile(kWorkerName, workerProcess)}}});
 #endif
     writeFixture(QDir(root).filePath(QStringLiteral("asset-manifest.json")),
                  QJsonDocument(manifest).toJson(QJsonDocument::Compact));
@@ -423,6 +449,10 @@ void validOfflineAssetsAreSelectedWithoutNetwork() {
 #ifdef Q_OS_WIN
                          require(QFileInfo(result.processPath).fileName() == kWindowsWorkerName,
                                  "resolved OCR worker must match the compiled Windows platform");
+#elif defined(Q_OS_LINUX)
+                         require(result.processPath ==
+                                     QDir(offline.path()).filePath(kWorkerName),
+                                 "resolved OCR worker must be the bundled Linux runtime");
 #endif
                          ready = result.offline && result.valid();
                      });
@@ -452,12 +482,12 @@ void installedAssetsUseLightweightChecks() {
             const QDir model(
                 QDir(payloadRoot).filePath(QStringLiteral("models/ppocrv6-small-463ea9f")));
             // Changed content with unchanged sizes must pass startup checks for every
-            // model role and runtime file. Keep the macOS executable header intact.
+            // model role and runtime file. Keep the bundled executable header intact.
             for (const auto& name :
                  {QStringLiteral("PP-OCRv6_det_small.onnx"),
                   QStringLiteral("PP-OCRv6_rec_small.onnx"), QStringLiteral("ppocrv6_dict.txt")})
                 changeFixtureContentsWithoutResizing(model.filePath(name));
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
             changeFixtureContentsWithoutResizing(QDir(offline.path()).filePath(kWorkerName));
 #else
             const QDir runtime(QDir(payloadRoot)
@@ -936,6 +966,12 @@ void invalidSchemaTwoManifestsAreRejectedBeforeDownloading() {
                            : QStringLiteral("windows-arm64"));
         manifest->insert(QStringLiteral("runtime"), runtime);
     });
+#elif defined(Q_OS_LINUX)
+    rejectMutation([](QJsonObject* manifest) {
+        QJsonObject runtime = manifest->value(QStringLiteral("runtime")).toObject();
+        runtime.insert(QStringLiteral("platform"), kOtherLinuxPlatform);
+        manifest->insert(QStringLiteral("runtime"), runtime);
+    });
 #endif
     rejectMutation([](QJsonObject* manifest) {
         manifest->insert(QStringLiteral("default_model"), QStringLiteral("medium"));
@@ -1171,10 +1207,9 @@ void concurrentAcquisitionAndInterruptedDownload() {
 }
 
 void runtimeArchivesExtractThroughUnicodeCachePaths() {
-#ifndef Q_OS_MACOS
-    // The macOS fixture manifest switches to the bundled runtime schema, which
-    // never reaches archive extraction; the downloaded runtime path below is
-    // the Windows delivery.
+#ifdef Q_OS_WIN
+    // The Windows fixture manifest uses the downloaded runtime archive schema;
+    // bundled manifests (macOS, Linux) never reach archive extraction.
     QTemporaryDir offline;
     QTemporaryDir cache(QDir::tempPath() +
                         QStringLiteral("/snow OCR caf\u00e9 缓存-\U0001F9CA-XXXXXX"));
@@ -1230,7 +1265,7 @@ void runtimeArchivesExtractThroughUnicodeCachePaths() {
 }
 
 void storeRuntimeNeverFallsBackToCachedCode() {
-#ifndef Q_OS_MACOS
+#ifdef Q_OS_WIN
     for (const bool corrupt : {false, true}) {
         QTemporaryDir offline;
         QTemporaryDir cache;
@@ -1278,6 +1313,9 @@ void storeRuntimeCanAcquireModelData() {
             "the model fixture should be removable");
     ScreenshotOcrAssets::Options options;
     options.offlineRoot = offline.path();
+    // Bundled runtimes resolve relative to an explicit root instead of the
+    // runtime-manifest directory used by downloaded Windows runtimes.
+    options.bundledRuntimeRoot = offline.path();
     options.cacheRoot = cache.path();
     options.requireBundledRuntime = true;
     int downloads = 0;
@@ -1303,8 +1341,8 @@ void storeRuntimeCanAcquireModelData() {
 #endif
 }
 
-void macosRuntimeOnlyBundleAcquiresAndReusesDefaultModel() {
-#ifdef Q_OS_MACOS
+void bundledRuntimeOnlyBundleAcquiresAndReusesDefaultModel() {
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
     QTemporaryDir bundle;
     QTemporaryDir cache;
     require(bundle.isValid() && cache.isValid(),
@@ -1529,6 +1567,162 @@ void macosBundledRuntimeTests() {
 #endif
 }
 
+void linuxBundledRuntimeTests() {
+#ifdef Q_OS_LINUX
+    QTemporaryDir root(QDir::tempPath() + QStringLiteral("/snow OCR 空间-XXXXXX"));
+    require(root.isValid(), "Unicode runtime paths must be available");
+    QTemporaryDir cache;
+    const auto rejects = [&](const std::function<void(QJsonObject&)>& mutate) {
+        writeAssetManifest(root.path(), true);
+        const QString manifestPath =
+            QDir(root.path()).filePath(QStringLiteral("asset-manifest.json"));
+        QFile input(manifestPath);
+        require(input.open(QIODevice::ReadOnly), "fixture manifest must open");
+        auto manifest = QJsonDocument::fromJson(input.readAll()).object();
+        input.close();
+        mutate(manifest);
+        writeFixture(manifestPath, QJsonDocument(manifest).toJson());
+        ScreenshotOcrAssets::Options options;
+        options.offlineRoot = root.path();
+        options.bundledRuntimeRoot = root.path();
+        options.cacheRoot = cache.path();
+        int downloads = 0;
+        options.downloadOverride = [&](const QString&, const QString&, QString*) {
+            ++downloads;
+            return false;
+        };
+        ScreenshotOcrAssets assets(options);
+        bool failed = false;
+        QObject::connect(&assets, &ScreenshotOcrAssets::failed, &assets, [&](const QString& error) {
+            failed = error == QStringLiteral("bundled_runtime_invalid");
+        });
+        assets.prepare();
+        require(waitUntil([&] { return failed; }, 5'000), "invalid bundled code must fail closed");
+        require(downloads == 0, "bundled runtime failure must never download executable code");
+        QFile::setPermissions(QDir(root.path()).filePath(kWorkerName), QFileDevice::ReadOwner |
+                                                                           QFileDevice::WriteOwner |
+                                                                           QFileDevice::ExeOwner);
+    };
+    for (const auto& field : {QStringLiteral("platform"), QStringLiteral("protocol"),
+                              QStringLiteral("delivery"), QStringLiteral("executable")}) {
+        rejects([&](QJsonObject& manifest) {
+            auto runtime = manifest.value(QStringLiteral("runtime")).toObject();
+            runtime.insert(field, QStringLiteral("invalid"));
+            manifest.insert(QStringLiteral("runtime"), runtime);
+        });
+    }
+    rejects([&](QJsonObject& manifest) {
+        auto runtime = manifest.value(QStringLiteral("runtime")).toObject();
+        runtime.insert(QStringLiteral("protocol"), 3);
+        manifest.insert(QStringLiteral("runtime"), runtime);
+    });
+    rejects([&](QJsonObject& manifest) {
+        auto runtime = manifest.value(QStringLiteral("runtime")).toObject();
+        runtime.insert(QStringLiteral("platform"), kOtherLinuxPlatform);
+        manifest.insert(QStringLiteral("runtime"), runtime);
+    });
+    rejects([&](QJsonObject& manifest) {
+        auto runtime = manifest.value(QStringLiteral("runtime")).toObject();
+        runtime.insert(QStringLiteral("archive"),
+                       assetFile(QStringLiteral("runtime.zip"), QByteArray("archive"),
+                                 QStringLiteral("https://example.invalid/runtime")));
+        manifest.insert(QStringLiteral("runtime"), runtime);
+    });
+    rejects([&](QJsonObject&) { QFile::remove(QDir(root.path()).filePath(kWorkerName)); });
+    rejects([&](QJsonObject&) {
+        QFile::setPermissions(QDir(root.path()).filePath(kWorkerName), QFileDevice::ReadOwner);
+    });
+    rejects(
+        [&](QJsonObject&) { writeFixture(QDir(root.path()).filePath(kWorkerName), "corrupt"); });
+    const auto rejectsBinary = [&](const QByteArray& binary) {
+        rejects([&](QJsonObject& manifest) {
+            writeFixture(QDir(root.path()).filePath(kWorkerName), binary);
+            auto runtime = manifest.value(QStringLiteral("runtime")).toObject();
+            auto files = runtime.value(QStringLiteral("files")).toArray();
+            for (int index = 0; index < files.size(); ++index) {
+                if (files.at(index).toObject().value(QStringLiteral("name")).toString() ==
+                    kWorkerName)
+                    files.replace(index, assetFile(kWorkerName, binary));
+            }
+            runtime.insert(QStringLiteral("files"), files);
+            manifest.insert(QStringLiteral("runtime"), runtime);
+        });
+    };
+    rejectsBinary(kOtherLinuxHeader + QByteArray("other-architecture"));
+    rejectsBinary(QByteArray("NOPE", 4) + kLinuxHeader.mid(4) + QByteArray("not-elf"));
+    rejectsBinary(QByteArray::fromHex("7f454c4601010100") + kLinuxHeader.mid(8) +
+                  QByteArray("elf32"));
+
+    // Store-style demand requires the packaged worker to pass full integrity
+    // verification, and must never fall back to cache or network when it fails.
+    for (const bool corrupt : {false, true}) {
+        writeAssetManifest(root.path(), true);
+        const QString worker = QDir(root.path()).filePath(kWorkerName);
+        if (corrupt)
+            changeFixtureContentsWithoutResizing(worker);
+        else
+            require(QFile::remove(worker), "the packaged worker fixture should be removable");
+        ScreenshotOcrAssets::Options options;
+        options.offlineRoot = root.path();
+        options.bundledRuntimeRoot = root.path();
+        options.cacheRoot = cache.path();
+        options.requireBundledRuntime = true;
+        int downloads = 0;
+        options.downloadOverride = [&](const QString&, const QString&, QString*) {
+            ++downloads;
+            return false;
+        };
+        ScreenshotOcrAssets assets(options);
+        QString failure;
+        bool ready = false;
+        QObject::connect(&assets, &ScreenshotOcrAssets::failed, &assets,
+                         [&](const QString& error) { failure = error; });
+        QObject::connect(&assets, &ScreenshotOcrAssets::ready, &assets,
+                         [&](const ScreenshotOcrResolvedAssets&) { ready = true; });
+        assets.prepare();
+        require(waitUntil([&] { return ready || !failure.isEmpty(); }, 5'000),
+                "bundled runtime integrity validation should complete");
+        require(!ready && failure == QStringLiteral("store_runtime_invalid") && downloads == 0,
+                "missing or corrupt packaged code must fail before cache or network fallback");
+    }
+
+    // A read-only bundle must recognize offline without writing state alongside code.
+    writeAssetManifest(root.path(), true);
+    ScreenshotOcrAssets::Options options;
+    options.offlineRoot = root.path();
+    options.bundledRuntimeRoot = root.path();
+    options.cacheRoot = cache.path();
+    const auto permissions = QFileInfo(root.path()).permissions();
+    require(QFile::setPermissions(root.path(), QFileDevice::ReadOwner | QFileDevice::ExeOwner),
+            "the fixture bundle must become read-only");
+    {
+        ScreenshotOcrAssets assets(options);
+        bool ready = false;
+        QObject::connect(
+            &assets, &ScreenshotOcrAssets::ready, &assets,
+            [&](const ScreenshotOcrResolvedAssets& result) { ready = result.offline; });
+        assets.prepare();
+        require(waitUntil([&] { return ready; }, 5'000),
+                "read-only Unicode bundles must work offline");
+    }
+    QFile::setPermissions(root.path(), permissions);
+
+    // A separate process owns the lock; terminating it must make the lock recoverable.
+    QProcess child;
+    child.start(QCoreApplication::applicationFilePath(),
+                {QStringLiteral("--cache-lock-child"), cache.path()});
+    require(child.waitForStarted() && child.waitForReadyRead() &&
+                child.readAllStandardOutput().trimmed() == "locked",
+            "the child must own the cache lock");
+    QLockFile contender(QDir(cache.path()).filePath(QStringLiteral(".assets.lock")));
+    contender.setStaleLockTime(0);
+    require(!contender.tryLock(), "concurrent processes must not share the cache lock");
+    child.kill();
+    require(child.waitForFinished(), "the lock owner must terminate");
+    require(contender.tryLock(1000), "cache locks must recover after the owner crashes");
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1560,7 +1754,8 @@ int main(int argc, char** argv) {
     runtimeArchivesExtractThroughUnicodeCachePaths();
     storeRuntimeNeverFallsBackToCachedCode();
     storeRuntimeCanAcquireModelData();
-    macosRuntimeOnlyBundleAcquiresAndReusesDefaultModel();
+    bundledRuntimeOnlyBundleAcquiresAndReusesDefaultModel();
     macosBundledRuntimeTests();
+    linuxBundledRuntimeTests();
     return 0;
 }

@@ -1039,7 +1039,7 @@ void guideShortcutRecorderAcceptsStandaloneAlt() {
 }
 
 void recorderCapturesPhysicalKeysAndRejectsPhysicalDuplicates() {
-#ifdef Q_OS_WIN
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
     constexpr auto platform = shortcut_domain::ShortcutPlatform::Windows;
     constexpr quint32 c = 0x2e;
     constexpr quint32 q = 0x10;
@@ -1089,7 +1089,8 @@ void recorderCapturesPhysicalKeysAndRejectsPhysicalDuplicates() {
     add->click();
     QApplication::processEvents();
 
-    PhysicalKeyEvent duplicate(QEvent::KeyPress, Qt::Key_Q, Qt::ControlModifier, c, c, 0);
+    PhysicalKeyEvent duplicate(QEvent::KeyPress, Qt::Key_Q, Qt::ControlModifier, eventScanCode(c),
+                               c, 0);
     QCoreApplication::sendEvent(content, &duplicate);
     QApplication::processEvents();
     const auto keyButtons =
@@ -1102,7 +1103,8 @@ void recorderCapturesPhysicalKeysAndRejectsPhysicalDuplicates() {
                     QStringLiteral("invalid"),
             "runtime-identical physical positions must be rejected before backend validation");
 
-    PhysicalKeyEvent replacement(QEvent::KeyPress, Qt::Key_Q, Qt::ControlModifier, q, q, 0);
+    PhysicalKeyEvent replacement(QEvent::KeyPress, Qt::Key_Q, Qt::ControlModifier, eventScanCode(q),
+                                 q, 0);
     QCoreApplication::sendEvent(content, &replacement);
     QApplication::processEvents();
     require(validations == 1 && captured.physicalKeys.value(platform) == q,
@@ -1369,6 +1371,26 @@ void printScreenRecordingPreservesEventOrderAndLifecycle() {
     session.flush();
     require(portableText(session.saved) == QStringList{QStringLiteral("Meta+Shift+Print")},
             "a new recording session must preserve Windows-key combinations independently");
+#elif defined(Q_OS_LINUX)
+    session.key(QEvent::KeyRelease, Qt::Key_Print, Qt::AltModifier);
+    session.flush();
+    require(session.validated.isEmpty(), "a release cannot start a native Linux recording");
+    session.key(QEvent::KeyPress, Qt::Key_A, Qt::ControlModifier);
+    session.key(QEvent::KeyRelease, Qt::Key_Print, Qt::AltModifier);
+    session.flush();
+    require(session.validated == QStringList{QStringLiteral("Ctrl+A")},
+            "an unrelated release must not replace the physical key being recorded");
+    session.modal->reject();
+    session.flush();
+    require(session.saved.isEmpty(), "Cancel must discard the physical binding");
+    session.open();
+    session.key(QEvent::KeyPress, Qt::Key_C, Qt::ControlModifier);
+    session.flush();
+    session.modal->acceptButton()->click();
+    session.flush();
+    require(portableText(session.saved) == QStringList{QStringLiteral("Ctrl+C")} &&
+                session.saved.first().physicalKeys.isEmpty(),
+            "a new recording session must save the host global shortcut policy");
 #else
     session.key(QEvent::KeyRelease, Qt::Key_Print, Qt::AltModifier);
     session.flush();

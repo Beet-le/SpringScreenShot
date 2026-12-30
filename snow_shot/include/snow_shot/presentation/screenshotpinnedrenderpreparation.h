@@ -66,7 +66,7 @@ inline QSizeF screenshotPinnedScaleReferenceSize(QSize initialWindowSize,
 inline double screenshotPinnedRestoredScalePercent(QSizeF baseline, QSize encodedSize,
                                                    double savedScalePercent,
                                                    bool preserveExactScale) {
-    const double derived = 100.0 * encodedSize.width() / std::max(qreal(1e-6), baseline.width());
+    const double derived = 100.0 * encodedSize.width() / std::max(1e-6, baseline.width());
     if (preserveExactScale && std::isfinite(savedScalePercent) && savedScalePercent > 0 &&
         savedScalePercent <= 1000 &&
         QSize(std::max(1, qRound(baseline.width() * savedScalePercent / 100)),

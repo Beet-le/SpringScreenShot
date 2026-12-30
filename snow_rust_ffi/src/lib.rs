@@ -4,7 +4,9 @@ use snow_capture_c as _;
 use snow_draw_engine_c as _;
 #[cfg(feature = "full")]
 use snow_language_detection_c as _;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use snow_recording_c as _;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use snow_recording_effects_c as _;
 #[cfg(feature = "full")]
 use snow_selected_text_c as _;
@@ -12,6 +14,7 @@ use snow_stitch_images_c as _;
 #[cfg(any(windows, target_os = "macos"))]
 use snow_ui_selector_c as _;
 use snow_visual_region_detector_c as _;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use snow_webcam as _;
 
 #[unsafe(no_mangle)]

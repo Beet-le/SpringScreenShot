@@ -363,7 +363,9 @@ void sequenceNumberAppearanceDefaultsPreserveSessionSequences() {
             style.number = 10 + index;
             require(canvas.applyStyleEdit(SnowCanvasSerialNumberEdit{
                         style, SnowCanvasSerialNumberStyleMixedNumericType |
-                                   (explicitStart ? SnowCanvasSerialNumberStyleMixedNumber : 0)}),
+                                   (explicitStart
+                                        ? SnowCanvasSerialNumberStyleMixedNumber
+                                        : SnowCanvasSerialNumberStyleMixedFlag{})}),
                     "prepare independent automatic or explicit sequences");
             const qint64 start = explicitStart ? 10 + index : 1;
             require(create({80.0 + index * 140.0, 100}) == start &&
@@ -772,7 +774,7 @@ void newScreenshotDocumentRestartsSequenceNumberSequences() {
                             style, SnowCanvasSerialNumberStyleMixedNumericType |
                                        (capture == 0 && explicitStart
                                             ? SnowCanvasSerialNumberStyleMixedNumber
-                                            : 0)}),
+                                            : SnowCanvasSerialNumberStyleMixedFlag{})}),
                         "switch screenshot numbering format");
                 auto expected = defaults.serialNumber;
                 expected.numericType = types[index];
@@ -1562,7 +1564,9 @@ void runScreenshotSequenceNumberRestartTests() {
         nextStyle.number = nextNumbers[index];
         require(canvas.commitStyleEdit(SnowCanvasSerialNumberEdit{
                     nextStyle, SnowCanvasSerialNumberStyleMixedNumericType |
-                                   (setNumber ? SnowCanvasSerialNumberStyleMixedNumber : 0)}),
+                                   (setNumber
+                                        ? SnowCanvasSerialNumberStyleMixedNumber
+                                        : SnowCanvasSerialNumberStyleMixedFlag{})}),
                 "activate the numeric type's independent creation sequence");
     };
     const auto rightClick = [&](QPointF point) {

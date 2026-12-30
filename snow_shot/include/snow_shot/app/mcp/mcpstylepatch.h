@@ -364,8 +364,9 @@ inline bool mcpStylePatch(Commands& commands, Canvas& canvas, const QJsonObject&
             {QStringLiteral("arrow_ratio"), SnowCanvasMagnifierStylePropertyArrowRatio}};
         const quint32 cornerProperties = patch.contains(QStringLiteral("corner_radius")) ||
                                                  patch.contains(QStringLiteral("corner_radii"))
-                                             ? SnowCanvasMagnifierStylePropertyCornerRadius
-                                             : 0;
+                                             ? static_cast<quint32>(
+                                                   SnowCanvasMagnifierStylePropertyCornerRadius)
+                                             : 0U;
         quint32 flags = cornerProperties;
         for (auto it = patch.begin(); it != patch.end(); ++it)
             flags |= properties.value(it.key());

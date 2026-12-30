@@ -62,6 +62,10 @@ pub enum CaptureBackendKind {
     Gdi,
 
     ScreenCaptureKit,
+
+    X11Shm,
+
+    X11Composite,
 }
 
 /// Resource-free automatic selection, scoped to the display topology that produced it.
@@ -79,6 +83,8 @@ impl CaptureBackendKind {
             Self::WindowsGraphicsCapture => "wgc",
             Self::Gdi => "gdi",
             Self::ScreenCaptureKit => "sck",
+            Self::X11Shm => "x11-shm",
+            Self::X11Composite => "x11-composite",
         }
     }
 }
@@ -124,7 +130,7 @@ impl Default for AutoBackendPolicy {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
 pub const DEFAULT_AUTO_BACKEND_PRIORITY: [CaptureBackendKind; 3] = [
     CaptureBackendKind::WindowsGraphicsCapture,
     CaptureBackendKind::DxgiDuplication,
@@ -134,6 +140,12 @@ pub const DEFAULT_AUTO_BACKEND_PRIORITY: [CaptureBackendKind; 3] = [
 #[cfg(target_os = "macos")]
 pub const DEFAULT_AUTO_BACKEND_PRIORITY: [CaptureBackendKind; 1] =
     [CaptureBackendKind::ScreenCaptureKit];
+
+#[cfg(target_os = "linux")]
+pub const DEFAULT_AUTO_BACKEND_PRIORITY: [CaptureBackendKind; 1] = [CaptureBackendKind::X11Shm];
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+pub const DEFAULT_AUTO_BACKEND_PRIORITY: [CaptureBackendKind; 0] = [];
 
 /// Source/destination rectangle pair used for partial monitor capture writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

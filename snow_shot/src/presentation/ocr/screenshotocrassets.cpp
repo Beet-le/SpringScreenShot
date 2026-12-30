@@ -51,6 +51,10 @@ constexpr auto kPlatform = "macos-arm64";
 constexpr auto kPlatform = "macos-x64";
 #elif defined(Q_OS_WIN) && defined(Q_PROCESSOR_ARM_64)
 constexpr auto kPlatform = "windows-arm64";
+#elif defined(Q_OS_LINUX) && defined(Q_PROCESSOR_ARM_64)
+constexpr auto kPlatform = "linux-arm64";
+#elif defined(Q_OS_LINUX)
+constexpr auto kPlatform = "linux-x64";
 #else
 constexpr auto kPlatform = "windows-x64";
 #endif
@@ -248,7 +252,7 @@ std::optional<Descriptor> loadDescriptor(const QString& root, QString* error) {
     result.paragraphModel = rootObject.value(QStringLiteral("paragraph_model")).toObject();
     result.runtimeVersion = runtime.value(QStringLiteral("version")).toString();
     result.platform = runtime.value(QStringLiteral("platform")).toString();
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
     result.bundled = true;
 #endif
     result.executable = result.bundled
@@ -446,6 +450,27 @@ bool validateBundledRuntime(const QString& directory, const Descriptor& descript
         if (header.size() != 32 || header.first(8) != expectedHeader) {
             return false;
         }
+    }
+#elif defined(Q_OS_LINUX)
+    // Bundled runtimes use 64-bit little-endian ELF executables matching the app.
+#if defined(Q_PROCESSOR_ARM_64)
+    constexpr quint16 expectedMachine = 0xb7;
+#else
+    constexpr quint16 expectedMachine = 0x3e;
+#endif
+    for (const auto& item : descriptor.runtimeFiles) {
+        QFile file(QDir(directory).filePath(item.name));
+        if (!file.open(QIODevice::ReadOnly))
+            return false;
+        const QByteArray header = file.read(20);
+        if (header.size() != 20 || !header.startsWith(QByteArray::fromHex("7f454c46")) ||
+            header.at(4) != '\x02' || header.at(5) != '\x01') {
+            return false;
+        }
+        const auto machine = static_cast<quint16>(static_cast<quint8>(header.at(18)) |
+                                                  (static_cast<quint8>(header.at(19)) << 8));
+        if (machine != expectedMachine)
+            return false;
     }
 #endif
     return true;
@@ -716,7 +741,7 @@ bool extractRuntime(const QString& archive, const QString& staging,
             break;
         }
         const QString name = QDir::fromNativeSeparators(QString::fromUtf8(info->filename));
-        const quint32 unixMode = static_cast<quint32>(info->external_fa >> 16);
+        const quint32 unixMode = info->external_fa >> 16;
         const bool specialUnixType =
             (unixMode & 0170000U) != 0U && (unixMode & 0170000U) != 0100000U;
         const bool reparseLike = (info->external_fa & 0x0400U) != 0U;
@@ -769,6 +794,18 @@ bool extractRuntime(const QString& archive, const QString& staging,
             ok = false;
             break;
         }
+#ifndef Q_OS_WIN
+        if ((unixMode & 0111U) != 0U) {
+            QFileDevice::Permissions permissions = QFile::permissions(outputPath);
+            if ((unixMode & 0100U) != 0U)
+                permissions |= QFileDevice::ExeOwner;
+            if ((unixMode & 0010U) != 0U)
+                permissions |= QFileDevice::ExeGroup;
+            if ((unixMode & 0001U) != 0U)
+                permissions |= QFileDevice::ExeOther;
+            QFile::setPermissions(outputPath, permissions);
+        }
+#endif
         const int32_t next = mz_zip_reader_goto_next_entry(reader);
         if (next == MZ_END_OF_LIST)
             break;
@@ -942,7 +979,7 @@ class ScreenshotOcrAssets::Impl final {
         if (!descriptor.has_value()) {
             if (requireBundledRuntime)
                 *error = QStringLiteral("store_runtime_invalid");
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
             *error = QStringLiteral("bundled_runtime_invalid");
 #endif
             return false;
@@ -1198,6 +1235,14 @@ class ScreenshotOcrAssets::Impl final {
             downloaded && (options.extractOverride
                                ? options.extractOverride(archive, staging, error)
                                : extractRuntime(archive, staging, descriptor.runtimeFiles, error));
+#ifndef Q_OS_WIN
+        if (extracted) {
+            const QString executablePath = QDir(staging).filePath(descriptor.executable);
+            QFile::setPermissions(executablePath,
+                                  QFile::permissions(executablePath) | QFileDevice::ExeOwner |
+                                      QFileDevice::ExeGroup | QFileDevice::ExeOther);
+        }
+#endif
         if (!downloaded || !extracted ||
             !verifyComponentIntegrity(staging, descriptor.runtimeFiles, error) ||
             !writeCompletionMarker(staging, descriptor.runtimeVersion, error) ||

@@ -27,8 +27,14 @@ struct ShellContextMenuRegistryKey {
     QMap<QString, ShellContextMenuRegistryKey> children;
 
     friend bool operator==(const ShellContextMenuRegistryKey&,
-                           const ShellContextMenuRegistryKey&) = default;
+                           const ShellContextMenuRegistryKey&);
 };
+
+inline bool operator==(const ShellContextMenuRegistryKey& left,
+                       const ShellContextMenuRegistryKey& right) {
+    return left.exists == right.exists && left.values == right.values &&
+           left.children == right.children;
+}
 
 // All paths are relative to HKCU. Injection keeps tests away from the user's registrations.
 struct ShellContextMenuRegistryAccess {

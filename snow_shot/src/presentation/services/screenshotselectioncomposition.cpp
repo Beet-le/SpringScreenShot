@@ -75,7 +75,7 @@ QImage renderScreenshotSelection(SnowCanvasRuntime* runtime, const QRect& select
     if (content.isNull()) {
         qWarning("Screenshot selection export failed: stage=render_canvas width=%d height=%d "
                  "sources=%lld",
-                 selection.width(), selection.height(), static_cast<long long>(sources.size()));
+                 selection.width(), selection.height(), sources.size());
         SNOW_SHOT_CLIPBOARD_PERF_COUNTER("export.failure.render_canvas", 1);
         return {};
     }

@@ -5,7 +5,9 @@
 #include "snow_shot/presentation/globalcanvascontroller.h"
 #include "snow_shot/presentation/crosshaircursor.h"
 #include "globalcanvasplatform.h"
+#if SNOW_SHOT_HAS_RECORDING
 #include "../recording/recordingeffectssource.h"
+#endif
 #include "snow_shot/presentation/screenshotgeometry.h"
 #include "snow_shot/platform/screenshotnative.h"
 #include "snow_shot/platform/physicalcursor.h"
@@ -120,8 +122,13 @@ class GlobalCanvasController::Session final : public QWidget, public SnowCanvasC
         registerShortcuts();
         connect(palette, &ScreenshotToolPalette::globalCanvasClickThroughRequested, this,
                 [this]() { toggle(); });
+#if SNOW_SHOT_HAS_RECORDING
         connect(palette, &ScreenshotToolPalette::globalCanvasLaserPointerRequested, this,
                 [this]() { setLaserEnabled(!laserEnabled); });
+#else
+        connect(palette, &ScreenshotToolPalette::globalCanvasLaserPointerRequested, this,
+                [this]() { setLaserEnabled(true); });
+#endif
         connect(palette, &ScreenshotToolPalette::globalCanvasExitRequested, this,
                 [this]() { close(); });
         connect(qApp, &QGuiApplication::screenRemoved, this, [this](QScreen* removed) {
@@ -281,6 +288,7 @@ class GlobalCanvasController::Session final : public QWidget, public SnowCanvasC
         painter.fillRect(context.exposedRegion.boundingRect(), surface);
         painter.restore();
     }
+#if SNOW_SHOT_HAS_RECORDING
     QTransform laserTransform(const RecordingEffectsFrame& frame,
                               const RecordingEffectsFrame::Tile& tile) const {
         const QSize size = tile.coordinateSize.isEmpty() ? frame.output : tile.coordinateSize;
@@ -426,6 +434,17 @@ class GlobalCanvasController::Session final : public QWidget, public SnowCanvasC
         if (!success)
             laserFailed(error);
     }
+#else
+    void renderAfterCanvas(QPainter&, const SnowCanvasRenderContext&) override {}
+    void stopLaser() {}
+    void setLaserEnabled(bool enabled) {
+        palette->setGlobalCanvasLaserPointer(false);
+        if (enabled)
+            emit owner.errorOccurred(
+                GlobalCanvasController::tr("The laser pointer is unavailable"));
+    }
+    void synchronizeLaser() {}
+#endif
     void resizeEvent(QResizeEvent* event) override {
         QWidget::resizeEvent(event);
         // Qt also sends resize events for safe-area margin changes. Only an
@@ -870,6 +889,7 @@ class GlobalCanvasController::Session final : public QWidget, public SnowCanvasC
     bool cameraInitialized = false;
     QPointF panPosition;
     std::uint64_t revision = 0;
+#if SNOW_SHOT_HAS_RECORDING
     std::unique_ptr<RecordingEffectsSource> laserSource;
     std::shared_ptr<RecordingEffectsFrame> laserFrame;
     std::atomic<bool> laserNotificationPending = false;
@@ -879,6 +899,7 @@ class GlobalCanvasController::Session final : public QWidget, public SnowCanvasC
     qreal laserDevicePixelRatio = 1.0;
     bool laserEnabled = false;
     bool laserRunning = false;
+#endif
 };
 
 GlobalCanvasController::GlobalCanvasController(QObject* parent)
@@ -890,8 +911,10 @@ GlobalCanvasController::GlobalCanvasController(QObject* parent, Platform platfor
         m_platform.pointerScreen = pointerScreen;
     if (!m_platform.setInputTransparent)
         m_platform.setInputTransparent = setGlobalCanvasInputTransparent;
+#if SNOW_SHOT_HAS_RECORDING
     if (!m_platform.createEffectsSource)
         m_platform.createEffectsSource = createNativeRecordingEffectsSource;
+#endif
     connect(qApp, &QCoreApplication::aboutToQuit, this, &GlobalCanvasController::shutdown);
 }
 GlobalCanvasController::~GlobalCanvasController() = default;

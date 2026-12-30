@@ -34,7 +34,18 @@ impl CaptureCapabilities {
                 window_enumeration: supported,
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                backends: vec![CaptureBackendKind::X11Shm],
+                desktop_space: DesktopSpace::PhysicalPixels,
+                cpu_formats: vec![PixelFormat::Rgba8, PixelFormat::Bgra8],
+                native_frames: false,
+                hdr_capture: false,
+                window_enumeration: true,
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let supported = cfg!(windows);
             Self {

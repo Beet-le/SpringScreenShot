@@ -45,13 +45,13 @@ void require(bool condition, const char* message) {
 
 constexpr int kRecognitionTimeoutMs = 30'000;
 
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
 const QString kWorkerName = QStringLiteral("snow-ocr-process");
 #else
 const QString kWorkerName = QStringLiteral("snow-ocr-process.exe");
 #endif
 QString sourceRuntimeDirectory;
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
 QString sourceWorkerPath;
 #endif
 
@@ -60,7 +60,7 @@ ScreenshotOcrRecognitionService::Options sourceRuntimeOptions() {
     const QDir models(QDir(QCoreApplication::applicationDirPath())
                           .filePath(QStringLiteral("assets/ocr/models/ppocrv6-small-463ea9f")));
     ScreenshotOcrRecognitionService::Options options;
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
     options.processPath = sourceWorkerPath;
 #else
     options.processPath = QDir(sourceRuntimeDirectory).filePath(kWorkerName);
@@ -73,7 +73,7 @@ ScreenshotOcrRecognitionService::Options sourceRuntimeOptions() {
 
 void stageSourceRuntime(const QString& directory) {
     sourceRuntimeDirectory = directory;
-#ifndef Q_OS_MACOS
+#if !defined(Q_OS_MACOS) && !defined(Q_OS_LINUX)
     const QDir destination(directory);
 #endif
     QString executable = QStringLiteral(SNOW_TEST_OCR_EXECUTABLE);
@@ -82,10 +82,11 @@ void stageSourceRuntime(const QString& directory) {
             executable = QFileInfo(argument.mid(9)).absoluteFilePath();
         }
     }
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
     const QDir application(QCoreApplication::applicationDirPath());
     // Execute deployed code in place: copying a signed worker away from its
-    // Frameworks directory would no longer test the packaged dependency closure.
+    // Frameworks directory (macOS) or a bundled worker away from the staged
+    // assets (Linux) would no longer test the packaged dependency closure.
     sourceWorkerPath = executable == QStringLiteral(SNOW_TEST_OCR_EXECUTABLE)
                            ? application.filePath(kWorkerName)
                            : executable;
@@ -383,7 +384,7 @@ void diskBackedEngineCompletesThroughTheQtWorker(bool managedRuntime = false) {
     QString expectedProcess = options.processPath;
     if (managedRuntime) {
         const QDir applicationDir(QCoreApplication::applicationDirPath());
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
         expectedProcess = applicationDir.filePath(kWorkerName);
 #else
         QFile manifest(applicationDir.filePath(QStringLiteral("assets/ocr/asset-manifest.json")));

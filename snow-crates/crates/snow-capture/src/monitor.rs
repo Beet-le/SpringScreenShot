@@ -81,6 +81,7 @@ impl MonitorId {
         }
     }
 
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub(crate) fn raw_handle(&self) -> isize {
         self.handle
     }

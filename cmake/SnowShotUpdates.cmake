@@ -1,4 +1,4 @@
-if(NOT APPLE AND NOT SNOW_SHOT_DISTRIBUTION_CHANNEL STREQUAL "store")
+if(WIN32 AND NOT SNOW_SHOT_DISTRIBUTION_CHANNEL STREQUAL "store")
     # Full and Mini build the same pinned updater with different Cargo features.
     set(_snow_shot_updater_manifest_dir
         "${CMAKE_CURRENT_SOURCE_DIR}/rust/snow-shot-updater")
@@ -39,7 +39,10 @@ if(NOT APPLE AND NOT SNOW_SHOT_DISTRIBUTION_CHANNEL STREQUAL "store")
 
 endif()
 
-if(APPLE)
+if(SNOW_PLATFORM_LINUX)
+    # Linux builds ship without the in-app updater; keep the service contract linkable.
+    set(_snow_update_source src/update/updateservice_linux.cpp)
+elseif(APPLE)
     include("${CMAKE_CURRENT_LIST_DIR}/SnowShotSparkle.cmake")
     set(_snow_update_source src/update/macosupdateservice.cpp)
 else()
@@ -72,7 +75,7 @@ if(APPLE)
     add_custom_command(TARGET snow_shot POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E rm -f "$<TARGET_FILE_DIR:snow_shot>/snow-shot-updater")
 endif()
-if(NOT APPLE AND NOT SNOW_SHOT_DISTRIBUTION_CHANNEL STREQUAL "store")
+if(WIN32 AND NOT SNOW_SHOT_DISTRIBUTION_CHANNEL STREQUAL "store")
     add_dependencies(snow_shot snow-shot-updater)
     add_custom_command(TARGET snow_shot POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different

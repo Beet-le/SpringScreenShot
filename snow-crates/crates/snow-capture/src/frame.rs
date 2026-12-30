@@ -233,6 +233,8 @@ impl Clone for Frame {
     }
 }
 
+#[cfg(target_os = "linux")]
+use crate::platform::linux::shm::MappedShmPixels as MappedPackedPixels;
 #[cfg(windows)]
 use crate::platform::windows::gdi::DetachedBitmap as MappedPackedPixels;
 #[cfg(target_os = "macos")]
@@ -243,11 +245,11 @@ use snow_media::macos::MappedPackedPixels;
 #[derive(Clone)]
 enum FrameBuffer {
     Owned(Arc<RasterBuffer>),
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     Mapped(Arc<MappedFrame>),
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 struct MappedFrame {
     pixels: MappedPackedPixels,
     owned: std::sync::OnceLock<Arc<RasterBuffer>>,
@@ -272,7 +274,7 @@ impl FrameBuffer {
     fn unique_storage(&mut self) -> Option<&mut RasterBuffer> {
         match self {
             Self::Owned(storage) => Arc::get_mut(storage),
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             Self::Mapped(_) => None,
         }
     }
@@ -320,7 +322,7 @@ impl FrameBuffer {
     fn shared_bytes(&self) -> Arc<RasterBuffer> {
         match self {
             Self::Owned(storage) => Arc::clone(storage),
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             Self::Mapped(mapped) => Arc::clone(mapped.owned.get_or_init(|| {
                 let source = mapped.pixels.as_ref();
                 let mut storage = allocate_frame_buffer_storage(source.len());
@@ -333,7 +335,7 @@ impl FrameBuffer {
     fn as_slice(&self) -> &[u8] {
         match self {
             Self::Owned(storage) => storage.as_slice(),
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             Self::Mapped(mapped) => mapped.pixels.as_ref(),
         }
     }
@@ -449,10 +451,20 @@ impl Frame {
         })
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub(crate) fn from_mapped_bgra(
         width: u32,
         height: u32,
+        pixels: MappedPackedPixels,
+    ) -> CaptureResult<Self> {
+        Self::from_mapped_packed(width, height, CapturePixelFormat::Bgra8, pixels)
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    pub(crate) fn from_mapped_packed(
+        width: u32,
+        height: u32,
+        pixel_format: CapturePixelFormat,
         pixels: MappedPackedPixels,
     ) -> CaptureResult<Self> {
         crate::admit_raster(width, height)?;
@@ -467,7 +479,7 @@ impl Frame {
             })),
             width,
             height,
-            pixel_format: CapturePixelFormat::Bgra8,
+            pixel_format,
             metadata: FrameMetadata::default(),
         })
     }

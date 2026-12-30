@@ -488,6 +488,14 @@
             <translation>启动设置由您的组织管理</translation>
         </message>
         <message>
+            <source>Unable to create the autostart directory</source>
+            <translation>无法创建开机自启动目录</translation>
+        </message>
+        <message>
+            <source>Unable to remove the autostart entry</source>
+            <translation>无法删除开机自启动项</translation>
+        </message>
+        <message>
             <source>Windows startup settings are unavailable</source>
             <translation>Windows 启动设置不可用</translation>
         </message>

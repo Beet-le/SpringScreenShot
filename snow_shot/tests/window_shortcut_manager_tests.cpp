@@ -156,8 +156,8 @@ bool sendKey(QObject* receiver, QEvent::Type type, Qt::Key key,
 bool sendNativeKey(QObject* receiver, QEvent::Type type, Qt::Key logicalKey,
                    Qt::KeyboardModifiers modifiers, quint32 nativeVirtualKey,
                    bool autoRepeat = false) {
-    PhysicalKeyEvent event(type, logicalKey, modifiers, nativeVirtualKey, nativeVirtualKey, 0,
-                           QString(), autoRepeat);
+    PhysicalKeyEvent event(type, logicalKey, modifiers, eventScanCode(nativeVirtualKey),
+                           nativeVirtualKey, 0, QString(), autoRepeat);
     event.setAccepted(false);
     const bool filtered = QCoreApplication::sendEvent(receiver, &event);
     return filtered || event.isAccepted();
@@ -1026,7 +1026,7 @@ void windowsRepeatFollowsThePhysicalPress() {
 void physicalShortcutsIgnoreLayoutCharacters() {
     namespace domain = snow_shot::shortcuts;
     constexpr auto policy = domain::ShortcutPolicy::Application;
-#ifdef Q_OS_WIN
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
     constexpr auto platform = domain::ShortcutPlatform::Windows;
     constexpr quint32 w = 0x11;
     constexpr quint32 z = 0x2c;
@@ -1039,16 +1039,17 @@ void physicalShortcutsIgnoreLayoutCharacters() {
     constexpr quint32 a = 0;
     constexpr quint32 q = 12;
 #endif
-    const QKeyEvent press(QEvent::KeyPress, Qt::Key_Z, Qt::NoModifier, w, w, 0);
-    const QKeyEvent release(QEvent::KeyRelease, Qt::Key_unknown, Qt::NoModifier, w, w, 0);
-    const QKeyEvent other(QEvent::KeyPress, Qt::Key_Z, Qt::NoModifier, z, z, 0);
+    const QKeyEvent press(QEvent::KeyPress, Qt::Key_Z, Qt::NoModifier, eventScanCode(w), w, 0);
+    const QKeyEvent release(QEvent::KeyRelease, Qt::Key_unknown, Qt::NoModifier, eventScanCode(w),
+                            w, 0);
+    const QKeyEvent other(QEvent::KeyPress, Qt::Key_Z, Qt::NoModifier, eventScanCode(z), z, 0);
     const auto recorded = domain::recordApplicationShortcut(press);
     const auto saved = domain::shortcutBindingFromJson(domain::shortcutBindingToJson(recorded),
                                                        false, nullptr, nullptr, false, policy);
     const domain::ShortcutBinding up{QStringLiteral("W")};
     domain::ShortcutBinding foreign{QStringLiteral("Z")};
     const auto unavailable = domain::unavailableForeignShortcut();
-#ifdef Q_OS_WIN
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
     foreign.physicalKeys.insert(domain::ShortcutPlatform::MacOS, 13);
 #else
     foreign.physicalKeys.insert(domain::ShortcutPlatform::Windows, 0x11);
@@ -1099,9 +1100,10 @@ void physicalShortcutsIgnoreLayoutCharacters() {
     sendNativeKey(&window, QEvent::KeyPress, Qt::Key_W, Qt::NoModifier, z);
     sendNativeKey(&window, QEvent::KeyRelease, Qt::Key_W, Qt::NoModifier, z);
     require(starts == 1 && ends == 1, "switching layouts during a hold must end it exactly once");
-    const QKeyEvent select(QEvent::KeyPress, Qt::Key_A, Qt::ControlModifier, q, q, 0);
-    const QKeyEvent command(QEvent::KeyPress, Qt::Key_Q, Qt::ControlModifier, a == 0 ? 1U : a, a,
-                            0);
+    const QKeyEvent select(QEvent::KeyPress, Qt::Key_A, Qt::ControlModifier, eventScanCode(q), q,
+                           0);
+    const QKeyEvent command(QEvent::KeyPress, Qt::Key_Q, Qt::ControlModifier,
+                            eventScanCode(a == 0 ? 1U : a), a, 0);
     require(
         !WindowShortcutManager::shortcutPreservesTextEditing(select) &&
             !domain::standardShortcuts(QKeySequence::SelectAll).contains(resolveKeyEvent(select)) &&

@@ -1,0 +1,50 @@
+include_guard(GLOBAL)
+
+# Single source of truth for platform branching across the workspace.
+# Include after project() so WIN32, APPLE, and CMAKE_SYSTEM_NAME are resolved.
+
+if(WIN32)
+    set(SNOW_PLATFORM_WINDOWS ON)
+else()
+    set(SNOW_PLATFORM_WINDOWS OFF)
+endif()
+if(APPLE)
+    set(SNOW_PLATFORM_MACOS ON)
+else()
+    set(SNOW_PLATFORM_MACOS OFF)
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(SNOW_PLATFORM_LINUX ON)
+else()
+    set(SNOW_PLATFORM_LINUX OFF)
+endif()
+if(NOT (SNOW_PLATFORM_WINDOWS OR SNOW_PLATFORM_MACOS OR SNOW_PLATFORM_LINUX))
+    message(FATAL_ERROR "Unsupported host platform: ${CMAKE_SYSTEM_NAME}")
+endif()
+
+if(SNOW_PLATFORM_LINUX)
+    set(SNOW_LINUX_ARCHITECTURE "x64" CACHE STRING
+        "Snow Shot Linux architecture (x64; arm64 is reserved).")
+    set_property(CACHE SNOW_LINUX_ARCHITECTURE PROPERTY STRINGS x64 arm64)
+    if(NOT SNOW_LINUX_ARCHITECTURE MATCHES "^(x64|arm64)$")
+        message(FATAL_ERROR "SNOW_LINUX_ARCHITECTURE must be x64 or arm64")
+    endif()
+    if(SNOW_LINUX_ARCHITECTURE STREQUAL "arm64")
+        set(SNOW_LINUX_PLATFORM "linux-arm64")
+    else()
+        set(SNOW_LINUX_PLATFORM "linux-x64")
+    endif()
+endif()
+
+# Select a platform-specific value with an explicit branch for every supported
+# platform so Linux can never fall through to a Windows default.
+function(snow_platform_select output windows_value macos_value linux_value)
+    if(SNOW_PLATFORM_WINDOWS)
+        set(_snow_platform_value "${windows_value}")
+    elseif(SNOW_PLATFORM_MACOS)
+        set(_snow_platform_value "${macos_value}")
+    else()
+        set(_snow_platform_value "${linux_value}")
+    endif()
+    set("${output}" "${_snow_platform_value}" PARENT_SCOPE)
+endfunction()

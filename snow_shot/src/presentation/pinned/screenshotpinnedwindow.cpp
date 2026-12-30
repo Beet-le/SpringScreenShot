@@ -168,6 +168,12 @@
 #include <limits>
 
 namespace {
+// QDataStream has no qsizetype overload; convert explicitly so 64-bit sizes work
+// on every platform regardless of whether qsizetype and qint64 are the same type.
+qint64 streamCount(qsizetype count) {
+    return count;
+}
+
 QRectF contentViewport(const QRect& nativeContent, qreal scale) {
     if (!nativeContent.isValid())
         return {};
@@ -224,7 +230,7 @@ QByteArray serializeRecognitionResults(const ScreenshotRecognitionResults& sourc
     if (results.text.has_value() && results.text->presentation != nullptr) {
         // Keep the count 64-bit to match existing payloads written with Qt 6's qsizetype.
         stream << results.text->error << results.text->presentation->selection
-               << qint64(results.text->presentation->lines.size());
+               << streamCount(results.text->presentation->lines.size());
         for (const ScreenshotOcrLine& line : results.text->presentation->lines) {
             stream << line.text << line.confidence << line.quad
                    << quint8(line.direction == ScreenshotOcrTextDirection::Vertical ? 1 : 0);
@@ -254,7 +260,7 @@ QByteArray serializeRecognitionResults(const ScreenshotRecognitionResults& sourc
         stream << snow_shot::presentation::kTextTranslationPayloadMarker
                << snow_shot::presentation::kTextTranslationPayloadVersion
                << results.translatedTextComplete << results.translatedText->selection
-               << qint64(results.translatedText->lines.size());
+               << streamCount(results.translatedText->lines.size());
         for (const auto& line : results.translatedText->lines) {
             stream << line.text << line.confidence << line.quad
                    << quint8(line.direction == ScreenshotOcrTextDirection::Vertical ? 1 : 0)
@@ -7769,8 +7775,8 @@ void ScreenshotPinnedWindow::saveRecognitionSnapshot(ScreenshotRecognitionFileSn
     const qint64 workingBytes =
         snapshot.kind == ScreenshotRecognitionFileKind::Table
             ? std::numeric_limits<qint64>::max()
-            : std::min(qint64((std::numeric_limits<qint64>::max() - 2 * 1024 * 1024) / 12),
-                       qint64(snapshot.source.size())) *
+            : std::min<qint64>((std::numeric_limits<qint64>::max() - 2 * 1024 * 1024) / 12,
+                               snapshot.source.size()) *
                       12 +
                   2 * 1024 * 1024;
     m_recognitionSaveJob = ScreenshotExportCoordinator::shared().submit(

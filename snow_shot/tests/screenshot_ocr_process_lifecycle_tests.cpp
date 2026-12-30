@@ -202,7 +202,7 @@ void imageTransfersConvertDirectlyWithoutPublishingReady() {
         require(takeU32(header, stateOffset, &state) && state == kSlotFree,
                 "failed OCR staging must leave Ready unpublished");
         require(std::all_of(slot.begin() + kSlotHeaderBytes, slot.end(),
-                            [](uchar value) { return value == sentinel; }),
+                            [sentinel](uchar value) { return value == sentinel; }),
                 "OCR capacity failure must not write pixel bytes");
     };
     failUnpublished(fixture, static_cast<qsizetype>(slot.size()));
@@ -1150,7 +1150,7 @@ void ocrProcessLifecycleTests() {
         QFile file(directory.filePath(name));
         require(file.open(QIODevice::WriteOnly), "lifecycle control file must be writable");
     };
-    for (const auto [resident, hot] :
+    for (const auto& [resident, hot] :
          {std::pair{false, false}, std::pair{false, true}, std::pair{true, false}}) {
         // An initializer that never finishes must not change residency or retain a child.
         qputenv("SNOW_TEST_OCR_GPU_READY", "1");

@@ -12,11 +12,18 @@
 # The checked-in manifest is the trust anchor: every staged file is verified
 # against its pinned SHA-256, and downloads (cached under the repository's
 # git-ignored artifacts/ directory) are verified against the same hashes.
+# Schema 2 manifests pair a downloaded runtime archive with pinned files.
+# Schema 3 (bundled) manifests ship the OCR worker built alongside the
+# application, so their runtime descriptor is generated from the staged
+# worker bytes while the models remain hash-pinned by the manifest.
 #
 # Required -D arguments:
 #   SNOW_OCR_ASSET_MANIFEST  path to the checked-in asset manifest
 #   SNOW_OCR_ARTIFACTS_DIR   repository artifacts cache directory
 #   SNOW_OCR_DESTINATION     target's assets/ocr directory
+#
+# Bundled (schema 3) manifests additionally require:
+#   SNOW_OCR_RUNTIME         path to the built OCR worker executable
 
 cmake_minimum_required(VERSION 3.30)
 
@@ -54,15 +61,41 @@ _snow_ocr_manifest_field(_runtime_platform runtime platform)
 if(DEFINED SNOW_OCR_PLATFORM AND NOT _runtime_platform STREQUAL SNOW_OCR_PLATFORM)
     message(FATAL_ERROR "The trusted OCR manifest platform '${_runtime_platform}' does not match '${SNOW_OCR_PLATFORM}'.")
 endif()
-_snow_ocr_manifest_field(_archive_name runtime archive name)
-_snow_ocr_manifest_field(_archive_size runtime archive size)
-_snow_ocr_manifest_field(_archive_sha256 runtime archive sha256)
-_snow_ocr_manifest_field(_archive_url runtime archive url)
 _snow_ocr_manifest_field(_schema schema)
 _snow_ocr_manifest_field(_default_model default_model)
-if(NOT _schema EQUAL 2 OR NOT _default_model STREQUAL "small")
+if(NOT _default_model STREQUAL "small")
     message(FATAL_ERROR
-        "The checked-in OCR asset manifest must use schema 2 with Small as its default model.")
+        "The checked-in OCR asset manifest must use Small as its default model.")
+endif()
+if(_schema EQUAL 2)
+    _snow_ocr_manifest_field(_archive_name runtime archive name)
+    _snow_ocr_manifest_field(_archive_size runtime archive size)
+    _snow_ocr_manifest_field(_archive_sha256 runtime archive sha256)
+    _snow_ocr_manifest_field(_archive_url runtime archive url)
+elseif(_schema EQUAL 3)
+    set(_bundled_runtime_manifest TRUE)
+    if(NOT DEFINED SNOW_OCR_RUNTIME OR "${SNOW_OCR_RUNTIME}" STREQUAL "")
+        message(FATAL_ERROR
+            "SNOW_OCR_RUNTIME is required to stage a bundled OCR runtime manifest.")
+    endif()
+    _snow_ocr_manifest_field(_runtime_delivery runtime delivery)
+    _snow_ocr_manifest_field(_runtime_protocol runtime protocol)
+    _snow_ocr_manifest_field(_runtime_executable runtime executable)
+    if(NOT _runtime_delivery STREQUAL "bundled" OR NOT _runtime_protocol EQUAL 8
+       OR NOT _runtime_executable STREQUAL "snow-ocr-process")
+        message(FATAL_ERROR
+            "The checked-in bundled OCR asset manifest is invalid: "
+            "${SNOW_OCR_ASSET_MANIFEST}")
+    endif()
+    string(JSON _runtime_archive ERROR_VARIABLE _runtime_archive_error GET
+        "${_manifest}" runtime archive)
+    if(NOT _runtime_archive MATCHES "-NOTFOUND$")
+        message(FATAL_ERROR
+            "A bundled OCR asset manifest must not describe a runtime archive.")
+    endif()
+else()
+    message(FATAL_ERROR
+        "The checked-in OCR asset manifest must use schema 2 or schema 3.")
 endif()
 
 string(JSON _model_count LENGTH "${_manifest}" models)
@@ -89,10 +122,21 @@ _snow_ocr_manifest_field(_paragraph_id paragraph_model id)
 
 string(JSON _runtime_file_count LENGTH "${_manifest}" runtime files)
 string(JSON _model_file_count LENGTH "${_manifest}" models ${_small_model_index} files)
-if(NOT _runtime_file_count EQUAL 2 OR NOT _model_file_count EQUAL 3)
+if(NOT _model_file_count EQUAL 3)
     message(FATAL_ERROR
-        "The checked-in OCR asset manifest must describe 2 runtime files and 3 "
-        "model files: ${SNOW_OCR_ASSET_MANIFEST}")
+        "The checked-in OCR asset manifest must describe 3 model files: "
+        "${SNOW_OCR_ASSET_MANIFEST}")
+endif()
+if(_bundled_runtime_manifest)
+    if(NOT _runtime_file_count EQUAL 1)
+        message(FATAL_ERROR
+            "A bundled OCR asset manifest must describe 1 runtime file: "
+            "${SNOW_OCR_ASSET_MANIFEST}")
+    endif()
+elseif(NOT _runtime_file_count EQUAL 2)
+    message(FATAL_ERROR
+        "The checked-in OCR asset manifest must describe 2 runtime files: "
+        "${SNOW_OCR_ASSET_MANIFEST}")
 endif()
 
 # _collect_files(<out-prefix> <json-path...>): reads name/size/sha256/url
@@ -221,40 +265,84 @@ foreach(_index RANGE 0 2)
     endif()
 endforeach()
 
-_snow_ocr_file_valid("${SNOW_OCR_ARTIFACTS_DIR}/${_archive_name}"
-    "${_archive_size}" "${_archive_sha256}" _archive_cached)
-if(NOT _archive_cached)
-    _snow_ocr_fetch("${_archive_url}" "${_archive_size}" "${_archive_sha256}"
-        "${SNOW_OCR_ARTIFACTS_DIR}/${_archive_name}" _archive_cached)
-endif()
-
-# Restage the runtime only when a staged file fails verification.
-set(_runtime_staged TRUE)
-math(EXPR _last_runtime_file "${_runtime_file_count} - 1")
-foreach(_index RANGE 0 ${_last_runtime_file})
-    list(GET _runtime_file_NAMES ${_index} _name)
-    list(GET _runtime_file_SIZES ${_index} _size)
-    list(GET _runtime_file_HASHES ${_index} _sha256)
-    _snow_ocr_file_valid("${_runtime_directory}/${_name}" "${_size}" "${_sha256}"
-        _file_valid)
-    if(NOT _file_valid)
-        set(_runtime_staged FALSE)
+if(_bundled_runtime_manifest)
+    # Bundled runtimes (Linux) execute the worker staged next to the host
+    # executable. The manifest records the actual staged bytes so every build
+    # matches its own worker; the checked-in template only pins structure.
+    if(NOT EXISTS "${SNOW_OCR_RUNTIME}")
+        message(FATAL_ERROR "The built OCR runtime is missing: ${SNOW_OCR_RUNTIME}")
     endif()
-endforeach()
+    get_filename_component(_runtime_source_name "${SNOW_OCR_RUNTIME}" NAME)
+    if(NOT _runtime_source_name STREQUAL _runtime_executable)
+        message(FATAL_ERROR
+            "The built OCR runtime '${_runtime_source_name}' does not match the "
+            "manifest executable '${_runtime_executable}'.")
+    endif()
+    get_filename_component(_bundled_runtime_directory
+        "${SNOW_OCR_DESTINATION}/../.." ABSOLUTE)
+    set(_bundled_runtime_path
+        "${_bundled_runtime_directory}/${_runtime_executable}")
+    file(COPY_FILE "${SNOW_OCR_RUNTIME}" "${_bundled_runtime_path}" ONLY_IF_DIFFERENT)
+    file(CHMOD "${_bundled_runtime_path}" PERMISSIONS
+        OWNER_READ OWNER_WRITE OWNER_EXECUTE
+        GROUP_READ GROUP_EXECUTE
+        WORLD_READ WORLD_EXECUTE)
+    file(READ "${_bundled_runtime_path}" _bundled_runtime_magic LIMIT 4 HEX)
+    string(TOLOWER "${_bundled_runtime_magic}" _bundled_runtime_magic)
+    if(NOT _bundled_runtime_magic STREQUAL "7f454c46")
+        message(FATAL_ERROR
+            "The bundled OCR runtime is not an ELF executable: ${_bundled_runtime_path}")
+    endif()
+    file(SIZE "${_bundled_runtime_path}" _bundled_runtime_size)
+    file(SHA256 "${_bundled_runtime_path}" _bundled_runtime_sha256)
+    string(JSON _staged_manifest SET "${_manifest}"
+        runtime files 0 name "\"${_runtime_executable}\"")
+    string(JSON _staged_manifest SET "${_staged_manifest}"
+        runtime files 0 size "${_bundled_runtime_size}")
+    string(JSON _staged_manifest SET "${_staged_manifest}"
+        runtime files 0 sha256 "\"${_bundled_runtime_sha256}\"")
+    set(_staged_manifest_destination "${SNOW_OCR_DESTINATION}/asset-manifest.json")
+    set(_staged_manifest_temporary "${_staged_manifest_destination}.tmp")
+    file(WRITE "${_staged_manifest_temporary}" "${_staged_manifest}\n")
+    file(COPY_FILE "${_staged_manifest_temporary}" "${_staged_manifest_destination}"
+        ONLY_IF_DIFFERENT)
+    file(REMOVE "${_staged_manifest_temporary}")
+else()
+    _snow_ocr_file_valid("${SNOW_OCR_ARTIFACTS_DIR}/${_archive_name}"
+        "${_archive_size}" "${_archive_sha256}" _archive_cached)
+    if(NOT _archive_cached)
+        _snow_ocr_fetch("${_archive_url}" "${_archive_size}" "${_archive_sha256}"
+            "${SNOW_OCR_ARTIFACTS_DIR}/${_archive_name}" _archive_cached)
+    endif()
 
-if(NOT _runtime_staged AND _archive_cached)
-    message(STATUS
-        "Snow Shot OCR assets: extracting ${_archive_name} into the output directory")
-    file(MAKE_DIRECTORY "${_runtime_directory}")
-    execute_process(
-        COMMAND "${CMAKE_COMMAND}" -E tar xzf
-            "${SNOW_OCR_ARTIFACTS_DIR}/${_archive_name}"
-        WORKING_DIRECTORY "${_runtime_directory}"
-        RESULT_VARIABLE _extract_result
-    )
-    if(NOT _extract_result EQUAL 0)
-        message(WARNING
-            "Snow Shot OCR assets: could not extract ${_archive_name}.")
+    # Restage the runtime only when a staged file fails verification.
+    set(_runtime_staged TRUE)
+    math(EXPR _last_runtime_file "${_runtime_file_count} - 1")
+    foreach(_index RANGE 0 ${_last_runtime_file})
+        list(GET _runtime_file_NAMES ${_index} _name)
+        list(GET _runtime_file_SIZES ${_index} _size)
+        list(GET _runtime_file_HASHES ${_index} _sha256)
+        _snow_ocr_file_valid("${_runtime_directory}/${_name}" "${_size}" "${_sha256}"
+            _file_valid)
+        if(NOT _file_valid)
+            set(_runtime_staged FALSE)
+        endif()
+    endforeach()
+
+    if(NOT _runtime_staged AND _archive_cached)
+        message(STATUS
+            "Snow Shot OCR assets: extracting ${_archive_name} into the output directory")
+        file(MAKE_DIRECTORY "${_runtime_directory}")
+        execute_process(
+            COMMAND "${CMAKE_COMMAND}" -E tar xzf
+                "${SNOW_OCR_ARTIFACTS_DIR}/${_archive_name}"
+            WORKING_DIRECTORY "${_runtime_directory}"
+            RESULT_VARIABLE _extract_result
+        )
+        if(NOT _extract_result EQUAL 0)
+            message(WARNING
+                "Snow Shot OCR assets: could not extract ${_archive_name}.")
+        endif()
     endif()
 endif()
 
@@ -276,16 +364,18 @@ endif()
 # Completion markers are written only after a fully verified payload so the
 # client never treats a partially staged component as complete.
 set(_runtime_ok TRUE)
-foreach(_index RANGE 0 ${_last_runtime_file})
-    list(GET _runtime_file_NAMES ${_index} _name)
-    list(GET _runtime_file_SIZES ${_index} _size)
-    list(GET _runtime_file_HASHES ${_index} _sha256)
-    _snow_ocr_file_valid("${_runtime_directory}/${_name}" "${_size}" "${_sha256}"
-        _file_valid)
-    if(NOT _file_valid)
-        set(_runtime_ok FALSE)
-    endif()
-endforeach()
+if(NOT _bundled_runtime_manifest)
+    foreach(_index RANGE 0 ${_last_runtime_file})
+        list(GET _runtime_file_NAMES ${_index} _name)
+        list(GET _runtime_file_SIZES ${_index} _size)
+        list(GET _runtime_file_HASHES ${_index} _sha256)
+        _snow_ocr_file_valid("${_runtime_directory}/${_name}" "${_size}" "${_sha256}"
+            _file_valid)
+        if(NOT _file_valid)
+            set(_runtime_ok FALSE)
+        endif()
+    endforeach()
+endif()
 set(_models_ok TRUE)
 foreach(_index RANGE 0 2)
     list(GET _model_file_NAMES ${_index} _name)
@@ -298,7 +388,7 @@ foreach(_index RANGE 0 2)
     endif()
 endforeach()
 
-if(_runtime_ok)
+if(_runtime_ok AND NOT _bundled_runtime_manifest)
     file(WRITE "${_runtime_directory}/.complete.json"
         "{\"schema\":1,\"component\":\"${_runtime_version}\"}")
 endif()
@@ -308,8 +398,10 @@ if(_models_ok)
 endif()
 
 file(MAKE_DIRECTORY "${SNOW_OCR_DESTINATION}")
-file(COPY_FILE "${SNOW_OCR_ASSET_MANIFEST}"
-    "${SNOW_OCR_DESTINATION}/asset-manifest.json" ONLY_IF_DIFFERENT)
+if(NOT _bundled_runtime_manifest)
+    file(COPY_FILE "${SNOW_OCR_ASSET_MANIFEST}"
+        "${SNOW_OCR_DESTINATION}/asset-manifest.json" ONLY_IF_DIFFERENT)
+endif()
 
 if(NOT _runtime_ok OR NOT _models_ok)
     message(WARNING

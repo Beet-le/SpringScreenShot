@@ -147,6 +147,68 @@ constexpr size_t indexForCode(quint32 code) {
     return (code & 0x7f) | (code > 0xff ? 0x80 : 0);
 }
 
+#ifdef Q_OS_LINUX
+// Qt's xcb platform reports X11 keycodes (evdev keycode + 8) as nativeScanCode.
+// The shared position table stores Windows set-1 scan codes, which match evdev
+// keycodes for the main key block; extended keys carry the 0xe0 prefix.
+quint32 canonicalCode(quint32 x11Code) {
+    if (x11Code <= 8) {
+        return 0;
+    }
+    const quint32 evdev = x11Code - 8;
+    switch (evdev) {
+    case 69:
+        return 0xe045; // Num Lock
+    case 96:
+        return 0xe01c; // Keypad Enter
+    case 97:
+        return 0xe01d; // Right Ctrl
+    case 98:
+        return 0xe035; // Keypad /
+    case 99:
+        return 0xe037; // Print Screen
+    case 100:
+        return 0xe038; // Right Alt
+    case 102:
+        return 0xe047; // Home
+    case 103:
+        return 0xe048; // Up
+    case 104:
+        return 0xe049; // Page Up
+    case 105:
+        return 0xe04b; // Left
+    case 106:
+        return 0xe04d; // Right
+    case 107:
+        return 0xe04f; // End
+    case 108:
+        return 0xe050; // Down
+    case 109:
+        return 0xe051; // Page Down
+    case 110:
+        return 0xe052; // Insert
+    case 111:
+        return 0xe053; // Delete
+    case 117:
+        return 0x59; // Keypad =
+    case 119:
+        return 0x45; // Pause
+    case 125:
+        return 0xe05b; // Left Meta
+    case 126:
+        return 0xe05c; // Right Meta
+    case 127:
+        return 0xe05d; // Menu
+    default:
+        break;
+    }
+    if (evdev >= 183 && evdev <= 194) {
+        return evdev == 194 ? 0x76 : 0x64 + (evdev - 183);
+    }
+    return evdev;
+}
+#endif
+
 template <ShortcutPlatform System>
 constexpr auto byCode = [] {
     std::array<const Position*, 256> index{};
@@ -236,6 +298,8 @@ std::optional<quint32> eventCode(const QKeyEvent& event, ShortcutPolicy policy) 
         !(event.spontaneous() && QGuiApplication::platformName() == QStringLiteral("cocoa")))
         return std::nullopt;
     const auto code = event.nativeVirtualKey();
+#elif defined(Q_OS_LINUX)
+    const auto code = canonicalCode(event.nativeScanCode());
 #else
     const auto code = event.nativeScanCode();
 #endif

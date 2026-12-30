@@ -25,5 +25,5 @@ serde_json = "1"
 # out of this packaged worker.
 simd-paddle-ocr-rs = { path = "../simd-paddle-ocr-rs", features = ["paragraph"] }
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

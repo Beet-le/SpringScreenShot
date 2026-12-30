@@ -67,7 +67,7 @@ class ScreenshotExportWorker final : public QObject {
                 if (!m_runtime->restoreRenderSnapshot(snapshot)) {
                     qWarning(
                         "Screenshot selection export failed: stage=restore_document bytes=%lld",
-                        static_cast<long long>(snapshot.document.size()));
+                        snapshot.document.size());
                     SNOW_SHOT_CLIPBOARD_PERF_COUNTER("export.failure.restore_document", 1);
                     return {};
                 }

@@ -409,14 +409,17 @@ QImage decodePreviewBytes(const QByteArray& encoded, snow::image::Format expecte
     OwnedBackendBuffer output(new (std::nothrow) SnowShotImageCodecBuffer{}, &releaseBackendBuffer);
     if (!output)
         return {};
-    const auto check = [](void* context) -> int32_t {
-        return (*static_cast<AnimationCancellationCheck*>(context))() ? 1 : 0;
-    };
+    SnowShotImageCodecCancelCallback check = nullptr;
+    if (cancelled) {
+        check = [](void* context) -> int32_t {
+            return (*static_cast<AnimationCancellationCheck*>(context))() ? 1 : 0;
+        };
+    }
     std::array<char, kBackendErrorCapacity> error{};
     if (!snow_shot_image_codec_decode_preview_rgba8(
             reinterpret_cast<const uint8_t*>(encoded.constData()),
-            static_cast<uint64_t>(encoded.size()), format, maximumExtent, &cancelled,
-            cancelled ? check : nullptr, output.get(), error.data(), error.size()) ||
+            static_cast<uint64_t>(encoded.size()), format, maximumExtent, &cancelled, check,
+            output.get(), error.data(), error.size()) ||
         (cancelled && cancelled()))
         return {};
     return takeDecodedImage(std::move(output), QImage::Format_RGBA8888);

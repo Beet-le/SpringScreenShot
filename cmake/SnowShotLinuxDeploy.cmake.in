@@ -1,0 +1,260 @@
+# Generated from cmake/SnowShotLinuxDeploy.cmake.in by SnowShotLinuxPackage.cmake.
+# Runs as an install(SCRIPT) during `cmake --install` and CPack staging. It makes
+# the staged tree self-contained: bundled Qt and vcpkg shared libraries, Qt
+# plugins, qt.conf, patched $ORIGIN runpaths and desktop integration files.
+#
+# The install prefix is /opt/snow-shot for both packaged generators. CPack DEB
+# stages with DESTDIR set and the plain prefix; CPack TGZ stages with an empty
+# DESTDIR and a prefix that already contains the staging directory.
+
+set(_snow_qt_lib_dir "@SNOW_SHOT_LINUX_QT_LIB_DIR@")
+set(_snow_qt_plugins_dir "@SNOW_SHOT_LINUX_QT_PLUGINS_DIR@")
+set(_snow_vcpkg_lib_dir "@SNOW_SHOT_LINUX_VCPKG_LIB_DIR@")
+set(_snow_patchelf "@SNOW_SHOT_PATCHELF_EXECUTABLE@")
+set(_snow_desktop_icon "@SNOW_SHOT_LINUX_DESKTOP_ICON@")
+set(_snow_product_name "@SNOW_SHOT_PRODUCT_NAME@")
+
+set(_snow_staged_prefix "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}")
+string(REGEX REPLACE "/+$" "" _snow_staged_prefix "${_snow_staged_prefix}")
+if(NOT _snow_staged_prefix MATCHES "/opt/snow-shot$")
+    message(FATAL_ERROR "Snow Shot Linux packaging expects the /opt/snow-shot prefix,"
+        " got: ${_snow_staged_prefix}")
+endif()
+string(REGEX REPLACE "/opt/snow-shot$" "" _snow_staging_root "${_snow_staged_prefix}")
+if("${_snow_staging_root}" STREQUAL "")
+    set(_snow_staging_root "/")
+endif()
+set(_snow_bin_dir "${_snow_staged_prefix}/bin")
+set(_snow_lib_dir "${_snow_staged_prefix}/lib")
+set(_snow_plugins_dir "${_snow_lib_dir}/qt6/plugins")
+
+if(NOT EXISTS "${_snow_bin_dir}/snow_shot")
+    message(FATAL_ERROR "The staged Snow Shot executable is missing: ${_snow_bin_dir}/snow_shot")
+endif()
+if(NOT EXISTS "${_snow_patchelf}")
+    message(FATAL_ERROR "patchelf is required to package Snow Shot: ${_snow_patchelf}")
+endif()
+
+# 1. Qt plugins for the X11 (xcb) platform. Wayland, styles and generic
+#    plugins are deliberately not shipped.
+set(_snow_qt_plugin_types
+    platforms
+    platforminputcontexts
+    xcbglintegrations
+    imageformats
+    tls
+    networkinformation
+    iconengines
+)
+foreach(_snow_type IN LISTS _snow_qt_plugin_types)
+    file(GLOB _snow_type_files "${_snow_qt_plugins_dir}/${_snow_type}/*.so")
+    if(NOT _snow_type_files)
+        message(FATAL_ERROR "Qt plugin directory is missing: ${_snow_qt_plugins_dir}/${_snow_type}")
+    endif()
+    file(COPY ${_snow_type_files} DESTINATION "${_snow_plugins_dir}/${_snow_type}")
+endforeach()
+if(NOT EXISTS "${_snow_plugins_dir}/platforms/libqxcb.so")
+    message(FATAL_ERROR "The Qt xcb platform plugin was not staged:"
+        " ${_snow_plugins_dir}/platforms/libqxcb.so")
+endif()
+
+# 2. Collect every staged executable and shared library so the bundled
+#    dependency closure can be resolved against Qt, vcpkg and the staging lib.
+set(_snow_bin_executables)
+file(GLOB _snow_bin_entries "${_snow_bin_dir}/*")
+foreach(_snow_entry IN LISTS _snow_bin_entries)
+    if(EXISTS "${_snow_entry}" AND NOT IS_DIRECTORY "${_snow_entry}")
+        list(APPEND _snow_bin_executables "${_snow_entry}")
+    endif()
+endforeach()
+file(GLOB _snow_staged_libs "${_snow_lib_dir}/*.so*")
+file(GLOB _snow_staged_plugins "${_snow_plugins_dir}/*/*.so")
+
+# Dependencies that exist both under a bundled prefix and in the host system
+# (for example the distribution Qt packages next to the bundled Qt) are
+# reported as conflicting instead of aborting the resolution; the bundled copy
+# wins. Libraries copied into the staging lib can pull in further bundled
+# dependencies, so resolve the closure in passes until the queue drains.
+set(_snow_bundle_roots "${_snow_qt_lib_dir}" "${_snow_vcpkg_lib_dir}")
+
+function(snow_stage_bundled_library source_path)
+    get_filename_component(_snow_name "${source_path}" NAME)
+    set(_snow_destination "${_snow_lib_dir}/${_snow_name}")
+    if(EXISTS "${_snow_destination}")
+        return()
+    endif()
+    # COPY_FILE follows symlinks and stores the payload under the soname the
+    # dynamic loader asks for.
+    file(COPY_FILE "${source_path}" "${_snow_destination}")
+    set_property(GLOBAL APPEND PROPERTY SNOW_STAGED_BUNDLED_LIBS "${_snow_destination}")
+endfunction()
+
+function(snow_handle_resolved_dependency dependency)
+    if(dependency MATCHES "^(/lib/|/lib64/|/usr/lib/|/usr/lib64/|/usr/local/lib/)")
+        # The resolver consults the host's ldconfig cache before DIRECTORIES, so a
+        # distribution library with a bundled twin of the same soname (the system
+        # Qt 6.4 next to the bundled Qt 6.12, libtiff, ...) is reported under its
+        # system path. Prefer the bundled copy whenever one exists; plain system
+        # libraries are provided by the distribution and recorded in the DEB
+        # Depends field by dpkg-shlibdeps.
+        get_filename_component(_snow_dependency_name "${dependency}" NAME)
+        foreach(_snow_root IN LISTS _snow_bundle_roots)
+            if(EXISTS "${_snow_root}/${_snow_dependency_name}")
+                snow_stage_bundled_library("${_snow_root}/${_snow_dependency_name}")
+                return()
+            endif()
+        endforeach()
+        return()
+    endif()
+    string(FIND "${dependency}" "${_snow_lib_dir}/" _snow_in_staging)
+    if(_snow_in_staging EQUAL 0)
+        return()
+    endif()
+    foreach(_snow_root IN LISTS _snow_bundle_roots)
+        string(FIND "${dependency}" "${_snow_root}/" _snow_in_bundle)
+        if(_snow_in_bundle EQUAL 0)
+            snow_stage_bundled_library("${dependency}")
+            return()
+        endif()
+    endforeach()
+    message(FATAL_ERROR "Runtime dependency outside the bundled prefixes: ${dependency}")
+endfunction()
+
+set(_snow_pending_executables ${_snow_bin_executables})
+set(_snow_pending_libraries ${_snow_staged_libs} ${_snow_staged_plugins})
+while(_snow_pending_executables OR _snow_pending_libraries)
+    unset(_snow_conflicting_FILENAMES)
+    file(GET_RUNTIME_DEPENDENCIES
+        EXECUTABLES ${_snow_pending_executables}
+        LIBRARIES ${_snow_pending_libraries}
+        RESOLVED_DEPENDENCIES_VAR _snow_resolved
+        UNRESOLVED_DEPENDENCIES_VAR _snow_unresolved
+        CONFLICTING_DEPENDENCIES_PREFIX _snow_conflicting
+        PRE_EXCLUDE_REGEXES "linux-vdso\\.so.*"
+        POST_EXCLUDE_REGEXES ".*/ld-linux.*\\.so.*"
+        DIRECTORIES
+            "${_snow_qt_lib_dir}"
+            "${_snow_vcpkg_lib_dir}"
+            "${_snow_lib_dir}"
+    )
+    if(_snow_unresolved)
+        message(FATAL_ERROR "Unresolved shared library dependencies: ${_snow_unresolved}")
+    endif()
+    foreach(_snow_dependency IN LISTS _snow_resolved)
+        snow_handle_resolved_dependency("${_snow_dependency}")
+    endforeach()
+    if(DEFINED _snow_conflicting_FILENAMES)
+        foreach(_snow_conflict IN LISTS _snow_conflicting_FILENAMES)
+            set(_snow_conflict_var "_snow_conflicting_${_snow_conflict}")
+            set(_snow_conflict_paths "${${_snow_conflict_var}}")
+            set(_snow_conflict_staged "")
+            set(_snow_conflict_bundled "")
+            foreach(_snow_path IN LISTS _snow_conflict_paths)
+                string(FIND "${_snow_path}" "${_snow_lib_dir}/" _snow_in_staging)
+                if(_snow_in_staging EQUAL 0)
+                    set(_snow_conflict_staged "${_snow_path}")
+                    break()
+                endif()
+                foreach(_snow_root IN LISTS _snow_bundle_roots)
+                    string(FIND "${_snow_path}" "${_snow_root}/" _snow_in_bundle)
+                    if(_snow_in_bundle EQUAL 0)
+                        set(_snow_conflict_bundled "${_snow_path}")
+                        break()
+                    endif()
+                endforeach()
+                if(_snow_conflict_bundled)
+                    break()
+                endif()
+            endforeach()
+            if(NOT _snow_conflict_staged AND _snow_conflict_bundled)
+                snow_stage_bundled_library("${_snow_conflict_bundled}")
+            endif()
+        endforeach()
+    endif()
+    get_property(_snow_pending_libraries GLOBAL PROPERTY SNOW_STAGED_BUNDLED_LIBS)
+    set_property(GLOBAL PROPERTY SNOW_STAGED_BUNDLED_LIBS "")
+    set(_snow_pending_executables)
+endwhile()
+
+# 3. Patch every bundled ELF so no build-host absolute path remains. Each
+#    object resolves its siblings relative to its own location.
+file(GLOB _snow_bundled_libs "${_snow_lib_dir}/*.so*")
+list(REMOVE_DUPLICATES _snow_bundled_libs)
+function(snow_set_rpath patchelf rpath)
+    foreach(_snow_elf IN LISTS ARGN)
+        execute_process(
+            COMMAND "${patchelf}" --set-rpath "${rpath}" "${_snow_elf}"
+            RESULT_VARIABLE _snow_result
+            ERROR_VARIABLE _snow_error)
+        if(NOT _snow_result EQUAL 0)
+            message(FATAL_ERROR "patchelf failed for ${_snow_elf}: ${_snow_error}")
+        endif()
+    endforeach()
+endfunction()
+snow_set_rpath("${_snow_patchelf}" "$ORIGIN/../lib" ${_snow_bin_executables})
+snow_set_rpath("${_snow_patchelf}" "$ORIGIN" ${_snow_bundled_libs})
+snow_set_rpath("${_snow_patchelf}" "$ORIGIN/../../.." ${_snow_staged_plugins})
+
+# 3b. The bundled OCR asset manifest pins the worker executable's own size and
+#     SHA-256. patchelf rewrites that executable in place, so refresh the
+#     manifest entry to describe the bytes that are actually packaged.
+set(_snow_ocr_manifest "${_snow_bin_dir}/assets/ocr/asset-manifest.json")
+if(EXISTS "${_snow_ocr_manifest}")
+    file(READ "${_snow_ocr_manifest}" _snow_ocr_manifest_json)
+    string(JSON _snow_ocr_executable ERROR_VARIABLE _snow_ocr_manifest_error
+        GET "${_snow_ocr_manifest_json}" runtime executable)
+    # string(JSON) reports success by setting ERROR_VARIABLE to NOTFOUND.
+    if("${_snow_ocr_manifest_error}" STREQUAL "NOTFOUND" AND
+            EXISTS "${_snow_bin_dir}/${_snow_ocr_executable}")
+        file(SIZE "${_snow_bin_dir}/${_snow_ocr_executable}" _snow_ocr_runtime_size)
+        file(SHA256 "${_snow_bin_dir}/${_snow_ocr_executable}" _snow_ocr_runtime_sha256)
+        string(JSON _snow_ocr_updated SET "${_snow_ocr_manifest_json}"
+            runtime files 0 size "${_snow_ocr_runtime_size}")
+        string(JSON _snow_ocr_updated SET "${_snow_ocr_updated}"
+            runtime files 0 sha256 "\"${_snow_ocr_runtime_sha256}\"")
+        string(STRIP "${_snow_ocr_updated}" _snow_ocr_updated)
+        file(WRITE "${_snow_ocr_manifest}" "${_snow_ocr_updated}\n")
+    endif()
+endif()
+
+# 4. Point Qt at the bundled layout.
+file(WRITE "${_snow_bin_dir}/qt.conf" "[Paths]
+Prefix=..
+Libraries=lib
+Plugins=lib/qt6/plugins
+")
+
+# 5. Desktop integration.
+set(_snow_desktop_content "[Desktop Entry]
+Type=Application
+Name=${_snow_product_name}
+Comment=Screenshot, annotation, OCR and pinning tool
+Exec=/opt/snow-shot/bin/snow_shot %U
+Icon=snow-shot
+Terminal=false
+Categories=Graphics;Utility;
+StartupNotify=true
+")
+if(NOT _snow_staging_root STREQUAL "/")
+    # CPack DEB stages the package root under DESTDIR; CPack TGZ stages the
+    # archive root as the effective prefix. DEB installs into the FHS, TGZ keeps
+    # desktop files inside the relocatable prefix.
+    if(NOT "$ENV{DESTDIR}" STREQUAL "")
+        set(_snow_share_dir "${_snow_staging_root}/usr/share")
+        file(MAKE_DIRECTORY "${_snow_staging_root}/usr/bin")
+        file(REMOVE "${_snow_staging_root}/usr/bin/snow-shot")
+        file(CREATE_LINK "../../opt/snow-shot/bin/snow_shot"
+            "${_snow_staging_root}/usr/bin/snow-shot" SYMBOLIC)
+    else()
+        set(_snow_share_dir "${_snow_staged_prefix}/share")
+    endif()
+    file(MAKE_DIRECTORY
+        "${_snow_share_dir}/applications"
+        "${_snow_share_dir}/icons/hicolor/scalable/apps")
+    file(WRITE "${_snow_share_dir}/applications/snow-shot.desktop" "${_snow_desktop_content}")
+    if(EXISTS "${_snow_desktop_icon}")
+        file(COPY_FILE "${_snow_desktop_icon}"
+            "${_snow_share_dir}/icons/hicolor/scalable/apps/snow-shot.svg"
+            ONLY_IF_DIFFERENT)
+    endif()
+endif()

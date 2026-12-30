@@ -50,7 +50,7 @@ namespace snow_shot::presentation {
 namespace {
 
 // An empty monitor name selects the desktop path for a crop spanning displays.
-QString monitorContainingSelection(const QRect& selection) {
+QString monitorContainingSelection([[maybe_unused]] const QRect& selection) {
 #if defined(Q_OS_WIN)
     const auto center = selection.center();
     MONITORINFOEXW info{};
@@ -103,7 +103,7 @@ void prepareCapture(DirectCaptureRequest& request, const storage::ScreenshotSett
     if (!request.monitorName.isEmpty())
         return;
 
-    const auto position = capture::cursorPosition(request.cursorSnapshot.get());
+    [[maybe_unused]] const auto position = capture::cursorPosition(request.cursorSnapshot.get());
 #if defined(Q_OS_WIN)
     POINT cursor{};
     if (position)

@@ -6,7 +6,7 @@
 
 namespace snow_shot::platform {
 
-#if !defined(Q_OS_WIN) && !defined(Q_OS_MACOS)
+#if !defined(Q_OS_WIN) && !defined(Q_OS_MACOS) && !defined(Q_OS_LINUX)
 bool detail::isSystemFileManager(const QString&) {
     return false;
 }

@@ -100,6 +100,8 @@ struct StaticPackCatalog final {
   QVector<const IconPack*> packs;
 };
 
+StaticPackCatalog& staticPackCatalog();
+
 StaticPackCatalog& staticPackCatalog() {
   static StaticPackCatalog catalog;
   return catalog;

@@ -1,7 +1,9 @@
 #include "snow_shot/app/mcp/mcpedition.h"
 #include "snow_shot/app/mcp/mcpmediaservice.h"
 #include "snow_shot/presentation/screenshotcontroller.h"
+#if SNOW_SHOT_HAS_RECORDING
 #include "snow_shot/presentation/screenrecordingcontroller.h"
+#endif
 #include "snow_shot/presentation/screenrecordingfolder.h"
 #include "snow_shot/presentation/screenshotpinnedwindow.h"
 #include "snow_shot/presentation/pinnedwindowgroupmanager.h"
@@ -46,6 +48,7 @@ const QStringList methods{
 QString uuid() {
     return QUuid::createUuid().toString(QUuid::WithoutBraces);
 }
+#if SNOW_SHOT_HAS_RECORDING
 bool parseRect(const QJsonValue& value, QRect* rect) {
     const auto a = value.toArray();
     if (a.size() != 4)
@@ -59,6 +62,7 @@ bool parseRect(const QJsonValue& value, QRect* rect) {
     *rect = QRect(a[0].toInt(), a[1].toInt(), a[2].toInt(), a[3].toInt());
     return true;
 }
+#endif
 } // namespace
 
 class McpMediaService::Impl {
@@ -73,7 +77,9 @@ class McpMediaService::Impl {
     McpMediaService& q;
     ScreenshotController& controller;
     presentation::PinnedWindowGroupManager& groups;
+#if SNOW_SHOT_HAS_RECORDING
     QPointer<ScreenRecordingController> recording;
+#endif
     QString recordingId;
     quint64 recordingOwner = 0;
     bool stopped = false;
@@ -177,11 +183,15 @@ class McpMediaService::Impl {
             } else
                 ++it;
         }
+#if SNOW_SHOT_HAS_RECORDING
         for (const auto& id : recordings)
             cleanup.append([recorder = recording, id] {
                 if (recorder)
                     recorder->detachAutomation(id);
             });
+#else
+        Q_UNUSED(recordings);
+#endif
         return cleanup;
     }
 
@@ -216,6 +226,7 @@ class McpMediaService::Impl {
         return state;
     }
     void ensureRecording() {
+#if SNOW_SHOT_HAS_RECORDING
         if (recording)
             return;
         recording = controller.automationRecordingController();
@@ -223,6 +234,7 @@ class McpMediaService::Impl {
             QObject::connect(
                 recording, &ScreenRecordingController::exportTaskChanged, &q,
                 [this](const auto& state, bool terminal) { observeExportTask(state, terminal); });
+#endif
     }
 
     void pruneExportTasks() {
@@ -299,10 +311,15 @@ class McpMediaService::Impl {
     QJsonObject recordingState(quint64 client) {
         ensureRecording();
         pruneExportTasks();
+#if SNOW_SHOT_HAS_RECORDING
         QJsonObject state = recording
                                 ? recording->automationState()
                                 : QJsonObject{{QStringLiteral("state"), QStringLiteral("idle")},
                                               {QStringLiteral("open"), false}};
+#else
+        QJsonObject state{{QStringLiteral("state"), QStringLiteral("idle")},
+                          {QStringLiteral("open"), false}};
+#endif
         const auto active = state.value(QStringLiteral("recording_id")).toString();
         if (!state.value(QStringLiteral("automated")).toBool() ||
             (!active.isEmpty() && active != recordingId))
@@ -649,6 +666,7 @@ void McpMediaService::request(const ScreenshotMcpRequest& r,
         return;
     }
     if (r.method == QStringLiteral("snow_shot_recording_start")) {
+#if SNOW_SHOT_HAS_RECORDING
         QRect region;
         if (p.contains(QStringLiteral("region")) &&
             !parseRect(p.value(QStringLiteral("region")), &region)) {
@@ -667,9 +685,13 @@ void McpMediaService::request(const ScreenshotMcpRequest& r,
             s.recording->automationState().value(QStringLiteral("recording_id")).toString();
         s.recordingOwner = r.connectionId;
         reply(s.recordingState(r.connectionId), {});
+#else
+        reply({}, QStringLiteral("unavailable"));
+#endif
         return;
     }
     if (r.method == QStringLiteral("snow_shot_recording_control")) {
+#if SNOW_SHOT_HAS_RECORDING
         if (p.contains(QStringLiteral("task_id"))) {
             const auto id = p.value(QStringLiteral("task_id")).toString();
             const auto task = s.taskState(r.connectionId, id);
@@ -709,6 +731,9 @@ void McpMediaService::request(const ScreenshotMcpRequest& r,
             s.recording->controlAutomation(p.value(QStringLiteral("action")).toString(),
                                            p.value(QStringLiteral("payload")).toObject(), &error);
         reply(s.recordingState(r.connectionId), ok ? QString() : error);
+#else
+        reply({}, QStringLiteral("unavailable"));
+#endif
         return;
     }
     if (r.method == QStringLiteral("snow_shot_group_list")) {
@@ -767,12 +792,11 @@ void McpMediaService::request(const ScreenshotMcpRequest& r,
         for (qsizetype index = offset; index < list.size() && page.size() < limit; ++index)
             page.append(list[index]);
         reply({{QStringLiteral("windows"), page},
-               {QStringLiteral("total"), static_cast<qint64>(list.size())},
+               {QStringLiteral("total"), QJsonValue(list.size())},
                {QStringLiteral("revision"), static_cast<qint64>(revision)},
                {QStringLiteral("next_offset"),
-                offset + page.size() < list.size()
-                    ? QJsonValue(static_cast<qint64>(offset + page.size()))
-                    : QJsonValue{}}},
+                offset + page.size() < list.size() ? QJsonValue(offset + page.size())
+                                                   : QJsonValue{}}},
               {});
         return;
     }

@@ -310,7 +310,7 @@ function(snow_add_rust_static_libraries batch_name)
             --target "${SNOW_RUST_TARGET}"
             --profile "${_cargo_profile}"
     )
-    if(SNOW_RUST_STRIP_MSVC_DIRECTIVES AND SNOW_RUST_TARGET MATCHES "gnu$")
+    if(SNOW_RUST_STRIP_MSVC_DIRECTIVES AND SNOW_RUST_TARGET MATCHES "windows-gnu$")
         find_program(RUST_ARCHIVE_OBJCOPY NAMES llvm-objcopy objcopy REQUIRED)
         foreach(_static_library IN LISTS _static_libraries)
             list(APPEND _cargo_commands

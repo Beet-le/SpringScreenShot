@@ -12,6 +12,7 @@ endif()
 
 project(snow_apps VERSION 0.2.0 LANGUAGES CXX)
 
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/SnowPlatform.cmake")
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/SnowBuildToolchain.cmake")
 snow_require_msvc_version()
 
@@ -81,6 +82,9 @@ set(_snow_mini_default ${SNOW_APPS_BUILD_SNOW_SHOT})
 if(APPLE AND NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
     set(_snow_mini_default OFF)
 endif()
+if(SNOW_PLATFORM_LINUX)
+    set(_snow_mini_default OFF)
+endif()
 option(SNOW_APPS_BUILD_SNOW_SHOT_MINI "Build Snow Shot Mini alongside Snow Shot." ${_snow_mini_default})
 if(SNOW_SHOT_DISTRIBUTION_CHANNEL STREQUAL "store" AND SNOW_APPS_BUILD_SNOW_SHOT_MINI)
     message(FATAL_ERROR "The Store channel supports Snow Shot Full only; disable SNOW_APPS_BUILD_SNOW_SHOT_MINI")
@@ -99,6 +103,8 @@ option(SNOW_SHOT_SCROLLING_PERF_DETAIL "Compile detailed scrolling C++ and Rust 
 option(SNOW_APPS_STRICT_COMPILE "Enable strict warnings for all projects." ON)
 option(SNOW_APPS_ENABLE_CLANG_TIDY "Run clang-tidy while compiling C++ targets." OFF)
 option(SNOW_APPS_RELEASE_STATIC "Prefer static libraries and the static MSVC runtime." OFF)
+option(SNOW_SHOT_ENABLE_RECORDING
+    "Build and link screen recording support." ON)
 option(SNOW_APPS_QT_STATIC "Link the release executable against a static Qt build." OFF)
 option(SNOW_APPS_PACKAGE_SNOW_SHOT "Configure the Snow Shot platform package." OFF)
 option(
@@ -221,21 +227,30 @@ if(SNOW_APPS_BUILD_SNOW_SHOT)
         STRIP_MSVC_DIRECTIVES
     )
     snow_add_rust_bundle_selector(snow_shot_rust_ffi_selector snow_shot_rust_ffi_bundle)
-    foreach(_snow_rust_ffi_target IN ITEMS
-            snow_capture_c
+    set(_snow_rust_ffi_targets
+        snow_capture_c
+        snow_stitch_images_c
+        snow_draw_engine_c
+        snow_visual_region_detector_c)
+    if(SNOW_SHOT_ENABLE_RECORDING)
+        list(APPEND _snow_rust_ffi_targets
             snow_recording_c
-            snow_recording_effects_c
-            snow_ui_selector_c
-            snow_stitch_images_c
-            snow_draw_engine_c
-            snow_visual_region_detector_c)
+            snow_recording_effects_c)
+        if(NOT SNOW_PLATFORM_LINUX)
+            list(APPEND _snow_rust_ffi_targets snow_ui_selector_c)
+        endif()
+    endif()
+    foreach(_snow_rust_ffi_target IN LISTS _snow_rust_ffi_targets)
         add_library("${_snow_rust_ffi_target}" INTERFACE)
         target_link_libraries("${_snow_rust_ffi_target}" INTERFACE
             snow_shot_rust_ffi_selector)
     endforeach()
     unset(_snow_rust_ffi_target)
-    target_include_directories(snow_recording_effects_c INTERFACE
-        "${CMAKE_CURRENT_SOURCE_DIR}/snow-crates/crates/snow-recording-effects-c/include")
+    unset(_snow_rust_ffi_targets)
+    if(TARGET snow_recording_effects_c)
+        target_include_directories(snow_recording_effects_c INTERFACE
+            "${CMAKE_CURRENT_SOURCE_DIR}/snow-crates/crates/snow-recording-effects-c/include")
+    endif()
 endif()
 
 if(SNOW_APPS_BUILD_ANT_DESIGN_QT AND NOT SNOW_APPS_BUILD_SNOW_IMAGE)
@@ -293,6 +308,8 @@ if(SNOW_APPS_BUILD_SNOW_SHOT)
         "Strict Snow Shot compilation." FORCE)
     set(SNOW_SHOT_RELEASE_STATIC ${SNOW_APPS_RELEASE_STATIC} CACHE BOOL
         "Prefer static Snow Shot release linkage." FORCE)
+    set(SNOW_SHOT_ENABLE_RECORDING ${SNOW_SHOT_ENABLE_RECORDING} CACHE BOOL
+        "Build and link screen recording support." FORCE)
     set(SNOW_SHOT_QT_STATIC ${SNOW_APPS_QT_STATIC} CACHE BOOL
         "Link Snow Shot against a static Qt build." FORCE)
     set(SNOW_SHOT_API_BASE_URL "${SNOW_APPS_API_BASE_URL}" CACHE STRING
@@ -434,7 +451,11 @@ if(SNOW_APPS_PACKAGE_SNOW_SHOT AND APPLE)
     include(cmake/SnowShotMacOSPackage.cmake)
 endif()
 
-if(SNOW_APPS_PACKAGE_SNOW_SHOT AND NOT APPLE AND
+if(SNOW_APPS_PACKAGE_SNOW_SHOT AND SNOW_PLATFORM_LINUX)
+    include(cmake/SnowShotLinuxPackage.cmake)
+endif()
+
+if(SNOW_APPS_PACKAGE_SNOW_SHOT AND WIN32 AND
    SNOW_SHOT_DISTRIBUTION_CHANNEL STREQUAL "standalone")
     if(NOT TARGET snow_shot)
         message(FATAL_ERROR "SNOW_APPS_PACKAGE_SNOW_SHOT requires SNOW_APPS_BUILD_SNOW_SHOT=ON")
@@ -507,7 +528,8 @@ if(SNOW_APPS_PACKAGE_SNOW_SHOT AND NOT APPLE AND
     include(CPack)
 endif()
 
-if(SNOW_APPS_PACKAGE_SNOW_SHOT AND SNOW_SHOT_DISTRIBUTION_CHANNEL STREQUAL "standalone")
+if(SNOW_APPS_PACKAGE_SNOW_SHOT AND SNOW_SHOT_DISTRIBUTION_CHANNEL STREQUAL "standalone"
+   AND NOT SNOW_PLATFORM_LINUX)
     include(cmake/SnowShotMiniPackage.cmake)
 endif()
 

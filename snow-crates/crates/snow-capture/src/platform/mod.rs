@@ -1,30 +1,30 @@
 use std::sync::Arc;
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 use crate::backend::MonitorCapturer;
 use crate::backend::{AutoBackendPolicy, CaptureBackend, CaptureBackendKind};
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 use crate::error::{CaptureError, CaptureResult};
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 use crate::monitor::MonitorId;
 use crate::region::MonitorLayout;
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 use crate::window::WindowId;
 
 #[cfg(target_os = "windows")]
 pub(crate) mod windows;
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 fn unsupported_error() -> CaptureError {
     CaptureError::platform(anyhow::anyhow!(
-        "screen capture is only supported on Windows"
+        "screen capture is only supported on Windows, macOS and Linux"
     ))
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 struct UnsupportedBackend;
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 impl CaptureBackend for UnsupportedBackend {
     fn enumerate_monitors(&self) -> CaptureResult<Vec<MonitorId>> {
         Err(unsupported_error())
@@ -76,7 +76,7 @@ pub(crate) fn monitor_layout_from_monitors(
     windows::monitor::snapshot_layout_from_monitors(monitors)
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 pub(crate) fn build_backend(
     _kind: CaptureBackendKind,
     _auto_policy: Option<AutoBackendPolicy>,
@@ -84,7 +84,7 @@ pub(crate) fn build_backend(
     Ok(Arc::new(UnsupportedBackend))
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 pub(crate) fn monitor_layout_from_monitors(
     _monitors: Vec<crate::monitor::MonitorId>,
 ) -> crate::error::CaptureResult<MonitorLayout> {
@@ -113,4 +113,20 @@ pub(crate) fn monitor_layout_from_monitors(
     monitors: Vec<crate::monitor::MonitorId>,
 ) -> crate::error::CaptureResult<MonitorLayout> {
     macos::layout(Some(&monitors))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) fn build_backend(
+    kind: CaptureBackendKind,
+    auto_policy: Option<AutoBackendPolicy>,
+) -> crate::error::CaptureResult<Arc<dyn CaptureBackend>> {
+    linux::build_backend(kind, auto_policy)
+}
+#[cfg(target_os = "linux")]
+pub(crate) fn monitor_layout_from_monitors(
+    monitors: Vec<crate::monitor::MonitorId>,
+) -> crate::error::CaptureResult<MonitorLayout> {
+    linux::layout(Some(&monitors))
 }

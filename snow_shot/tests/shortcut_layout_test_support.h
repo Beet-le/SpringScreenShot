@@ -9,7 +9,7 @@ namespace snow_shot::shortcuts {
 
 inline ShortcutBinding unavailableForeignShortcut() {
     ShortcutBinding binding{QStringLiteral("W")};
-#ifdef Q_OS_WIN
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
     binding.physicalKeys.insert(ShortcutPlatform::MacOS, 127);
 #else
     binding.physicalKeys.insert(ShortcutPlatform::Windows, 0x76);

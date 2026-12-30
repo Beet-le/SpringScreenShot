@@ -230,8 +230,7 @@ enum class SettingsMultiSelectBinding {
     SilentExecutionExcludedActions,
     PinIgnoredExportImageProcessing,
     FirstExportTask,
-    LastExportTask = static_cast<int>(FirstExportTask) +
-        static_cast<int>(storage::exportTaskRows.size()) - 1,
+    LastExportTask = FirstExportTask + static_cast<int>(storage::exportTaskRows.size()) - 1,
 };
 
 constexpr SettingsMultiSelectBinding exportTaskBinding(storage::ExportTrigger trigger) {

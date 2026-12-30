@@ -418,6 +418,8 @@ mod tests {
             (2, CaptureBackendKind::WindowsGraphicsCapture),
             (3, CaptureBackendKind::Gdi),
             (4, CaptureBackendKind::ScreenCaptureKit),
+            (6, CaptureBackendKind::X11Shm),
+            (7, CaptureBackendKind::X11Composite),
         ] {
             input.capture_backend = value;
             assert_eq!(
@@ -435,7 +437,7 @@ mod tests {
         assert!(unsafe { plan(&input) }.is_err());
 
         input = request();
-        for value in [6, u8::MAX] {
+        for value in [8, u8::MAX] {
             input.capture_backend = value;
             assert!(unsafe { snow_capture_target_screenshot(&input) }.is_null());
             assert!(LAST_ERROR.with(|error| {

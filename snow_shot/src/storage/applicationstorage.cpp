@@ -199,6 +199,14 @@ ApplicationStorage::resolveDirectory(const StorageInitializationOptions& options
         if (_NSGetExecutablePath(path.data(), &size) == 0) {
             executableDirectory = QFileInfo(QFile::decodeName(path.constData())).canonicalPath();
         }
+#elif defined(Q_OS_LINUX)
+        // Diagnostics resolve sibling helpers before the application exists on Linux.
+        // /proc/self/exe names the staged executable without the Qt warning.
+        const QString procExecutable =
+            QFileInfo(QStringLiteral("/proc/self/exe")).canonicalFilePath();
+        executableDirectory = procExecutable.isEmpty()
+                                  ? QCoreApplication::applicationDirPath()
+                                  : QFileInfo(procExecutable).absolutePath();
 #else
         executableDirectory = QCoreApplication::applicationDirPath();
 #endif

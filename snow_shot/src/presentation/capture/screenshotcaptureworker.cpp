@@ -37,6 +37,10 @@ ScreenshotCaptureBackend backendFromNative(std::uint8_t backend) {
         return ScreenshotCaptureBackend::ScreenCaptureKit;
     case SNOW_CAPTURE_BACKEND_GDI:
         return ScreenshotCaptureBackend::Gdi;
+    case SNOW_CAPTURE_BACKEND_X11_SHM:
+        return ScreenshotCaptureBackend::X11Shm;
+    case SNOW_CAPTURE_BACKEND_X11_COMPOSITE:
+        return ScreenshotCaptureBackend::X11Composite;
     default:
         return ScreenshotCaptureBackend::Auto;
     }
@@ -377,6 +381,11 @@ void ScreenshotCaptureWorker::postCaptureResult(
         // Structured diagnostics store scalar fields. Keep the backend codes in display order.
         fields.insert(QStringLiteral("display_backends"), displayBackends.join(u','));
         fields.insert(QStringLiteral("preferred_backend"), static_cast<int>(m_sessionBackend));
+    } else if (result.failure.failed() && !result.failure.detail.isEmpty()) {
+        fields.insert(QStringLiteral("detail"), result.failure.detail);
+        if (!coordinator.isNull()) {
+            qWarning().noquote() << "Screenshot capture failed:" << result.failure.detail;
+        }
     }
     snow_shot::diagnostics::logEvent(
         QStringLiteral("snow_shot.capture"), QStringLiteral("capture.finished"), fields,

@@ -21,7 +21,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-#[cfg(all(test, any(windows, target_os = "macos")))]
+#[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
 use snow_capture::backend::AutoBackendPolicy;
 #[cfg(windows)]
 use snow_capture::capture_session::DesktopSnapshotContext;
@@ -703,6 +703,8 @@ fn parse_capture_backend(value: u8) -> Result<CaptureBackendKind, String> {
         2 => Ok(CaptureBackendKind::WindowsGraphicsCapture),
         3 => Ok(CaptureBackendKind::Gdi),
         4 => Ok(CaptureBackendKind::ScreenCaptureKit),
+        6 => Ok(CaptureBackendKind::X11Shm),
+        7 => Ok(CaptureBackendKind::X11Composite),
         _ => Err(format!("invalid capture backend: {value}")),
     }
 }
@@ -729,6 +731,8 @@ fn capture_backend_value(kind: CaptureBackendKind) -> u8 {
         CaptureBackendKind::WindowsGraphicsCapture => 2,
         CaptureBackendKind::Gdi => 3,
         CaptureBackendKind::ScreenCaptureKit => 4,
+        CaptureBackendKind::X11Shm => 6,
+        CaptureBackendKind::X11Composite => 7,
     }
 }
 
@@ -738,12 +742,12 @@ fn capture_backend_value(kind: CaptureBackendKind) -> u8 {
 fn platform_tuning(
     options: snow_capture::tuning::windows::WindowsCaptureOptions,
 ) -> snow_capture::BackendTuning {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let _ = options;
         snow_capture::BackendTuning::Default
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         snow_capture::BackendTuning::Windows(options)
     }
@@ -908,6 +912,8 @@ fn backend_kind_ptr(session: &SnowCaptureDesktopSessionImpl) -> *const c_char {
         "wgc" => c"wgc".as_ptr(),
         "gdi" => c"gdi".as_ptr(),
         "sck" => c"sck".as_ptr(),
+        "x11-shm" => c"x11-shm".as_ptr(),
+        "x11-composite" => c"x11-composite".as_ptr(),
         _ => c"unknown".as_ptr(),
     }
 }
@@ -921,7 +927,15 @@ fn native_window_id(value: isize) -> Result<WindowId, String> {
             .map(WindowId::from_macos_id)
             .ok_or_else(|| "invalid macOS window ID".into())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        u32::try_from(value)
+            .ok()
+            .filter(|id| *id != 0)
+            .map(WindowId::from_x11_id)
+            .ok_or_else(|| "invalid X11 window ID".into())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         Ok(WindowId::from_windows_handle(value))
     }
@@ -1721,7 +1735,11 @@ fn window_stream_backend() -> CaptureBackendKind {
     {
         CaptureBackendKind::ScreenCaptureKit
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        CaptureBackendKind::X11Shm
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         CaptureBackendKind::WindowsGraphicsCapture
     }
@@ -2192,6 +2210,25 @@ pub unsafe extern "C" fn snow_capture_frame_lease_release(lease: *mut SnowCaptur
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn snow_capture_send_wheel_scroll(
+    x: i32,
+    y: i32,
+    vertical_steps: i32,
+    horizontal_steps: i32,
+) -> i32 {
+    match snow_capture::send_wheel_scroll(x, y, vertical_steps, horizontal_steps) {
+        Ok(()) => {
+            clear_last_error();
+            0
+        }
+        Err(error) => {
+            set_last_error(error.to_string());
+            1
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn snow_capture_last_error_message() -> *const c_char {
     LAST_ERROR.with(|slot| slot.borrow().0.as_ptr())
 }
@@ -2341,6 +2378,8 @@ mod tests {
             window_stream_backend(),
             CaptureBackendKind::ScreenCaptureKit
         );
+        #[cfg(target_os = "linux")]
+        assert_eq!(window_stream_backend(), CaptureBackendKind::X11Shm);
     }
 
     #[test]
@@ -2535,7 +2574,7 @@ mod tests {
         config.exclusions.windows = std::ptr::null();
         assert!(default_options(&config).is_err());
         assert!(unsafe { apply_exclusions(CaptureOptions::default(), config.exclusions) }.is_err());
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         assert!(matches!(
             options.backend_tuning,
             snow_capture::BackendTuning::Default
@@ -2947,6 +2986,11 @@ mod tests {
         assert_eq!(
             parse_capture_backend(4).unwrap(),
             CaptureBackendKind::ScreenCaptureKit
+        );
+        assert_eq!(parse_capture_backend(6), Ok(CaptureBackendKind::X11Shm));
+        assert_eq!(
+            parse_capture_backend(7),
+            Ok(CaptureBackendKind::X11Composite)
         );
         assert!(parse_capture_backend(5).is_err());
         assert!(parse_capture_backend(u8::MAX).is_err());
@@ -3400,4 +3444,21 @@ fn macos_auto_has_only_screen_capture_kit() {
         AutoBackendPolicy::default().normalized_priority(),
         vec![CaptureBackendKind::ScreenCaptureKit]
     );
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn linux_auto_has_only_x11_shm() {
+    assert_eq!(
+        AutoBackendPolicy::default().normalized_priority(),
+        vec![CaptureBackendKind::X11Shm]
+    );
+}
+
+#[test]
+fn zero_step_wheel_scroll_is_a_platform_no_op_or_rejection() {
+    #[cfg(target_os = "linux")]
+    assert_eq!(snow_capture_send_wheel_scroll(10, 20, 0, 0), 0);
+    #[cfg(not(target_os = "linux"))]
+    assert_ne!(snow_capture_send_wheel_scroll(10, 20, 0, 0), 0);
 }

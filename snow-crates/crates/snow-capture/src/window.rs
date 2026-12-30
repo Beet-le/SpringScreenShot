@@ -7,6 +7,7 @@ use crate::error::{CaptureError, CaptureResult};
 pub enum WindowId {
     Windows { handle: isize },
     MacOS { id: u32 },
+    X11 { id: u32 },
 }
 pub(crate) type WindowKey = WindowId;
 impl WindowId {
@@ -15,6 +16,9 @@ impl WindowId {
     }
     pub const fn from_macos_id(id: u32) -> Self {
         Self::MacOS { id }
+    }
+    pub const fn from_x11_id(id: u32) -> Self {
+        Self::X11 { id }
     }
     pub fn windows_handle(self) -> CaptureResult<isize> {
         match self {
@@ -32,10 +36,19 @@ impl WindowId {
             )),
         }
     }
+    pub fn x11_id(self) -> CaptureResult<u32> {
+        match self {
+            Self::X11 { id } => Ok(id),
+            _ => Err(CaptureError::InvalidTarget(
+                "expected an X11 window identity".into(),
+            )),
+        }
+    }
     pub fn session_id(&self) -> String {
         match self {
             Self::Windows { handle } => format!("windows:{:016x}", *handle as usize as u64),
             Self::MacOS { id } => format!("macos:{id}"),
+            Self::X11 { id } => format!("x11:{id}"),
         }
     }
     pub(crate) const fn key(&self) -> WindowKey {
@@ -49,10 +62,20 @@ mod tests {
     fn native_window_namespaces_do_not_alias() {
         let windows = WindowId::from_windows_handle(42);
         let macos = WindowId::from_macos_id(42);
+        let x11 = WindowId::from_x11_id(42);
         assert_ne!(windows, macos);
+        assert_ne!(windows, x11);
+        assert_ne!(macos, x11);
         assert_ne!(windows.session_id(), macos.session_id());
+        assert_ne!(windows.session_id(), x11.session_id());
+        assert_ne!(macos.session_id(), x11.session_id());
         assert!(windows.macos_id().is_err());
+        assert!(windows.x11_id().is_err());
         assert!(macos.windows_handle().is_err());
+        assert!(macos.x11_id().is_err());
+        assert!(x11.windows_handle().is_err());
+        assert!(x11.macos_id().is_err());
         assert_eq!(macos.macos_id().unwrap(), 42);
+        assert_eq!(x11.x11_id().unwrap(), 42);
     }
 }

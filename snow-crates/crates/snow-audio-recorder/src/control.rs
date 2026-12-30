@@ -175,6 +175,8 @@ impl AudioControlHandle {
     }
 
     /// Publish backend readiness even when a silent endpoint emits no packets.
+    // `AtomicU64::fetch_update` is renamed to `try_update` only after the pinned 1.97.1 toolchain.
+    #[allow(deprecated)]
     pub fn set_source_status(&self, source: AudioSourceKind, status: AudioSourceStatus) {
         let meter = &self.shared.sources[source_index(source)].meter;
         let changed = meter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
@@ -260,6 +262,8 @@ impl AudioControlHandle {
         }
     }
 
+    // `AtomicU64::fetch_update` is renamed to `try_update` only after the pinned 1.97.1 toolchain.
+    #[allow(deprecated)]
     pub(crate) fn publish(&self, source: AudioSourceKind, peak: u16, clipped: bool, at: Instant) {
         if !self.metering_enabled(source) {
             return;

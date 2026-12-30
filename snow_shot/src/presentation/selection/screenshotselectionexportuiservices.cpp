@@ -682,13 +682,11 @@ bool presentPinnedWindowAndSynchronize(
         }
         return false;
     }
-    SNOW_SHOT_PIN_PERF_COUNTER("window.visible", window->isVisible() ? 1 : 0);
+    SNOW_SHOT_PIN_PERF_COUNTER("window.visible", static_cast<int>(window->isVisible()));
     SNOW_SHOT_PIN_PERF_COUNTER(
         "window.geometry_valid",
-        window->currentNativeGeometry() ==
-                snow_shot::presentation::pinnedOuterRect(config.nativeGeometry)
-            ? 1
-            : 0);
+        static_cast<int>(window->currentNativeGeometry() ==
+                         snow_shot::presentation::pinnedOuterRect(config.nativeGeometry)));
     SNOW_SHOT_PIN_PERF_MILESTONE("window.present_returned");
     return true;
 }

@@ -29,7 +29,9 @@
 #include "snow_shot/update/startupupdate.h"
 #include "snow_shot/diagnostics/diagnostics.h"
 #include "snow_shot/diagnostics/diagnosticspaths.h"
+#if SNOW_SHOT_HAS_RECORDING
 #include "snow_shot/diagnostics/ffmpegdiagnostics.h"
+#endif
 #include "diagnosticsbridge.h"
 #include "startupregistrationreport.h"
 #include "updateprobe.h"
@@ -61,7 +63,9 @@
 #include <optional>
 #include <cstdio>
 #include "snow_capture.h"
+#if SNOW_SHOT_HAS_RECORDING
 #include "snow_recording.h"
+#endif
 #ifdef SNOW_SHOT_MCP_TEST_FIXTURE
 #include "snow_shot/storage/capturehistoryrepository.h"
 #include "snow_draw_qt/snow_canvas_runtime.h"
@@ -108,7 +112,7 @@ startupDiagnosticsOptions(const QString& selectedDirectory, const QString& appli
          storeManaged ? snow_shot::app::distribution::packageFamilyName() : QString()});
 }
 
-#ifndef Q_OS_MACOS
+#ifdef Q_OS_WIN
 QString updateInstallationRoot(const QString& executableDirectory) {
     return QFileInfo(executableDirectory).dir().absolutePath();
 }
@@ -376,6 +380,7 @@ int main(int argc, char* argv[]) {
         return probe.exec();
     }
 #endif
+#if SNOW_SHOT_HAS_RECORDING
     // Package QA uses the ordinary FFI and linked vendor encoders, without
     // opening UI, taking the singleton, or modifying the user's settings.
     if ((argc == 4 || argc == 5) && QString::fromLocal8Bit(argv[1]) == u"--recording-gpu-probe") {
@@ -416,6 +421,7 @@ int main(int argc, char* argv[]) {
         }
         return result == SNOW_RECORDING_RESULT_OK ? 0 : 1;
     }
+#endif
     // A probe runs before diagnostics, singleton acquisition, or any live user-state access.
     if (const auto probeRequest = snow_shot::app::inspectUpdateProbeRequest(
             argc, argv, QCoreApplication::applicationVersion())) {
@@ -458,7 +464,9 @@ int main(int argc, char* argv[]) {
 #ifdef Q_OS_MACOS
             snow_capture_macos_set_startup_callback(nullptr);
 #endif
+#if SNOW_SHOT_HAS_RECORDING
             snow_shot::diagnostics::stopFfmpegDiagnostics();
+#endif
             snow_shot::diagnostics::DiagnosticsService::instance().shutdown();
         }
     };
@@ -560,8 +568,8 @@ int main(int argc, char* argv[]) {
         diagnosticsLifetime.started = true;
         snow_shot::diagnostics::DiagnosticsService::instance().startPrepared(prepareDiagnostics());
     }
-#ifndef Q_OS_MACOS
-    // macOS updates use a downloaded DMG, not the standalone transaction helper.
+#ifdef Q_OS_WIN
+    // macOS updates use a downloaded DMG and Linux ships no update transaction helper.
     if (!snow_shot::app::distribution::isStoreManaged()) {
         const QString executableDirectory = QCoreApplication::applicationDirPath();
         const QString updateRoot = updateInstallationRoot(executableDirectory);
@@ -615,7 +623,9 @@ int main(int argc, char* argv[]) {
     }
 #endif
     auto& diagnostics = snow_shot::diagnostics::DiagnosticsService::instance();
+#if SNOW_SHOT_HAS_RECORDING
     snow_shot::diagnostics::installFfmpegDiagnostics();
+#endif
 #ifdef Q_OS_WIN
     snow_capture_set_backend_attempt_callback(
         snow_shot::diagnostics::captureBackendAttemptCallback);

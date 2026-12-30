@@ -57,6 +57,9 @@ typedef enum SnowCaptureBackendKind {
     SNOW_CAPTURE_BACKEND_WGC = 2,
     SNOW_CAPTURE_BACKEND_GDI = 3,
     SNOW_CAPTURE_BACKEND_SCREEN_CAPTURE_KIT = 4,
+    /* 5 is reserved for SNOW_CAPTURE_SCREENSHOT_BACKEND_DISPLAY_AUTO. */
+    SNOW_CAPTURE_BACKEND_X11_SHM = 6,
+    SNOW_CAPTURE_BACKEND_X11_COMPOSITE = 7,
 } SnowCaptureBackendKind;
 
 #ifdef _WIN32
@@ -504,6 +507,13 @@ uint8_t snow_capture_stream_stats(const SnowCaptureStream* stream,
                                   SnowCaptureStreamStats* out_stats);
 
 void snow_capture_frame_lease_release(SnowCaptureFrameLease* lease);
+
+/* Inject mouse wheel steps at a physical desktop position, moving the pointer first.
+ * Positive vertical_steps scroll up and negative scroll down; positive
+ * horizontal_steps scroll right and negative scroll left. Implemented through
+ * XTest on Linux X11; other platforms fail. Returns 0 on success, non-zero on failure. */
+int32_t snow_capture_send_wheel_scroll(int32_t x, int32_t y, int32_t vertical_steps,
+                                       int32_t horizontal_steps);
 
 const char* snow_capture_last_error_message(void);
 typedef enum SnowCaptureErrorStatus {

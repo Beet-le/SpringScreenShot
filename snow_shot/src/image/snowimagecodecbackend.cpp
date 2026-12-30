@@ -1206,11 +1206,11 @@ int32_t snow_shot_image_codec_encode_rgba8_stream(
     }
 }
 
-int32_t decodePacked8(const uint8_t* encoded, uint64_t encodedSize, uint32_t expectedFormat,
-                      snow::image::PixelFormat outputFormat, const char* pixelDescription,
-                      SnowShotImageCodecBuffer* output, char* error, uint64_t errorCapacity,
-                      uint32_t preferredIconExtent = 0, bool firstFrameOnly = false,
-                      uint32_t maximumExtent = 0, std::stop_token stop = {}) {
+static int32_t decodePacked8(const uint8_t* encoded, uint64_t encodedSize, uint32_t expectedFormat,
+                             snow::image::PixelFormat outputFormat, const char* pixelDescription,
+                             SnowShotImageCodecBuffer* output, char* error, uint64_t errorCapacity,
+                             uint32_t preferredIconExtent = 0, bool firstFrameOnly = false,
+                             uint32_t maximumExtent = 0, std::stop_token stop = {}) {
     clearError(error, errorCapacity);
     if (!prepareBuffer(output, error, errorCapacity)) {
         return 0;
@@ -1384,7 +1384,8 @@ int32_t snow_shot_image_codec_decode_skin_rgba8(const uint8_t* encoded, uint64_t
         }
         if (!sink.hasImage() ||
             (!decoded && decoded.error().code != snow::image::ErrorCode::cancelled)) {
-            *failure = decoded ? SNOW_SHOT_IMAGE_CODEC_SKIN_ERROR_INVALID_IMAGE
+            *failure = decoded ? static_cast<std::uint32_t>(
+                                     SNOW_SHOT_IMAGE_CODEC_SKIN_ERROR_INVALID_IMAGE)
                                : skinFailure(decoded.error());
             return 0;
         }
@@ -1426,9 +1427,9 @@ int32_t snow_shot_image_codec_decode_bgra8(const uint8_t* encoded, uint64_t enco
                          errorCapacity);
 }
 
-int32_t inspectDimensions(const uint8_t* encoded, uint64_t encodedSize, uint32_t expectedFormat,
-                          SnowShotImageCodecImageInfo* output, char* error, uint64_t errorCapacity,
-                          bool canvas) {
+static int32_t inspectDimensions(const uint8_t* encoded, uint64_t encodedSize,
+                                 uint32_t expectedFormat, SnowShotImageCodecImageInfo* output,
+                                 char* error, uint64_t errorCapacity, bool canvas) {
     clearError(error, errorCapacity);
     if (output != nullptr) {
         *output = {};

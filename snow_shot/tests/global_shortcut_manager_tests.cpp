@@ -1,4 +1,5 @@
 #include "snow_shot/platform/focusedfullscreenwindow.h"
+#include "snow_shot/presentation/globalactiontraits.h"
 #include "snow_shot/presentation/globalshortcutmanager.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/cloudsyncconfiguration.h"
@@ -23,6 +24,8 @@
 #include <dwmapi.h>
 #include "../src/platform/windows/focusedfullscreenwindow_p.h"
 #include "../src/platform/windows/globalshortcutbackend_p.h"
+#elif defined(Q_OS_LINUX)
+#include "../src/presentation/services/globalshortcutbackend_p.h"
 #endif
 
 #include <array>
@@ -30,6 +33,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <utility>
+#include <vector>
 
 namespace {
 using namespace snow_shot::presentation;
@@ -487,16 +491,26 @@ void remoteBindingsReconcileAsOneConfiguration() {
 }
 
 void screenshotQuickActionShortcutsRegisterActivateAndPersist() {
-    const std::array actions{GlobalShortcutAction::ScreenshotScrolling,
-                             GlobalShortcutAction::ScreenshotSave,
-                             GlobalShortcutAction::ScreenshotQuickSave,
-                             GlobalShortcutAction::ScreenshotPinWindowToScreen};
-    const std::array bindings{
+    const std::array allActions{GlobalShortcutAction::ScreenshotScrolling,
+                                GlobalShortcutAction::ScreenshotSave,
+                                GlobalShortcutAction::ScreenshotQuickSave,
+                                GlobalShortcutAction::ScreenshotPinWindowToScreen};
+    const std::array allBindings{
         shortcuts::ShortcutBindingList{QStringLiteral("Ctrl+Alt+F9"), QStringLiteral("Shift+F9")},
         shortcuts::ShortcutBindingList{QStringLiteral("Ctrl+Alt+F10"), QStringLiteral("Shift+F10")},
         shortcuts::ShortcutBindingList{QStringLiteral("Ctrl+Alt+F11"), QStringLiteral("Shift+F11")},
         shortcuts::ShortcutBindingList{QStringLiteral("Ctrl+Alt+F12"),
                                        QStringLiteral("Shift+F12")}};
+    // Pin-window-to-screen has no Linux implementation, so only build-enabled
+    // quick actions claim shortcuts here.
+    std::vector<GlobalShortcutAction> actions;
+    std::vector<shortcuts::ShortcutBindingList> bindings;
+    for (std::size_t index = 0; index < allActions.size(); ++index) {
+        if (globalActionSupportedInBuild(allActions[index])) {
+            actions.push_back(allActions[index]);
+            bindings.push_back(allBindings[index]);
+        }
+    }
     {
         auto backend = std::make_unique<FakeBackend>();
         auto* input = backend.get();
@@ -527,10 +541,11 @@ void screenshotQuickActionShortcutsRegisterActivateAndPersist() {
     GlobalShortcutManager restored(std::make_unique<FakeBackend>(), nullptr, [] { return false; });
     restored.initialize();
     const snow_shot::storage::ShortcutSettings settings;
-    require(settings.screenshotScrolling() == bindings[0] &&
-                settings.screenshotSave() == bindings[1] &&
-                settings.screenshotQuickSave() == bindings[2] &&
-                settings.screenshotPinWindowToScreen() == bindings[3],
+    require(settings.screenshotScrolling() == allBindings[0] &&
+                settings.screenshotSave() == allBindings[1] &&
+                settings.screenshotQuickSave() == allBindings[2] &&
+                (!globalActionSupportedInBuild(GlobalShortcutAction::ScreenshotPinWindowToScreen) ||
+                 settings.screenshotPinWindowToScreen() == allBindings[3]),
             "screenshot actions persist under distinct settings keys");
     for (std::size_t i = 0; i < actions.size(); ++i) {
         require(restored.state(actions[i]).shortcuts == bindings[i] &&
@@ -2220,6 +2235,49 @@ void nativeRegistrationProbe() {
         require(store.setValue(suppressionKey, previousSuppression),
                 "restore native fullscreen suppression preference");
     }
+#elif defined(Q_OS_LINUX)
+    // Standard X11 keymaps map F1-F12 only, so the native probe uses F9.
+    const shortcuts::ShortcutBinding probeBinding{QStringLiteral("Ctrl+Shift+F9")};
+    auto first = createLinuxGlobalShortcutBackend();
+    require(first->validateShortcut(probeBinding).supported,
+            "Linux backend must validate a recordable shortcut");
+    const auto initial = first->registerShortcut(0x6A01, probeBinding);
+    if (!initial.registered && initial.failureReason == GlobalShortcutFailureReason::SystemError) {
+        std::cout << "Linux native lifecycle probe skipped: X11 display unavailable\n";
+        return;
+    }
+    require(initial.registered && initial.failureReason == GlobalShortcutFailureReason::None &&
+                initial.nativeErrorCode == 0,
+            "Linux native registration must succeed through X11");
+    auto second = createLinuxGlobalShortcutBackend();
+    const auto conflict = second->registerShortcut(0x6A02, probeBinding);
+    require(!conflict.registered &&
+                conflict.failureReason == GlobalShortcutFailureReason::AlreadyInUse &&
+                conflict.nativeErrorCode != 0,
+            "Linux native registration must report an X11 BadAccess conflict");
+    first.reset();
+    const auto recovered = second->registerShortcut(0x6A02, probeBinding);
+    require(recovered.registered && recovered.failureReason == GlobalShortcutFailureReason::None,
+            "Linux binding must recover after releasing a conflicting native owner");
+    second.reset();
+
+    GlobalShortcutManager manager;
+    manager.initialize();
+    clearAll(manager);
+    require(manager.validateShortcut(GlobalShortcutAction::Screenshot, probeBinding).supported,
+            "Linux manager must accept a recordable shortcut");
+    require(manager.setShortcuts(GlobalShortcutAction::Screenshot, {probeBinding}),
+            "persist Linux native probe binding");
+    const auto probeState = manager.state(GlobalShortcutAction::Screenshot);
+    require(probeState.status == GlobalShortcutStatus::Registered &&
+                probeState.bindings.size() == 1 && probeState.bindings.first().registered &&
+                probeState.bindings.first().failureReason == GlobalShortcutFailureReason::None,
+            "Linux manager must register the shortcut with X11");
+    require(manager.setShortcuts(GlobalShortcutAction::Screenshot, {}) &&
+                manager.setShortcuts(GlobalShortcutAction::Screenshot, {probeBinding}) &&
+                manager.state(GlobalShortcutAction::Screenshot).status ==
+                    GlobalShortcutStatus::Registered,
+            "Linux binding must unregister and re-register");
 #endif
 }
 } // namespace

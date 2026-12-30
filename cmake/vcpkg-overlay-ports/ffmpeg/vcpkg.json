@@ -830,6 +830,33 @@
           ]
         }
       ]
+    },
+    "snow-shot-linux-minimal": {
+      "description": "Snow Shot Linux recording and export with software encoders",
+      "supports": "linux",
+      "dependencies": [
+        {
+          "name": "ffmpeg",
+          "default-features": false,
+          "features": [
+            "avcodec",
+            "avfilter",
+            "avformat",
+            "swresample",
+            "swscale",
+            "webp",
+            "x264",
+            "x265",
+            "zlib"
+          ]
+        },
+        {
+          "name": "x265",
+          "features": [
+            "main8"
+          ]
+        }
+      ]
     }
   }
 }

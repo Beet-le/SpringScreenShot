@@ -51,11 +51,9 @@
 #include "snow_shot/presentation/styles/themecolorscheme.h"
 #include "snow_shot/presentation/screenrecordingfolder.h"
 
-#if defined(Q_OS_WIN) || defined(_WIN32) || defined(Q_OS_MACOS)
 #include "snow_shot/platform/windowcaptureexclusion.h"
 #if defined(Q_OS_WIN) || defined(_WIN32)
 #include "snow_shot/platform/windows/windowchrome.h"
-#endif
 #endif
 
 #include "snow_capture.h"
@@ -131,6 +129,11 @@ QRectF desktopRect(const SnowRecordingDesktopRect& rect) {
 
 uint32_t recordingCaptureBackendPreference(const snow_shot::storage::RecordingSettings& settings) {
 #ifdef Q_OS_MACOS
+    Q_UNUSED(settings)
+    return SNOW_CAPTURE_BACKEND_AUTO;
+#elif defined(Q_OS_LINUX)
+    // Windows capture API preferences do not map to X11; let the native session
+    // choose the X11 SHM or Composite backend from the current display.
     Q_UNUSED(settings)
     return SNOW_CAPTURE_BACKEND_AUTO;
 #else

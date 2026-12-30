@@ -353,9 +353,6 @@ class ScreenshotQrRecognitionService::Impl final {
     }
 
   private:
-    using RequestToken = ScreenshotQrRecognitionPort::RequestToken;
-    using Completion = ScreenshotQrRecognitionPort::Completion;
-
     struct Request {
         snow_shot::runtime::RuntimeActivityLease activity =
             snow_shot::runtime::RuntimeActivityTracker::shared().acquire();

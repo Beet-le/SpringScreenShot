@@ -128,7 +128,13 @@ inline Publication moveExclusive(const QString& source, const QString& target,
     const auto failure = [](int code) {
         return Publication{false, code == EEXIST, QString::fromLocal8Bit(std::strerror(code))};
     };
-    const auto unsupported = [](int code) { return code == ENOTSUP || code == EOPNOTSUPP; };
+    const auto unsupported = [](int code) {
+#if defined(EOPNOTSUPP) && EOPNOTSUPP != ENOTSUP
+        return code == ENOTSUP || code == EOPNOTSUPP;
+#else
+        return code == ENOTSUP;
+#endif
+    };
 #ifdef Q_OS_MACOS
     if (renamex_np(from.constData(), to.constData(), RENAME_EXCL) == 0)
         return {true, false, {}};

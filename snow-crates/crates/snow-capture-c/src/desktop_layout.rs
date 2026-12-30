@@ -42,7 +42,8 @@ fn descriptor(entry: &MonitorEntry) -> SnowCaptureDisplayDescriptor {
         stable_id: entry.stable_id.as_ptr(),
         name: entry.name.as_ptr(),
         display_id: entry.id.macos_display_id().unwrap_or(0),
-        coordinate_space: u32::from(native.is_some()),
+        // Only macOS exposes a point-based desktop canvas; Windows and X11 use desktop pixels.
+        coordinate_space: u32::from(cfg!(target_os = "macos")),
         x,
         y,
         width,

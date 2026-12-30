@@ -604,6 +604,9 @@ fn create_monitor_by_kind(
         CaptureBackendKind::ScreenCaptureKit => Err(CaptureError::BackendUnavailable(
             "ScreenCaptureKit requires macOS".into(),
         )),
+        CaptureBackendKind::X11Shm | CaptureBackendKind::X11Composite => Err(
+            CaptureError::BackendUnavailable("X11 backends require Linux".into()),
+        ),
         CaptureBackendKind::Auto => Err(auto_kind_error()),
         CaptureBackendKind::DxgiDuplication => Ok(Box::new(
             duplication::WindowsMonitorCapturer::new(monitor, resolver.clone())?,
@@ -627,6 +630,9 @@ fn create_window_by_kind(
         CaptureBackendKind::ScreenCaptureKit => Err(CaptureError::BackendUnavailable(
             "ScreenCaptureKit requires macOS".into(),
         )),
+        CaptureBackendKind::X11Shm | CaptureBackendKind::X11Composite => Err(
+            CaptureError::BackendUnavailable("X11 backends require Linux".into()),
+        ),
         CaptureBackendKind::Auto => Err(auto_kind_error()),
         CaptureBackendKind::DxgiDuplication => Ok(Box::new(
             duplication::WindowsDxgiWindowCapturer::new(window, resolver.clone())?,

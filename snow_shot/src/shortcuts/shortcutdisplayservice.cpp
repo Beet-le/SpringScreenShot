@@ -148,6 +148,12 @@ QString translatedKeyLegend(quint32 scanCode) {
         return {};
     return legend.toUpper();
 }
+#elif defined(Q_OS_LINUX)
+QString translatedKeyLegend(quint32) {
+    // Linux uses the shared physical position table, but the fallback Qt native
+    // text for the resolved position already provides the display legend.
+    return {};
+}
 #endif
 
 } // namespace
@@ -216,7 +222,7 @@ ShortcutDisplayService& ShortcutDisplayService::instance() {
 }
 
 ShortcutDisplayService::ShortcutDisplayService() : m_impl(std::make_unique<Impl>(*this)) {
-#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
     m_keyLegend = translatedKeyLegend;
 #endif
 }
@@ -307,7 +313,7 @@ QString ShortcutDisplayService::text(const ShortcutBinding& binding, ShortcutPol
     auto keypad = identity.modifiers & Qt::KeypadModifier;
     QString key;
     Qt::Key position = identity.key;
-#ifdef Q_OS_WIN
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
     if (identity.physicalKey) {
         keypad = keyboard::isKeypad(*identity.physicalKey) ? Qt::KeypadModifier : Qt::NoModifier;
         position = keyboard::keyForCode(*identity.physicalKey);

@@ -40,7 +40,7 @@ struct DemuxerDeleter final {
 using Demuxer = std::unique_ptr<WebPDemuxer, DemuxerDeleter>;
 
 struct FrameIteratorGuard final {
-    explicit FrameIteratorGuard(WebPIterator* iterator) : iterator(iterator) {}
+    explicit FrameIteratorGuard(WebPIterator* target) : iterator(target) {}
     ~FrameIteratorGuard() {
         WebPDemuxReleaseIterator(iterator);
     }
@@ -146,7 +146,7 @@ DocumentInfo static_document_info(const WebpFeatures& features, const DecodeOpti
 }
 
 struct DecodeBufferGuard final {
-    explicit DecodeBufferGuard(WebPDecBuffer* buffer) : buffer(buffer) {}
+    explicit DecodeBufferGuard(WebPDecBuffer* target) : buffer(target) {}
     ~DecodeBufferGuard() {
         WebPFreeDecBuffer(buffer);
     }
@@ -519,7 +519,7 @@ Result<WebpMetadata> read_webp_metadata(std::span<const std::byte> bytes,
         if (!WebPDemuxGetChunk(demuxer.get(), fourcc, 1, &iterator))
             return {};
         struct Guard final {
-            explicit Guard(WebPChunkIterator* value) : value(value) {}
+            explicit Guard(WebPChunkIterator* target) : value(target) {}
             ~Guard() {
                 WebPDemuxReleaseChunkIterator(value);
             }
@@ -634,6 +634,12 @@ Result<void> encode_static_picture(WebPPicture& picture, const Output& output,
                                    const WebPConfig& config, const Metadata& metadata,
                                    const ColorEncoding& color, const EncodeOptions& options,
                                    std::stop_token stop);
+bool has_webp_metadata(const Metadata& metadata, const ColorEncoding& color,
+                       const EncodeOptions& options) noexcept;
+WebPData webp_data(std::span<const std::byte> bytes) noexcept;
+Result<void> set_mux_chunk(WebPMux* mux, const char fourcc[4], std::span<const std::byte> bytes);
+Result<void> set_animation_chunk(WebPAnimEncoder* encoder, const char fourcc[4],
+                                 std::span<const std::byte> bytes);
 
 int WebpCodec::probe(std::span<const std::byte> header, Format hint) const noexcept {
     if (header.size() >= 12U && std::memcmp(header.data(), "RIFF", 4U) == 0 &&

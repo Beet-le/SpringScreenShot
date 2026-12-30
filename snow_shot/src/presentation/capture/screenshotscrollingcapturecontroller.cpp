@@ -11,7 +11,7 @@
 #include "snow_shot/presentation/screenshottoolpalettehost.h"
 #include "snow_shot/presentation/screenshottoolbarwindow.h"
 
-#if defined(Q_OS_WIN) || defined(_WIN32) || defined(Q_OS_MACOS)
+#if defined(Q_OS_WIN) || defined(_WIN32) || defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
 #include "snow_shot/platform/windowcaptureexclusion.h"
 #if defined(Q_OS_WIN) || defined(_WIN32)
 #include "snow_shot/platform/windows/windowchrome.h"
@@ -394,7 +394,7 @@ struct ScreenshotScrollingCaptureController::Impl {
     }
 
     void excludeScrollingWindowsFromCapture(ScreenshotOverlayWindow* overlay) {
-#if defined(Q_OS_WIN) || defined(_WIN32) || defined(Q_OS_MACOS)
+#if defined(Q_OS_WIN) || defined(_WIN32) || defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
         if (!snow_shot::platform::supportsWindowCaptureExclusion() ||
             context.captureUiInScrollingScreenshot() ||
             QCoreApplication::arguments().contains(QStringLiteral("--e2e-allow-overlay-capture")))
@@ -676,7 +676,7 @@ struct ScreenshotScrollingCaptureController::Impl {
     }
 
     void refreshToolbarExclusion() {
-#if defined(Q_OS_WIN) || defined(_WIN32) || defined(Q_OS_MACOS)
+#if defined(Q_OS_WIN) || defined(_WIN32) || defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
         if (!captureExclusion)
             return;
         auto* toolbar = context.overlayCoordinator.toolbar();
