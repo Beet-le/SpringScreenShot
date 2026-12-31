@@ -4,6 +4,7 @@
 #include <QGuiApplication>
 #include <QObject>
 #include <QThread>
+#include <QTimer>
 #include <atomic>
 #include <bit>
 #include <utility>
@@ -61,6 +62,21 @@ class RecordingRegionInputRouter::Impl final {
                                                                handler:^(NSEvent*) {
                                                                  this->changed(QCursor::pos());
                                                                }];
+#elif defined(Q_OS_LINUX)
+    // X11 exposes no portable global pointer observer, so poll the cursor while
+    // an interactive recording region exists.
+    if (QGuiApplication::platformName() != QStringLiteral("xcb"))
+        return;
+    lastPosition = QCursor::pos();
+    timer.setInterval(50);
+    QObject::connect(&timer, &QTimer::timeout, [this] {
+        const QPoint position = QCursor::pos();
+        if (position == lastPosition)
+            return;
+        lastPosition = position;
+        changed(position);
+    });
+    timer.start();
 #endif
     }
 
@@ -127,6 +143,9 @@ class RecordingRegionInputRouter::Impl final {
 #elif defined(Q_OS_MACOS)
     id localMonitor = nil;
     id globalMonitor = nil;
+#elif defined(Q_OS_LINUX)
+QTimer timer;
+QPoint lastPosition;
 #endif
 };
 

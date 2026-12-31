@@ -178,6 +178,8 @@ class ScreenRecordingAreaWindow final : public QWidget {
     RecordingRegionDragHandle* m_regionDragHandle = nullptr;
     RecordingWebcamControl* m_webcamControl = nullptr;
     bool m_webcamVisible = false;
+    WId m_nativeInputWindow = 0;
+    bool m_nativeInputTransparent = false;
     snow_shot::presentation::recording::RecordingCountdownOverlay* m_countdownOverlay = nullptr;
 };
 

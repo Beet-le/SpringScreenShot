@@ -25,6 +25,9 @@
 #include "snow_shot/platform/screenshotnative.h"
 #import <AppKit/AppKit.h>
 #endif
+#ifdef Q_OS_LINUX
+#include "snow_shot/platform/linux/windowinputtransparent.h"
+#endif
 #include "screenrecordingperfinstrumentation.h"
 
 #include "snow_draw_qt/snow_canvas_runtime.h"
@@ -101,6 +104,15 @@ QPoint regionPointer(const QPointF& logicalPosition) {
                      ((logicalPosition - screen->geometry().topLeft()) * screen->devicePixelRatio())
                          .toPoint()
                : logicalPosition.toPoint();
+#endif
+}
+
+QPoint mouseRoutingPointer(const QPointF& logicalPosition) {
+#if defined(Q_OS_WIN) || defined(_WIN32)
+    return regionPointer(logicalPosition);
+#else
+    // macOS and X11 window backends map global widget coordinates in logical pixels.
+    return logicalPosition.toPoint();
 #endif
 }
 
@@ -566,12 +578,12 @@ void ScreenRecordingAreaWindow::setWebcamOverlay(const QRectF& bounds, const QSi
                             emit webcamOrientationRequested(action);
                     });
             connect(m_webcamControl, &RecordingWebcamControl::interactionChanged, this,
-                    [this] { updateNativeMouseRouting(regionPointer(QCursor::pos())); });
+                    [this] { updateNativeMouseRouting(mouseRoutingPointer(QCursor::pos())); });
         }
         m_webcamControl->present(bounds, region, size, offset, fittedOffset, circle);
     }
     layoutWebcamControl();
-    updateNativeMouseRouting(regionPointer(QCursor::pos()));
+    updateNativeMouseRouting(mouseRoutingPointer(QCursor::pos()));
 }
 
 void ScreenRecordingAreaWindow::cancelWebcamInteraction() {
@@ -639,7 +651,7 @@ void ScreenRecordingAreaWindow::layoutRegionDragHandle() {
         m_regionInputRouter = std::make_unique<RecordingRegionInputRouter>(
             [this](const QPoint& point) { updateNativeMouseRouting(point); });
     }
-    updateNativeMouseRouting(regionPointer(QCursor::pos()));
+    updateNativeMouseRouting(mouseRoutingPointer(QCursor::pos()));
 }
 
 QRegion ScreenRecordingAreaWindow::regionInteractionRegion() const {
@@ -979,7 +991,7 @@ void ScreenRecordingAreaWindow::finishRegionInteraction() {
     if (QWidget::mouseGrabber() == this)
         releaseMouse();
     emit regionInteractionFinished();
-    updateNativeMouseRouting(regionPointer(QCursor::pos()));
+    updateNativeMouseRouting(mouseRoutingPointer(QCursor::pos()));
 }
 
 void ScreenRecordingAreaWindow::layoutSelection() {
@@ -1266,6 +1278,19 @@ void ScreenRecordingAreaWindow::applyNativePassThrough(bool enabled) {
     NSWindow* window = view.window;
     window.ignoresMouseEvents = enabled;
     snow_shot::platform::configureScreenRecordingAreaWindow(this);
+#elif defined(Q_OS_LINUX)
+    if (QGuiApplication::platformName() != QStringLiteral("xcb"))
+        return;
+    const WId nativeWindow = internalWinId();
+    if (nativeWindow == 0 ||
+        (m_nativeInputWindow == nativeWindow && m_nativeInputTransparent == enabled))
+        return;
+    // X11 has no per-pixel input passthrough: clear the whole input shape so clicks
+    // reach the recorded application, and restore it for drawing or region editing.
+    if (snow_shot::platform::linux::setWindowInputTransparent(this, enabled).has_value()) {
+        m_nativeInputWindow = nativeWindow;
+        m_nativeInputTransparent = enabled;
+    }
 #else
     Q_UNUSED(enabled);
 #endif

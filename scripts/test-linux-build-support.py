@@ -305,6 +305,21 @@ class RecordingFeatureGate(unittest.TestCase):
         self.assertIn('src/platform/linux/windowinputtransparent.cpp', cmake)
         self.assertIn('target_link_libraries(snow_shot PRIVATE X11::X11 X11::Xext)', cmake)
 
+    def test_linux_recording_area_passes_pointer_input_through(self):
+        area = read('snow_shot/src/presentation/recording/screenrecordingareawindow.cpp')
+        match = re.search(
+            r'void ScreenRecordingAreaWindow::applyNativePassThrough\(bool enabled\)\s*\{.*?\n\}',
+            area, re.S)
+        self.assertIsNotNone(match)
+        # X11 has no per-pixel input passthrough; the recording area must clear its
+        # input shape or clicks stay on the overlay instead of the recorded app.
+        self.assertIn('#elif defined(Q_OS_LINUX)', match.group(0))
+        self.assertIn('platform::linux::setWindowInputTransparent', match.group(0))
+        self.assertIn('mouseRoutingPointer', area)
+        router = read('snow_shot/src/presentation/recording/recordingregioninputrouter.cpp')
+        self.assertIn('#elif defined(Q_OS_LINUX)', router)
+        self.assertIn('QTimer', router)
+
     def test_recording_entry_points_degrade_when_disabled(self):
         screenshot = read('snow_shot/src/presentation/services/screenshotcontroller.cpp')
         self.assertRegex(
