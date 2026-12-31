@@ -74,7 +74,7 @@ class RecordingRegionInputRouter::Impl final {
         if (position == lastPosition)
             return;
         lastPosition = position;
-        changed(position);
+        this->changed(position);
     });
     timer.start();
 #endif
